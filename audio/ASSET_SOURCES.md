@@ -1,0 +1,7 @@
+# Audio source and asset provenance
+
+- `src/main/cpp/papiano_audio_device.cpp` and `.h`: owner-authorized adaptation of Papiano Android's existing native audio-device output implementation (`audio_device.cpp` and `.h`). The original private app JNI bindings and native synth dependencies were removed and replaced with the standalone mini-DAW engine binding. No Papiano audio sample recordings, account configuration, backend logic or signing materials are included.
+- `src/main/cpp/tsf.h`: upstream TinySoundFont, MIT license contained in the header. Source: https://github.com/schellingb/TinySoundFont/blob/main/tsf.h. SHA-256: `70d55963c98f60ebb81518eaa1f25d46888d5180eb5f5289fd6b74ffc177d197`.
+- `src/main/assets/soundfonts/TimGM6mb.sf2`: unmodified TimGM6mb General MIDI sample bank distributed independently as a GPL-2 data asset. Copyright and notices are included beside the file, as are a source archive URL and reproducible byte-for-byte SHA-256 verification in `SOURCE.txt`. The official Debian upstream archive contains exactly the editable SF2, and its extracted file matches the bundled asset's SHA-256. Source: https://packages.debian.org/source/bullseye/timgm6mb-soundfont, https://sources.debian.org/src/timgm6mb-soundfont/1.3-5. No Debian packaging scripts are included.
+- These are individual source/asset notices; no app-wide license is assigned here.
+- Real PCM SF2 only. SF3/SFZ are unsupported by this build. The MIDI file remains separate from samples; playback with a different bank can sound different. No audio-file export.

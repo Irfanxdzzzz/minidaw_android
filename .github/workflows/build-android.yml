@@ -1,0 +1,87 @@
+name: Build Android debug APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: minidaw-debug-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  debug-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK components
+        shell: bash
+        run: |
+          SDK_MANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDK_MANAGER" ]; then
+            SDK_MANAGER="$(command -v sdkmanager)"
+          fi
+          set +o pipefail
+          yes | "$SDK_MANAGER" --licenses >/dev/null
+          set -o pipefail
+          "$SDK_MANAGER" --install "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Native SoundFont playback contract
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -pedantic -Iaudio/src/main/cpp audio/src/main/cpp/sf2_engine.cpp audio/src/test/cpp/sf2_engine_test.cpp -o "$RUNNER_TEMP/minidaw-sf2-test"
+          "$RUNNER_TEMP/minidaw-sf2-test" audio/src/main/assets/soundfonts/TimGM6mb.sf2
+
+      - name: Unit tests and Android debug APK
+        run: >
+          bash ./gradlew --no-daemon --console=plain --max-workers=3
+          :midi-core:check
+          :audio:testDebugUnitTest
+          :editor:testDebugUnitTest
+          :app:testDebugUnitTest
+          :app:assembleDebugAndroidTest
+          :editor:assembleDebugAndroidTest
+          :app:assembleDebug
+
+      - name: Calculate APK checksum
+        run: |
+          cd app/build/outputs/apk/debug
+          sha256sum app-debug.apk > app-debug.apk.sha256
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: MiniDAW-debug-${{ github.run_number }}
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/debug/app-debug.apk.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: MiniDAW-test-reports-${{ github.run_number }}
+          path: |
+            midi-core/build/test-results/
+            midi-core/build/reports/tests/
+            app/build/test-results/
+            app/build/reports/tests/
+            audio/build/test-results/
+            audio/build/reports/tests/
+            editor/build/test-results/
+            editor/build/reports/tests/
+          if-no-files-found: ignore
+          retention-days: 7

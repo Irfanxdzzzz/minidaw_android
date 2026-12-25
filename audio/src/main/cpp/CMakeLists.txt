@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22)
+project(minidaw_audio LANGUAGES CXX)
+add_library(minidaw_audio SHARED native_audio_jni.cpp sf2_engine.cpp papiano_audio_device.cpp)
+target_compile_features(minidaw_audio PRIVATE cxx_std_17)
+target_compile_options(minidaw_audio PRIVATE -O3 -ffp-contract=off)
+target_link_options(minidaw_audio PRIVATE "-Wl,-z,max-page-size=16384")
+target_link_libraries(minidaw_audio PRIVATE aaudio log)

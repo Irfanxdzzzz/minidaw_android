@@ -1,0 +1,21 @@
+TimGM6mb General MIDI SoundFont — separately licensed data asset
+
+Copyright 2004 Tim Brechbill; 2010 David Bolton.
+License: GNU General Public License version 2, see GPL-2.txt and NOTICE.txt.
+The SoundFont itself is unmodified and distributed in its editable SF2 form.
+
+Verified upstream source archive (Debian official source package 1.3):
+https://deb.debian.org/debian/pool/main/t/timgm6mb-soundfont/timgm6mb-soundfont_1.3.orig.tar.gz
+
+Debian source package information:
+https://packages.debian.org/source/bullseye/timgm6mb-soundfont
+https://sources.debian.org/src/timgm6mb-soundfont/1.3-5
+
+Verified upstream archive MD5:
+7820dae31bcce1ef3771e82d2af89fdf
+Archive member timgm6mb-soundfont_1.3/TimGM6mb.sf2 is byte-for-byte identical
+to the bundled file, SHA-256:
+c5378b62028c920cb11e4803327983fee2f2cdff5dc89c708e39da417e51c854
+
+No Debian packaging scripts are bundled. The bank contains instrument samples,
+not a song/MIDI library. Its license is separate from the app's source code.

@@ -1,0 +1,27 @@
+.gradle/
+.kotlin/
+**/build/
+local.properties
+.idea/
+*.iml
+*.jks
+*.keystore
+*.apk
+*.aab
+*.log
+.tooling/
+.externalNativeBuild/
+.cxx/
+# Personal configuration and media imports must not be committed publicly.
+.env
+.env.*
+google-services.json
+*.pem
+*.key
+*.p12
+*.mid
+*.midi
+*.sf2
+*.sf3
+*.sfz
+!audio/src/main/assets/soundfonts/TimGM6mb.sf2

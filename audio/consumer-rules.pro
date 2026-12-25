@@ -1,0 +1,1 @@
+-keep class game.papiano.midieditor.audio.NativeAudio { *; }
