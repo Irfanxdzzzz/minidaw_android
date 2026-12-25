@@ -179,7 +179,7 @@ internal fun RecordVelocityDialog(initialFixed:Boolean,initial:Int,onDismiss:()-
 internal fun NotesDialog(notes:List<MidiNote>,initial:MidiNote?,channel:Int,playhead:Long,defaultVelocity:Int,ppq:Int,onDismiss:()->Unit,
                          onSelect:(MidiNote)->Unit,onSave:(MidiNote?,Int,Long,Long,Int,Int)->Unit,onDelete:(MidiNote)->Unit,onPreview:(Int,Int,Int)->Unit){
     var chosenId by remember{mutableStateOf(initial?.onEventId)}
-    val note=notes.firstOrNull{it.onEventId==chosenId}
+    val note=remember(notes,chosenId){chosenId?.let{id->notes.firstOrNull{it.onEventId==id}}}
     var key by remember(note){mutableStateOf((note?.key?:60).toString())}
     var tick by remember(note){mutableStateOf((note?.startTick?:playhead).toString())}
     var end by remember(note){mutableStateOf((note?.endTick?:playhead+ppq/2).toString())}
@@ -213,7 +213,7 @@ internal fun NotesDialog(notes:List<MidiNote>,initial:MidiNote?,channel:Int,play
 @Composable
 internal fun CcDialog(points:List<CcPoint>,initial:CcPoint?,playhead:Long,channel:Int,onDismiss:()->Unit,onSave:(CcPoint?,Long,Int)->Unit,onDelete:(CcPoint)->Unit){
     var chosenId by remember{mutableStateOf(initial?.id)}
-    val p=points.firstOrNull{it.id==chosenId}
+    val p=remember(points,chosenId){chosenId?.let{id->points.firstOrNull{it.id==id}}}
     var tick by remember(p){mutableStateOf((p?.tick?:playhead).toString())};var value by remember(p){mutableStateOf((p?.value?:127).toString())}
     val t=tick.toLongOrNull();val v=value.toIntOrNull()
     val valid=t!=null && t>=0 && (v!=null && v in 0..127)
@@ -295,5 +295,14 @@ internal fun SelectNotesDialog(notes:List<MidiNote>,initial:Set<Long>,onDismiss:
                 }
             }
         }
+    }
+}
+
+@Composable internal fun LengthDialog(initial:Long,n:Int,onDismiss:()->Unit,onApply:(Long)->Unit){
+    var text by remember(initial){mutableStateOf(initial.toString())}
+    val duration=text.toLongOrNull()?.takeIf{it>0}
+    Modal("Note length",onDismiss,"Apply",duration!=null&&n>0,{duration?.let(onApply)}){
+        Text("Set the duration of $n selected note(s). Start times stay unchanged.",color=TextMuted,fontSize=13.sp)
+        NumberField(text,{text=it},"Duration (ticks)",Modifier.fillMaxWidth(),error=duration==null)
     }
 }

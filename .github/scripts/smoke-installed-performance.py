@@ -1,0 +1,82 @@
+"""Black-box smoke of the actual minified APK on CI's clean synthetic emulator."""
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+adb, apk, output = sys.argv[1:]
+out = pathlib.Path(output)
+package = 'game.papiano.midieditor.perf'
+activity = 'game.papiano.midieditor.MainActivity'
+device_xml = '/data/local/tmp/minidaw-ui.xml'
+
+def command(*args, binary=False, timeout=20):
+    return subprocess.run([adb, *args], check=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=timeout, text=not binary).stdout
+
+def node(label, prefix=False, wait=25):
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            command('shell', 'uiautomator', 'dump', device_xml, timeout=9)
+            xml = command('shell', 'cat', device_xml)
+            root = ET.fromstring(xml)
+            for item in root.iter('node'):
+                if item.get('package') != package:
+                    continue
+                for attr in ('content-desc', 'text'):
+                    value = item.get(attr, '')
+                    if value == label or prefix and value.startswith(label):
+                        a = re.fullmatch(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', item.get('bounds', ''))
+                        if a is not None:
+                            l, t, r, b = map(int, a.groups())
+                            if l < r and t < b:
+                                return ((l + r) // 2, (b + t) // 2)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ET.ParseError):
+            pass  # e.g. transient system animation or orientation; bounded retry
+        time.sleep(.25)
+    raise AssertionError(f'{label!r} not visible and actionable in the minified package')
+
+def tap(label):
+    x, y = node(label)
+    command('shell', 'input', 'tap', str(x), str(y))
+
+def evidence(label):
+    (out / f'{label}.png').write_bytes(command('exec-out', 'screencap', '-p', binary=True))
+
+if not os.environ.get('GITHUB_ACTIONS') or os.environ.get('ANDROID_SERIAL') != 'emulator-5554':
+    sys.exit('This smoke creates a synthetic project only on the disposable CI emulator.')
+try:
+    command('install', '-r', apk, timeout=70)
+    command('shell', 'am', 'start', '-W', '-n', package + '/' + activity)
+    node('New project')
+    node('Import MIDI')
+    tap('New project')
+    tap('Create')
+    node('Back to projects')
+    tap('Track 1: Piano')
+    tap('Edit')
+    node('Back to arrangement')
+    command('shell', 'dumpsys', 'gfxinfo', package, 'reset')
+    tap('Swipe up to show velocity lane')
+    node('Velocity lane.', prefix=True)
+    tap('Swipe up to show piano keyboard')
+    node('Live piano keyboard.', prefix=True)
+    node('Velocity lane.', prefix=True)
+    node('Piano roll.', prefix=True)
+    evidence('performance-apk-panels')
+    (out / 'performance-apk-gfxinfo.txt').write_text(command('shell', 'dumpsys', 'gfxinfo', package))
+    tap('Back to arrangement')
+    node('Back to projects')
+    tap('Back to projects')
+    node('New project')
+    print('Minified performance APK: launcher → create → arrangement → track → roll → stacked velocity+piano → home OK')
+except BaseException:
+    try:
+        evidence('performance-apk-failure')
+        (out / 'performance-last-ui.xml').write_text(command('shell', 'cat', device_xml))
+    finally:
+        raise

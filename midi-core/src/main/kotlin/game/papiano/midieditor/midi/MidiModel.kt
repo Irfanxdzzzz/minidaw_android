@@ -32,18 +32,29 @@ data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>
     internal val orderedEvents: List<MidiEvent> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         if ((1 until events.size).any { events[it].tick < events[it - 1].tick }) events.sortedBy { it.tick } else events
     }
+    /** Already collected during required event-ID validation; no scan on touch/navigation. */
+    val channelNumbers: List<Int> get() = summary.channels
+    val hasChannelEvents: Boolean get() = summary.hasChannelEvents
     internal val summary: TrackSummary by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         val ids = LongArray(events.size)
         var end = 0L
         var sorted = true
+        var channelMask = 0
+        var prefix: Int? = null
         for ((i, e) in events.withIndex()) {
+            when (val m = e.message) {
+                is MidiMessage.Channel -> channelMask = channelMask or (1 shl m.channel)
+                is MidiMessage.Meta -> if (prefix == null && m.type == 0x20) prefix = m.data.singleOrNull()?.takeIf { it in 0..15 }
+                else -> Unit
+            }
             ids[i] = e.id
             if (i > 0 && ids[i - 1] > e.id) sorted = false
             end = maxOf(end, e.tick)
         }
         if (!sorted) ids.sort()
         for (i in 1 until ids.size) require(ids[i] != ids[i - 1]) { "Duplicate MIDI event ID" }
-        TrackSummary(ids, ids.firstOrNull() ?: Long.MAX_VALUE, ids.lastOrNull() ?: -1L, end)
+        val channels = if (channelMask != 0) (0 until 16).filter { channelMask and (1 shl it) != 0 } else listOfNotNull(prefix)
+        TrackSummary(ids, ids.firstOrNull() ?: Long.MAX_VALUE, ids.lastOrNull() ?: -1L, end, channels, channelMask != 0)
     }
     private val byId by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { events.associateBy { it.id } }
     internal fun eventById(eventId: Long): MidiEvent? = byId[eventId]
@@ -94,7 +105,7 @@ data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>
         NoteAnalysis(ordered, unmatched.sortedWith(compareBy<TrackEvent> { it.event.tick }.thenBy { it.event.id }))
     }
 }
-internal data class TrackSummary(val ids: LongArray, val minId: Long, val maxId: Long, val endTick: Long)
+internal data class TrackSummary(val ids: LongArray, val minId: Long, val maxId: Long, val endTick: Long, val channels: List<Int>, val hasChannelEvents: Boolean)
 data class TrackEvent(val trackId: Long, val event: MidiEvent)
 
 data class MidiNote(
@@ -198,8 +209,9 @@ data class MidiProject(
         mergedTimeline { it.orderedEvents }
     }
     private val metaTimeline by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { mergedTimeline { it.metaEvents } }
+    internal fun orderedMetaEvents(): List<TrackEvent> = metaTimeline
     fun timeline(): List<TrackEvent> = sortedTimeline
-    private val locallyPaired by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { tracks.all { it.localNotes.unmatched.isEmpty() } }
+    internal val locallyPaired by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { tracks.all { it.localNotes.unmatched.isEmpty() } }
 
     private val analysis: NoteAnalysis by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         // If every track is locally paired, global fallback never steals a note-off. Reuse
@@ -269,8 +281,8 @@ data class MidiProject(
     fun notes(): List<MidiNote> = analysis.notes
     val noteIndex: MidiNoteIndex by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         if (!locallyPaired) MidiNoteIndex(notes())
-        else MidiNoteIndex(notes(), tracks.associate { it.id to it.localNotes.notes },
-            tracks.associate { it.id to it.noteBuckets }) { onsetId ->
+        else MidiNoteIndex(null, tracks.associate { it.id to it.localNotes.notes },
+            tracks.associate { it.id to it.noteBuckets }, deferredNotes = ::notes) { onsetId ->
             val track = tracks.firstOrNull { t ->
                 val summary = t.summary
                 onsetId in summary.minId..summary.maxId && summary.ids.binarySearch(onsetId) >= 0

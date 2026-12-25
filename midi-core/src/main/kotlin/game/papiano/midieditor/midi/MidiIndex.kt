@@ -7,16 +7,20 @@ import java.util.PriorityQueue
  * the viewport and still intersect it, and never look at pixel coordinates or synth sustain tails.
  */
 class MidiNoteIndex internal constructor(
-    private val notes: List<MidiNote>,
+    sourceNotes: List<MidiNote>?,
     trackNotesOverride: Map<Long,List<MidiNote>>? = null,
     trackBucketsOverride: Map<Long,List<Bucket>>? = null,
+    deferredNotes: (() -> List<MidiNote>)? = null,
     private val lookupOverride: ((Long)->MidiNote?)? = null
 ) {
+    // Most editor actions only touch one track. Merge the entire song only when an
+    // all-track operation actually asks; track browsing and edit warmup use local tables.
+    private val notes: List<MidiNote> by lazy { sourceNotes ?: requireNotNull(deferredNotes).invoke() }
     private val noteOrder = compareBy<MidiNote> { it.startTick }.thenBy { it.onEventId }
     private val byId by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { notes.associateBy { it.onEventId } }
     operator fun get(onEventId: Long): MidiNote? = byId(onEventId)
     fun byId(onEventId: Long): MidiNote? = if (lookupOverride != null) lookupOverride.invoke(onEventId) else byId[onEventId]
-    val size: Int get() = notes.size
+    val size: Int = sourceNotes?.size ?: requireNotNull(trackNotesOverride).values.sumOf { it.size }
 
     companion object {
         internal fun buildBuckets(source: List<MidiNote>): List<Bucket> = source.groupBy { it.key }
@@ -28,6 +32,29 @@ class MidiNoteIndex internal constructor(
     private val all by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { buildBuckets(notes) }
     private fun pitches(trackId: Long?, lowKey: Int, highKey: Int): List<Bucket> =
         (if (trackId == null) all else tracks[trackId].orEmpty()).filter { it.key in lowKey..highKey }
+
+    /** Binary search by onset only: velocity bars attach to starts, not sustained tails. */
+    fun nearestOnset(trackId: Long, tick: Long, tolerance: Long): MidiNote? {
+        require(tick >= 0 && tolerance >= 0)
+        val list = notesForTrack(trackId)
+        var lo = 0; var hi = list.size
+        while (lo < hi) {
+            val m = (lo + hi) ushr 1
+            if (list[m].startTick < tick) lo = m + 1 else hi = m
+        }
+        val before = list.getOrNull(lo - 1)
+        val after = list.getOrNull(lo)
+        val best = if (before == null || (after != null && after.startTick - tick < tick - before.startTick)) after else before
+        return best?.takeIf { kotlin.math.abs(it.startTick - tick) <= tolerance }
+    }
+
+    /** Highest onset/ID at the touched pitch without building all overlapping note objects. */
+    fun hitNote(trackId: Long, startTick: Long, endTick: Long, key: Int): MidiNote? {
+        checkRange(startTick, endTick, key, key)
+        val buckets = tracks[trackId].orEmpty()
+        val i = buckets.binarySearchBy(key) { it.key }
+        return if (i < 0) null else buckets[i].lastHit(startTick, endTick)
+    }
 
     /**
      * Exact half-open time query [startTick,endTick), inclusive pitch bounds. A zero-width
@@ -72,7 +99,7 @@ class MidiNoteIndex internal constructor(
             return query(trackId, startTick, endTick, lowKey, highKey)
         val chosen = if (nonempty.size <= maxItems) nonempty else
             List(maxItems) { nonempty[(it.toLong() * nonempty.size / maxItems).toInt()] }
-        val result = ArrayList<MidiNote>(minOf(maxItems, notes.size))
+        val result = ArrayList<MidiNote>(minOf(maxItems, size))
         val quota = IntArray(chosen.size) { 1 }
         val remaining = maxItems - chosen.size
         val weight = chosen.sumOf { (it.second - 1).toLong() }
@@ -156,6 +183,18 @@ class MidiNoteIndex internal constructor(
             return ArrayList<MidiNote>(prior.size + last - first).apply {
                 addAll(prior); addAll(values.subList(first, last))
             }
+        }
+        fun lastHit(start: Long, end: Long): MidiNote? {
+            val first = lower(start, inclusive = false)
+            val last = onsetEnd(start, end)
+            if (last > first) return values[last - 1]
+            fun prior(node: Int, left: Int, right: Int): MidiNote? {
+                if (left >= first || maxEnd[node] <= start) return null
+                if (right - left == 1) return values[left]
+                val mid = (left + right) ushr 1
+                return prior(node * 2 + 1, mid, right) ?: prior(node * 2, left, mid)
+            }
+            return prior(1, 0, leaf)
         }
         fun has(start: Long, end: Long): Boolean {
             val first = lower(start, inclusive = false)
@@ -308,9 +347,10 @@ class MidiControlIndex internal constructor(timeline: List<TrackEvent>) {
     } }
 
     /** Indexed binary holds. Exact raw intermediate/half-pedal points remain separately available. */
-    fun sustainHolds(channel: Int, startTick: Long, endTick: Long): List<SustainHold> {
+    fun sustainHolds(channel: Int, startTick: Long, endTick: Long, limit: Int = Int.MAX_VALUE): List<SustainHold> {
+        require(limit >= 0)
         require(channel in 0..15 && startTick >= 0 && endTick >= startTick)
-        if (startTick == endTick) return emptyList()
+        if (startTick == endTick || limit == 0) return emptyList()
         val values = holds[channel].value
         var lo = 0
         var hi = values.size
@@ -322,7 +362,7 @@ class MidiControlIndex internal constructor(timeline: List<TrackEvent>) {
         val out = ArrayList<SustainHold>()
         for (i in lo until values.size) {
             val h = values[i]
-            if (h.start.tick >= endTick) break
+            if (h.start.tick >= endTick || out.size >= limit) break
             val end = h.end?.tick
             val left = maxOf(startTick, h.start.tick)
             val right = minOf(endTick, end ?: endTick)

@@ -22,8 +22,8 @@ data class ProjectSession(val id: String)
 
 class AppModel(application: Application) : AndroidViewModel(application) {
     private val resolver = application.contentResolver
-    private val store = ProjectStore(File(application.filesDir, "projects"))
-    private val audioDirectory = File(application.filesDir, "soundfont").apply { mkdirs() }
+    private val store by lazy { ProjectStore(File(application.filesDir, "projects")) }
+    private val audioDirectory = File(application.filesDir, "soundfont")
     private val soundFont = File(audioDirectory, "custom.sf2")
     val engine = SoundFontEngine(application)
     var projects by mutableStateOf(emptyList<ProjectInfo>())
@@ -70,18 +70,19 @@ class AppModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
-            val loaded = withContext(Dispatchers.IO) {
+            val (loaded, customBank) = withContext(Dispatchers.IO) {
                 audioLock.withLock {
                     runCatching {
-                        val fontLoaded = if (soundFont.exists()) engine.loadSoundFont(soundFont.absolutePath) else false
-                        (fontLoaded || engine.loadDefaultSoundFont()) &&
+                        val custom = soundFont.isFile && engine.loadSoundFont(soundFont.absolutePath)
+                        val ready = (custom || engine.loadDefaultSoundFont()) &&
                             (!foreground || !editorActive || engine.start())
-                    }.getOrDefault(false)
+                        ready to custom
+                    }.getOrDefault(false to false)
                 }
             }
             soundFontLoading = false
             soundFontStatus = if (loaded) {
-                if (soundFont.exists()) "SoundFont ready" else "General MIDI SoundFont ready"
+                if (customBank) "SoundFont ready" else "General MIDI SoundFont ready"
             } else "SoundFont unavailable"
             if (!loaded) show("SoundFont could not start. MIDI editing and export are still available.")
             else ensureOutputForEditor()
@@ -105,7 +106,6 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     /** Heavy lazy MIDI analysis is completed on a worker before the editor receives
      * its first immutable snapshot. No first-frame full-song sort/index on Compose. */
     private fun prepareForEditor(project: MidiProject): MidiProject {
-        project.notes()
         val notes = project.noteIndex
         // Prime each reused per-track ID table before a selection or edit.
         project.tracks.forEach { track ->
@@ -254,6 +254,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
                 val displayName = withContext(Dispatchers.IO) { documentName(uri) }
                 require(displayName?.endsWith(".sf2", ignoreCase = true) == true) { "Select a SoundFont (.sf2) file" }
                 withContext(Dispatchers.IO) { audioLock.withLock {
+                    check(audioDirectory.isDirectory || audioDirectory.mkdirs()) { "Cannot open SoundFont storage" }
                     val tmp = File.createTempFile("font-", ".sf2", audioDirectory)
                     try {
                         val limit = 128L * 1024L * 1024L
@@ -335,12 +336,11 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         // snapshot can still be committed atomically after an in-flight save;
         // neither disk serialization nor native worker join blocks main.
         val finalSnapshot = working?.takeIf { !saved }
-        val finalStore = store
         val finalStorageLock = storageLock
         val finalEngine = engine
         val finalAudioLock = audioLock
         if (finalSnapshot != null) CoroutineScope(Dispatchers.IO).launch {
-            try { finalStorageLock.withLock { finalStore.save(finalSnapshot) } }
+            try { finalStorageLock.withLock { store.save(finalSnapshot) } }
             catch (_: Exception) { android.util.Log.w("MiniDAW", "Final local project save failed") }
         }
         CoroutineScope(Dispatchers.IO).launch {

@@ -28,6 +28,23 @@ class ProjectStoreTest {
         assertTrue(second.list().isEmpty())
     }
 
+    @Test fun renamePreservesExactEmbeddedMidiAndFailedRenameKeepsOriginal() {
+        val folder = temp.newFolder("rename-payload")
+        val store = ProjectStore(folder)
+        val opened = store.create(MidiProject.blank("Before"))
+        val file = java.io.File(folder, "${opened.id}.mdw")
+        fun payload(): ByteArray = java.io.DataInputStream(file.inputStream()).use { input ->
+            input.readInt(); input.readUTF()
+            ByteArray(input.readInt()).also { input.readFully(it) }
+        }
+        val before = payload()
+        store.rename(opened.id, "After")
+        assertArrayEquals(before, payload())
+        assertEquals("After", store.open(opened.id).project.name)
+        assertThrows(IllegalArgumentException::class.java) { store.rename(opened.id, "  ") }
+        assertArrayEquals(before, payload())
+    }
+
     @Test fun filenameValidation() {
         assertEquals("A_B.mid", ProjectStore.exportFileName("A/B"))
         assertEquals("Demo.MID", ProjectStore.exportFileName("Demo.MID"))

@@ -42,6 +42,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.first
 
 internal val Panel = Color(0xFF101010)
 internal val SurfaceDark = Color(0xFF000000)
@@ -52,8 +53,29 @@ internal val Selection = Color.White
 internal val TrackColors = listOf(Color(0xFFD17DA7),Color(0xFF78B4CE),Color(0xFF8DB57C),Color(0xFFD2AD73),Color(0xFFAE9BD1),Color(0xFF6EB8A8))
 internal fun trackColor(index:Int)=TrackColors[index.mod(TrackColors.size)]
 internal data class CcPoint(val trackId:Long,val id:Long,val tick:Long,val value:Int)
-private data class DomainFrame(val a:Long,val b:Long,val high:Int,val low:Int,val ids:Set<Long>)
-private data class DragNote(val note:MidiNote,val start:Long,val end:Long,val key:Int)
+internal class DomainFrame(val a:Long,val b:Long,val high:Int,val low:Int,val ids:Set<Long>,
+                          val minStart:Long,val minPitch:Int,val maxPitch:Int){
+    fun contains(t:Long,k:Int)=t in a..b&&k in low..high
+    fun moved(dt:Long,dk:Int,resize:Boolean)=if(resize)
+        DomainFrame(a,(b+dt).coerceAtLeast(a),high,low,ids,minStart,minPitch,maxPitch)
+    else DomainFrame((a+dt).coerceAtLeast(0L),(b+dt).coerceAtLeast(0L),(high+dk).coerceIn(0,127),
+        (low+dk).coerceIn(0,127),ids,minStart+dt,minPitch+dk,maxPitch+dk)
+}
+/** One group snapshot per gesture, never a copy of the selected ID set per pointer event. */
+internal class DragGroup(val ids:Set<Long>,val preview:List<MidiNote>,val frame:DomainFrame?,
+    val minTick:Long,val minPitch:Int,val maxPitch:Int,val anchor:Long,val resize:Boolean)
+internal data class DragDraft(val group:DragGroup,val dt:Long,val dk:Int)
+private class VelocityDraft(val ids:Set<Long>,val notes:List<MidiNote>,val value:Int)
+/** Roll + automation lanes observe the same playhead and note manipulation until commit. */
+internal class RollInteraction{
+    // Three bounded entries (active roll, ghost, velocity). Reopening a panel can immediately
+    // reuse its last exact preview at this revision and viewport rather than rebuilding it.
+    internal class Sample(val index:MidiNoteIndex,val trackId:Long?,val view:RollViewport,val budget:Int,val list:List<MidiNote>)
+    val samples=arrayOfNulls<Sample>(3)
+    val moving=mutableStateOf<DragDraft?>(null)
+    val submitted=mutableStateOf<DragDraft?>(null)
+    val scrub=mutableStateOf<Long?>(null)
+}
 private data class SustainDrag(val hold:SustainHold?,val start:Long,val end:Long)
 
 private class Metrics(val view:RollViewport,val width:Float,val height:Float,val gutter:Float,val ruler:Float){
@@ -75,7 +97,7 @@ private class Metrics(val view:RollViewport,val width:Float,val height:Float,val
 private fun tickGridStart(tick:Long,step:Long):Long=tick/step*step
 private fun snapped(tick:Long,grid:Long)=snapTo(tick,grid)
 private fun limitPreview(width:Float,height:Float):Int =
-    (width*height/2800f).toInt().coerceIn(240,1600)
+    ((width*height/2800f).toInt()/80*80).coerceIn(240,1600)
 
 /**
  * Latest-wins render preparation. A pinch immediately transforms the last domain-coordinate
@@ -84,17 +106,23 @@ private fun limitPreview(width:Float,height:Float):Int =
  */
 @Composable
 private fun rememberNotePreview(index:MidiNoteIndex,trackId:Long?,viewport:State<RollViewport>,
-                                budget:IntState,pitches:Boolean,enabled:Boolean=true):State<List<MidiNote>>{
-    val sample=remember(trackId,pitches){mutableStateOf<List<MidiNote>>(emptyList(),referentialEqualityPolicy())}
+                                budget:IntState,pitches:Boolean,store:RollInteraction,slot:Int,enabled:Boolean=true):State<List<MidiNote>?>{
+    val sample=remember(index,trackId,pitches,store,slot){mutableStateOf(
+        store.samples[slot]?.takeIf{it.index===index && it.trackId==trackId && it.view==viewport.value}?.list,
+        referentialEqualityPolicy())}
     val currentIndex by rememberUpdatedState(index)
     LaunchedEffect(index,trackId,viewport,pitches,enabled){
         if(!enabled){sample.value=emptyList();return@LaunchedEffect}
         snapshotFlow{viewport.value to budget.intValue}.conflate().collectLatest{(v,maxItems)->
+            val cached=store.samples[slot]
+            if(cached!=null && cached.index===index && cached.trackId==trackId && cached.view==v && cached.budget==maxItems){
+                sample.value=cached.list;return@collectLatest
+            }
             val prepared=withContext(Dispatchers.Default){
                 index.preview(trackId,v.startTick,v.endTick,if(pitches)v.lowKey else 0,
                     if(pitches)v.highKey else 127,maxItems.coerceAtLeast(1))
             }
-            if(currentIndex===index&&viewport.value==v&&budget.intValue==maxItems)sample.value=prepared
+            if(currentIndex===index&&viewport.value==v&&budget.intValue==maxItems){store.samples[slot]=RollInteraction.Sample(index,trackId,v,maxItems,prepared);sample.value=prepared}
         }
     }
     return sample
@@ -102,13 +130,13 @@ private fun rememberNotePreview(index:MidiNoteIndex,trackId:Long?,viewport:State
 private data class HoldVisual(val start:Long,val end:Long,val id:Long?)
 @Composable
 private fun rememberSustainPreview(index:MidiControlIndex,channel:Int,viewport:State<RollViewport>,
-                                   ppq:Int,budget:IntState):State<List<HoldVisual>>{
-    val sample=remember(channel){mutableStateOf<List<HoldVisual>>(emptyList(),referentialEqualityPolicy())}
+                                   ppq:Int,budget:IntState):State<List<HoldVisual>?>{
+    val sample=remember(index,channel){mutableStateOf<List<HoldVisual>?>(null,referentialEqualityPolicy())}
     val currentIndex by rememberUpdatedState(index)
     LaunchedEffect(index,channel,viewport,ppq){
         snapshotFlow{viewport.value to budget.intValue}.conflate().collectLatest{(v,widthBudget)->
             val prepared=withContext(Dispatchers.Default){
-                val exact=if(v.span/ppq<=1024)index.sustainHolds(channel,v.startTick,v.endTick)else emptyList()
+                val exact=if(v.span/ppq<=1024)index.sustainHolds(channel,v.startTick,v.endTick,limit=1001)else emptyList()
                 if(v.span/ppq<=1024&&exact.size<=1000)
                     exact.map{HoldVisual(it.startTick,it.endTick,it.startEvent.event.id)}
                 else{
@@ -134,16 +162,16 @@ private fun Paint.setColorAlpha(rgb:Int,alpha:Int){color=(rgb and 0x00FFFFFF) or
 internal fun PianoRollCanvas(
     modifier:Modifier,index:MidiNoteIndex,trackId:Long,ghost:Boolean,selected:Set<Long>,color:Color,
     viewport:MutableState<RollViewport>,ppq:Int,duration:Long,grid:Long,playheadProvider:()->Long,
-    selectTool:Boolean,canPaste:Boolean,
+    selectTool:Boolean,editable:Boolean,interaction:RollInteraction,
     onSeek:(Long)->Unit,onAdd:(Int,Long)->Unit,onSelect:(Set<Long>)->Unit,
-    onEdit:(MidiNote,Long,Long,Int)->Unit,onHold:(Long,Int,Float,Float)->Unit,
+    onTransform:(Set<Long>,Long,Int,Boolean,(Boolean)->Unit)->Unit,onManipulate:()->Unit,onHold:(Long,Int,Float,Float)->Unit,
     onPreview:(Int)->Unit,onViewportChanged:()->Unit,meters:List<Meter>,recordedPreview:()->List<NewMidiNote>
 ){
     val den=LocalDensity.current
     val insets=WindowInsets.displayCutout.union(WindowInsets.safeGestures)
     val safeLeft=insets.getLeft(den,LocalLayoutDirection.current).toFloat()
     val safeTop=0f // the separate top grip already reserves physical top cutout
-    val gutter=with(den){38.dp.toPx()}+safeLeft
+    val gutter=with(den){48.dp.toPx()}+safeLeft
     val ruler=with(den){25.dp.toPx()}+safeTop
     val labelSize=with(den){10.sp.toPx()}
     val labelPaint=remember(den){Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply{textSize=labelSize}}
@@ -152,38 +180,49 @@ internal fun PianoRollCanvas(
     val ghostBudget=remember{derivedStateOf{(budget.intValue/3).coerceAtLeast(80)}}
     val ghostBudgetState=remember{mutableIntStateOf(160)}
     LaunchedEffect(budget){snapshotFlow{ghostBudget.value}.collectLatest{ghostBudgetState.intValue=it}}
-    val noteSample=rememberNotePreview(index,trackId,viewport,budget,true)
-    val ghostSample=rememberNotePreview(index,null,viewport,ghostBudgetState,true,ghost)
+    val noteSample=rememberNotePreview(index,trackId,viewport,budget,true,interaction,0)
+    val ghostSample=rememberNotePreview(index,null,viewport,ghostBudgetState,true,interaction,1,ghost)
     val frameScope=rememberCoroutineScope()
     val frameGeneration=remember{longArrayOf(0)}
     val currentIndex by rememberUpdatedState(index)
     val currentTrack by rememberUpdatedState(trackId)
-    val currentSelection by rememberUpdatedState(selected)
     val selectMode by rememberUpdatedState(selectTool)
-    val pasteMode by rememberUpdatedState(canPaste)
+    val writable by rememberUpdatedState(editable)
     val add by rememberUpdatedState(onAdd);val seek by rememberUpdatedState(onSeek)
-    val select by rememberUpdatedState(onSelect);val edit by rememberUpdatedState(onEdit);val hold by rememberUpdatedState(onHold)
+    val select by rememberUpdatedState(onSelect);val edit by rememberUpdatedState(onTransform);val beginManipulation by rememberUpdatedState(onManipulate);val hold by rememberUpdatedState(onHold)
     val audition by rememberUpdatedState(onPreview);val viewportChanged by rememberUpdatedState(onViewportChanged)
     val cursor by rememberUpdatedState(playheadProvider)
     val take by rememberUpdatedState(recordedPreview)
     val liveFrame=remember{mutableStateOf<Rect?>(null)}
-    val marked=remember(index,trackId){mutableStateOf<DomainFrame?>(null)}
-    val moveNote=remember{mutableStateOf<DragNote?>(null)}
-    val draftSeek=remember{mutableStateOf<Long?>(null)}
+    val marked=remember(trackId){mutableStateOf<DomainFrame?>(null)}
+    val moveNote=interaction.moving
+    val pending=interaction.submitted
+    val maskedIds=remember(trackId,interaction){derivedStateOf(referentialEqualityPolicy()){(moveNote.value?:pending.value)?.group?.ids}}
+    // An edit's next index replaces the last preview; do not show its source positions for a frame.
+    var previousIndex by remember(trackId){mutableStateOf(index,referentialEqualityPolicy())}
+    LaunchedEffect(index,trackId){
+        if(previousIndex!==index){
+            val submitted=pending.value
+            if(submitted!=null){
+                snapshotFlow{noteSample.value!=null}.first{it}
+                if(pending.value===submitted)pending.value=null
+            }else marked.value=null
+            previousIndex=index
+        }
+    }
+    val draftSeek=interaction.scrub
     LaunchedEffect(selected){if(marked.value?.ids!=selected)marked.value=null}
     Box(modifier.background(SurfaceDark).onSizeChanged{budget.intValue=limitPreview((it.width-gutter).coerceAtLeast(1f),(it.height-ruler).coerceAtLeast(1f))}.semantics{
         contentDescription="Piano roll. Hold and drag to select an area; Editing tools has accessible controls."
     }.pointerInput(index,trackId,grid,gutter,ruler,ppq,duration){
         fun metrics()=Metrics(viewport.value,size.width.toFloat(),size.height.toFloat(),gutter,ruler)
         fun hit(g:Metrics,p:Offset):MidiNote?{
-            if(p.x<gutter||p.y<ruler)return null
+            if(p.x<gutter||p.y<ruler||!writable)return null
             val key=g.keyAt(p.y)
             val tolerance=with(den){4.dp.toPx()}
             val a=g.tickAt(p.x-tolerance);val b=g.tickAt(p.x+tolerance).coerceAtLeast(a+1)
             // Exact interval lookup, never use the decimated draw sample for hit-testing.
-            return index.query(trackId,a,b,key,key).asReversed().firstOrNull{
-                val r=g.rect(it);p.x>=r.left-tolerance&&p.x<=r.right+tolerance&&p.y>=r.top-1&&p.y<=r.bottom+1
-            }
+            return index.hitNote(trackId,a,b,key)?.takeIf{val r=g.rect(it);p.x>=r.left-tolerance&&p.x<=r.right+tolerance&&p.y>=r.top-1&&p.y<=r.bottom+1}
         }
         fun showContext(g:Metrics,tick:Long,key:Int,p:Offset){
             hold(tick,key,(p.x/g.width.coerceAtLeast(1f)).coerceIn(0f,1f),(p.y/g.height.coerceAtLeast(1f)).coerceIn(0f,1f))
@@ -194,6 +233,7 @@ internal fun PianoRollCanvas(
             val origin=first.position
             val base=metrics()
             val initialNote=hit(base,origin)
+            val existing=marked.value?.takeIf{it.ids.isNotEmpty() && writable && it.contains(base.tickAt(origin.x),base.keyAt(origin.y)) && origin.x>=gutter && origin.y>=ruler}
             val inGrid=origin.x>=gutter&&origin.y>=ruler
             var last=first;var moved=false;var released=false
             var pair:List<Offset>?=null
@@ -210,29 +250,57 @@ internal fun PianoRollCanvas(
             }
             val held=quick==null
             if(released&&!moved){
-                marked.value=null
+                if(existing==null)marked.value=null
                 when{
                     origin.x in safeLeft..gutter && origin.y>=ruler->audition(base.keyAt(origin.y))
                     origin.x>=gutter && origin.y<ruler->seek(snapped(base.tickAt(origin.x),grid))
+                    existing!=null->{select(existing.ids);showContext(base,snapped(base.tickAt(origin.x),grid),base.keyAt(origin.y),origin)}
                     initialNote!=null->{select(setOf(initialNote.onEventId));showContext(base,snapped(base.tickAt(origin.x),grid),initialNote.key,origin)}
-                    inGrid&&!selectMode->add(base.keyAt(origin.y),snapped(base.tickAt(origin.x),grid))
+                    inGrid&&!selectMode&&writable->add(base.keyAt(origin.y),snapped(base.tickAt(origin.x),grid))
                     else->select(emptySet())
                 }
                 return@awaitEachGesture
             }
-            val rectangle=inGrid&&(held||selectMode)&&pair==null
-            val noteDrag=inGrid&&!rectangle&&initialNote!=null&&pair==null
-            val resize=noteDrag&&base.rect(initialNote!!).width>with(den){14.dp.toPx()}&&
-                base.rect(initialNote).right-origin.x<=min(with(den){14.dp.toPx()},base.rect(initialNote).width*.38f)
+            val handlePx=with(den){14.dp.toPx()}
+            val explicitlySelecting=selectMode
+            val existingFrame=existing
+            val noteRect=initialNote?.let(base::rect)
+            val edge=noteRect!=null && origin.x>=noteRect.left+noteRect.width*.58f && abs(noteRect.right-origin.x)<=handlePx
+            // A held individual note always stretches; dragging its body without a hold moves it.
+            // Short notes are not excluded, and touch slop only starts a gesture (never its duration).
+            val canEdit=writable&&inGrid&&pair==null&&(existingFrame!=null||!explicitlySelecting&&initialNote!=null)
+            val resize=canEdit && (if(existingFrame!=null) (abs(base.x(existingFrame.b)-origin.x)<=handlePx) else held||edge)
+            val rectangle=writable&&inGrid&&pair==null&&(!canEdit)&&(held||explicitlySelecting)
+            val group=if(canEdit) {
+                val ids=existingFrame?.ids?:setOf(initialNote!!.onEventId)
+                val subset=if(existingFrame!=null){
+                    val visible=noteSample.value.orEmpty().filter{it.onEventId in ids}
+                    if(visible.isEmpty())ids.asSequence().take(1).mapNotNull(index::byId).toList()else visible
+                }else listOf(initialNote!!)
+                DragGroup(ids,subset,existingFrame,existingFrame?.minStart?:initialNote!!.startTick,
+                    existingFrame?.minPitch?:initialNote!!.key,existingFrame?.maxPitch?:initialNote!!.key,
+                    if(resize)existingFrame?.b?:initialNote!!.endTick else existingFrame?.a?:initialNote!!.startTick,resize)
+            }else null
+            fun moveTo(p:Offset){
+                val groupNow=group?:return
+                val raw=base.tickAt(p.x)-base.tickAt(origin.x)
+                val delta=if(raw==0L)0L else snapped((groupNow.anchor+raw).coerceAtLeast(0),grid)-groupNow.anchor
+                val pitch=if(groupNow.resize)0 else (-((p.y-origin.y)/base.row).roundToInt()).coerceIn(-groupNow.minPitch,127-groupNow.maxPitch)
+                moveNote.value=DragDraft(groupNow,if(groupNow.resize)delta else delta.coerceAtLeast(-groupNow.minTick),pitch)
+            }
             val seeking=origin.y<ruler&&origin.x>=gutter&&pair==null
             var end=last.position;var previous=origin
             var transformed=pair!=null
             var panned=false
             var cancelled=false
-            if(rectangle)liveFrame.value=Rect(origin.x,origin.y,origin.x,origin.y)
+            if(rectangle){marked.value=null;liveFrame.value=Rect(origin.x,origin.y,origin.x,origin.y)}
+            var manipulationStarted=false
+            fun begin(){if(!manipulationStarted){beginManipulation();manipulationStarted=true}}
             try{
                 // A first motion beyond touch slop must be reflected immediately, not only at UP.
-                if(moved&&pair==null&&!rectangle&&!noteDrag&&!seeking){
+                if(moved&&pair==null&&group!=null){begin();moveTo(end)}
+                if(moved&&seeking){begin();draftSeek.value=snapped(base.tickAt(end.x),grid)}
+                if(moved&&pair==null&&!rectangle&&group==null&&!seeking){
                     val g=metrics()
                     viewport.value=g.view.transform(g.fx(origin.x),g.fy(origin.y),g.fx(end.x),g.fy(end.y),1.0,1.0,ppq,duration)
                     previous=end;panned=true
@@ -271,15 +339,8 @@ internal fun PianoRollCanvas(
                     if((end-origin).getDistance()>viewConfiguration.touchSlop)moved=true
                     when{
                         rectangle->liveFrame.value=Rect(min(origin.x,end.x),min(origin.y,end.y),max(origin.x,end.x),max(origin.y,end.y))
-                        noteDrag&&moved->{
-                            val n=initialNote!!
-                            val delta=(base.tickAt(end.x)-base.tickAt(origin.x))
-                            val key=(n.key-((end.y-origin.y)/base.row).roundToInt()).coerceIn(0,127)
-                            val start=snapped((n.startTick+delta).coerceAtLeast(0),grid)
-                            moveNote.value=if(resize)DragNote(n,n.startTick,max(n.startTick+1,snapped(n.endTick+delta,grid)),n.key)
-                                else DragNote(n,start,start+(n.endTick-n.startTick),key)
-                        }
-                        seeking&&moved->draftSeek.value=snapped(base.tickAt(end.x),grid)
+                        group!=null&&moved->{begin();moveTo(end)}
+                        seeking&&moved->{begin();draftSeek.value=snapped(base.tickAt(end.x),grid)}
                         moved->{
                             val g=metrics()
                             viewport.value=g.view.transform(g.fx(previous.x),g.fy(previous.y),g.fx(end.x),g.fy(end.y),1.0,1.0,ppq,duration)
@@ -296,24 +357,39 @@ internal fun PianoRollCanvas(
                             val a=base.tickAt(r.left);val b=base.tickAt(r.right)
                             val k1=base.keyAt(r.top);val k2=base.keyAt(r.bottom)
                             val request=++frameGeneration[0]
-                            marked.value=DomainFrame(a,b,max(k1,k2),min(k1,k2),currentSelection)
                             frameScope.launch{
-                                val ids=withContext(Dispatchers.Default){
+                                val picked=withContext(Dispatchers.Default){
                                     val exact=index.query(trackId,min(a,b),max(a,b),min(k1,k2),max(k1,k2))
-                                    MidiFrame.select(exact,a,b,k1,k2)
+                                    val ids=MidiFrame.select(exact,a,b,k1,k2)
+                                    val members=exact.filter{it.onEventId in ids}
+                                    DomainFrame(min(a,b),max(a,b),max(k1,k2),min(k1,k2),ids,
+                                        members.minOfOrNull{it.startTick}?:min(a,b),members.minOfOrNull{it.key}?:0,members.maxOfOrNull{it.key}?:127)
                                 }
                                 if(request==frameGeneration[0]&&currentIndex===index&&currentTrack==trackId){
-                                    marked.value=DomainFrame(a,b,max(k1,k2),min(k1,k2),ids)
-                                    select(ids);showContext(base,snapped(min(a,b),grid),max(k1,k2),r.topLeft)
+                                    marked.value=picked.takeIf{it.ids.isNotEmpty()};select(picked.ids)
+                                    showContext(base,snapped(min(a,b),grid),max(k1,k2),r.topLeft)
                                 }
                             }
                         }
-                        held&&inGrid&&!moved->{
-                            marked.value=null
-                            select(if(initialNote!=null&&!pasteMode)setOf(initialNote.onEventId)else emptySet())
+                        held&&inGrid&&!moved&&writable->{
+                            if(existingFrame==null)marked.value=null
+                            select(existingFrame?.ids?:if(initialNote!=null)setOf(initialNote.onEventId)else emptySet())
                             showContext(base,snapped(base.tickAt(origin.x),grid),base.keyAt(origin.y),origin)
                         }
-                        noteDrag&&moved->moveNote.value?.let{d->marked.value=null;select(setOf(d.note.onEventId));edit(d.note,d.start,d.end,d.key)}
+                        group!=null&&moved->moveNote.value?.let{d->
+                            if(d.dt!=0L||d.dk!=0){
+                                val previousFrame=group.frame
+                                pending.value=d
+                                marked.value=previousFrame?.moved(d.dt,d.dk,group.resize)
+                                select(group.ids)
+                                edit(group.ids,d.dt,d.dk,group.resize){ok->
+                                    if(pending.value===d&&!ok){
+                                        pending.value=null
+                                        marked.value=previousFrame
+                                    }
+                                }
+                            }
+                        }
                         seeking->seek(draftSeek.value?:snapped(base.tickAt(end.x),grid))
                     }
                 }
@@ -373,7 +449,8 @@ internal fun PianoRollCanvas(
                     }
                 }
             }
-            val notes=noteSample.value
+            val notes=noteSample.value.orEmpty()
+            val masked=maskedIds.value
             val rgb=color.toArgb()
             clipRect(gutter,ruler,size.width,size.height){
                 fun render(n:MidiNote,other:Boolean){
@@ -390,8 +467,8 @@ internal fun PianoRollCanvas(
                         native.drawText(midiKeyName(n.key),r.left+3,r.top+r.height*.77f,labelPaint)
                     }
                 }
-                if(ghost)ghostSample.value.forEach{if(it.trackId!=trackId)render(it,true)}
-                notes.forEach{render(it,false)}
+                if(ghost)ghostSample.value.orEmpty().forEach{if(it.trackId!=trackId)render(it,true)}
+                notes.forEach{if(masked?.contains(it.onEventId)!=true)render(it,false)}
             }
         }
         // Only this small layer reads per-frame cursor and transient gesture state.
@@ -401,17 +478,24 @@ internal fun PianoRollCanvas(
             val x=g.x(seekTick)
             if(x in gutter..size.width)drawLine(Color.White,Offset(x,0f),Offset(x,size.height),with(den){1.dp.toPx()})
             clipRect(gutter,ruler,size.width,size.height){
-                val pending=take()
+                val takeNotes=take()
                 // Completed notes in the current take remain visible without rebuilding the
                 // immutable project/index per note-off. Only the recent bounded live overlay.
-                for(i in (pending.size-512).coerceAtLeast(0) until pending.size){
-                    val n=pending[i]
+                for(i in (takeNotes.size-512).coerceAtLeast(0) until takeNotes.size){
+                    val n=takeNotes[i]
                     if(n.trackId==trackId&&n.endTick>=v.startTick&&n.startTick<=v.endTick&&n.key in v.lowKey..v.highKey){
                         val r=g.rect(n.startTick,n.endTick,n.key);drawRect(color,r.topLeft,r.size)
                     }
                 }
-                moveNote.value?.let{d->val r=g.rect(d.start,d.end,d.key);drawRect(color,r.topLeft,r.size);drawRect(Color.White,r.topLeft,r.size,style=Stroke(1.5f))}
-                val r=liveFrame.value?:marked.value?.let{Rect(g.x(min(it.a,it.b)),g.y(it.high),g.x(max(it.a,it.b)),g.y(it.low)+g.row.toFloat())}
+                val d=moveNote.value?:pending.value
+                d?.group?.preview?.forEach{n->
+                    val start=if(d.group.resize)n.startTick else n.startTick+d.dt
+                    val end=if(d.group.resize)maxOf(n.startTick+1,n.endTick+d.dt)else n.endTick+d.dt
+                    val r=g.rect(start,end,n.key+d.dk)
+                    drawRect(color,r.topLeft,r.size);drawRect(Color.White,r.topLeft,r.size,style=Stroke(1.5f))
+                }
+                val frame=moveNote.value?.let{it.group.frame?.moved(it.dt,it.dk,it.group.resize)}?:marked.value
+                val r=liveFrame.value?:frame?.let{Rect(g.x(min(it.a,it.b)),g.y(it.high),g.x(max(it.a,it.b)),g.y(it.low)+g.row.toFloat())}
                 if(r!=null){
                     val l=max(gutter,r.left);val t=max(ruler,r.top);val right=min(size.width,r.right);val bottom=min(size.height,r.bottom)
                     if(right>l&&bottom>t){
@@ -427,37 +511,56 @@ internal fun PianoRollCanvas(
 @Composable
 internal fun VelocityCanvas(
     modifier:Modifier,index:MidiNoteIndex,trackId:Long,selected:Set<Long>,color:Color,
-    viewport:State<RollViewport>,ppq:Int,playheadProvider:()->Long,onEdit:(List<MidiNote>,Int)->Unit,onSelect:(Set<Long>)->Unit
+    viewport:State<RollViewport>,ppq:Int,playheadProvider:()->Long,interaction:RollInteraction,editable:Boolean,onEdit:(Set<Long>,Int,(Boolean)->Unit)->Unit,onSelect:(Set<Long>)->Unit
 ){
     val den=LocalDensity.current
     val safeLeft=WindowInsets.displayCutout.union(WindowInsets.safeGestures).getLeft(den,LocalLayoutDirection.current).toFloat()
-    val gutter=with(den){38.dp.toPx()}+safeLeft
+    val gutter=with(den){48.dp.toPx()}+safeLeft
     val budget=remember{mutableIntStateOf(600)}
-    val noteSample=rememberNotePreview(index,trackId,viewport,budget,false)
+    val noteSample=rememberNotePreview(index,trackId,viewport,budget,false,interaction,2)
     val laneLabel=remember(den){Paint(Paint.ANTI_ALIAS_FLAG).apply{textSize=with(den){9.sp.toPx()};this.color=0xFFB0B0B0.toInt()}}
     val selection by rememberUpdatedState(selected)
     val edit by rememberUpdatedState(onEdit);val select by rememberUpdatedState(onSelect);val cursor by rememberUpdatedState(playheadProvider)
-    val draft=remember{mutableStateOf<Pair<Set<Long>,Int>?>(null)}
+    val writable by rememberUpdatedState(editable)
+    val draft=remember(trackId){mutableStateOf<VelocityDraft?>(null)}
+    val pending=remember(trackId){mutableStateOf<VelocityDraft?>(null)}
+    val hidden=remember(trackId,interaction){derivedStateOf(referentialEqualityPolicy()){
+        (draft.value?:pending.value)?.ids?:(interaction.moving.value?:interaction.submitted.value)?.group?.ids
+    }}
+    var prev by remember(trackId){mutableStateOf(index,referentialEqualityPolicy())}
+    LaunchedEffect(index,trackId){
+        if(prev!==index){val old=pending.value;snapshotFlow{noteSample.value!=null}.first{it}
+            if(old===pending.value)pending.value=null;prev=index}
+    }
     Box(modifier.background(SurfaceDark).onSizeChanged{budget.intValue=(it.width/2).coerceIn(160,1000)}.semantics{contentDescription="Velocity lane. Drag a note bar up or down; exact values in Edit notes."}
         .pointerInput(index,trackId,gutter){
             awaitEachGesture {
                 val down=awaitFirstDown(requireUnconsumed=false)
-                if(down.position.x<gutter)return@awaitEachGesture
+                if(!writable||down.position.x<gutter)return@awaitEachGesture
                 val g=Metrics(viewport.value,size.width.toFloat(),size.height.toFloat(),gutter,0f)
                 val radius=with(den){14.dp.toPx()}
                 val a=g.tickAt(down.position.x-radius);val b=g.tickAt(down.position.x+radius).coerceAtLeast(a+1)
-                val candidates=index.query(trackId,a,b).filter{abs(g.x(it.startTick)-down.position.x)<=radius}
-                val n=candidates.filter{it.onEventId in selection}.minByOrNull{abs(g.x(it.startTick)-down.position.x)}
-                    ?:candidates.minByOrNull{abs(g.x(it.startTick)-down.position.x)}?:return@awaitEachGesture
+                val tick=g.tickAt(down.position.x)
+                val selectedOne=if(selection.size==1)selection.firstOrNull()?.let(index::byId)else null
+                val n=selectedOne?.takeIf{it.trackId==trackId && abs(g.x(it.startTick)-down.position.x)<=radius}
+                    ?:index.nearestOnset(trackId,tick,max(tick-a,b-tick))?:return@awaitEachGesture
                 val ids=if(n.onEventId in selection)selection else setOf(n.onEventId)
+                val affected=if(ids.size==1)listOf(n)else noteSample.value.orEmpty().filter{it.onEventId in ids}
                 fun value(y:Float)=((1f-y/size.height.coerceAtLeast(1))*127).roundToInt().coerceIn(1,127)
-                var last=down;var v=value(last.position.y);draft.value=ids to v
+                var last=down;var v=value(last.position.y);draft.value=VelocityDraft(ids,affected,v)
+                var cancelled=false
                 try{
                     while(last.pressed){
-                        last=awaitPointerEvent().changes.firstOrNull{it.id==down.id}?:break
-                        v=value(last.position.y);draft.value=ids to v;last.consume()
+                        val e=awaitPointerEvent()
+                        if(e.changes.any{it.id!=down.id&&it.pressed}){cancelled=true;break}
+                        val next=e.changes.firstOrNull{it.id==down.id}
+                        if(next==null){cancelled=true;break}
+                        last=next;v=value(last.position.y)
+                        if(draft.value?.value!=v)draft.value=VelocityDraft(ids,affected,v)
+                        last.consume()
                     }
-                    select(ids);edit(ids.mapNotNull(index::byId),v)
+                    if(!cancelled){val submitted=draft.value;pending.value=submitted;select(ids)
+                        edit(ids,v){ok->if(!ok&&pending.value===submitted)pending.value=null}}
                 }finally{draft.value=null}
             }
         }
@@ -472,7 +575,9 @@ internal fun VelocityCanvas(
             drawContext.canvas.nativeCanvas.drawText("127",safeLeft+4,laneLabel.textSize+2,laneLabel)
             drawContext.canvas.nativeCanvas.drawText("1",safeLeft+4,size.height-3,laneLabel)
             clipRect(gutter,0f,size.width,size.height){
-                noteSample.value.forEach{n->
+                val hiddenIds=hidden.value
+                noteSample.value.orEmpty().forEach{n->
+                    if(hiddenIds?.contains(n.onEventId)==true)return@forEach
                     val x=g.x(n.startTick);if(x<gutter||x>size.width)return@forEach
                     val y=size.height*(1f-n.velocity/127f)
                     drawLine(if(n.onEventId in selected)Color.White else color,Offset(x,y),Offset(x,size.height),with(den){1.6.dp.toPx()})
@@ -482,9 +587,13 @@ internal fun VelocityCanvas(
         Canvas(Modifier.matchParentSize().graphicsLayer()){
             val g=Metrics(viewport.value,size.width,size.height,gutter,0f)
             val x=g.x(cursor());if(x in gutter..size.width)drawLine(Color.White,Offset(x,0f),Offset(x,size.height),1.5f)
-            draft.value?.let{(ids,v)->
-                val y=size.height*(1f-v/127f)
-                ids.asSequence().take(1000).mapNotNull(index::byId).forEach{n->val nx=g.x(n.startTick);if(nx in gutter..size.width)drawLine(Color.White,Offset(nx,y),Offset(nx,size.height),3f)}
+            val velocityDraft=draft.value?:pending.value
+            if(velocityDraft!=null){
+                val y=size.height*(1f-velocityDraft.value/127f)
+                velocityDraft.notes.forEach{n->val nx=g.x(n.startTick);if(nx in gutter..size.width)drawLine(Color.White,Offset(nx,y),Offset(nx,size.height),3f)}
+            }else (interaction.moving.value?:interaction.submitted.value)?.let{d->
+                d.group.preview.forEach{n->val nx=g.x(n.startTick+if(d.group.resize)0L else d.dt)
+                    if(nx in gutter..size.width){val y=size.height*(1f-n.velocity/127f);drawLine(Color.White,Offset(nx,y),Offset(nx,size.height),3f)}}
             }
         }
     }
@@ -494,24 +603,30 @@ internal fun VelocityCanvas(
 @Composable
 internal fun SustainCanvas(
     modifier:Modifier,index:MidiControlIndex,channel:Int,color:Color,viewport:State<RollViewport>,
-    ppq:Int,grid:Long,playheadProvider:()->Long,selected:SustainHold?,
-    onAdd:(Long,Long)->Unit,onSelect:(SustainHold?)->Unit,onEdit:(SustainHold,Long,Long)->Unit
+    ppq:Int,grid:Long,playheadProvider:()->Long,selected:SustainHold?,editable:Boolean,
+    onAdd:(Long,Long,(Boolean)->Unit)->Unit,onSelect:(SustainHold?)->Unit,onEdit:(SustainHold,Long,Long,(Boolean)->Unit)->Unit
 ){
     val den=LocalDensity.current
     val safeLeft=WindowInsets.displayCutout.union(WindowInsets.safeGestures).getLeft(den,LocalLayoutDirection.current).toFloat()
-    val gutter=with(den){38.dp.toPx()}+safeLeft
+    val gutter=with(den){48.dp.toPx()}+safeLeft
     val cursor by rememberUpdatedState(playheadProvider)
     val add by rememberUpdatedState(onAdd);val choose by rememberUpdatedState(onSelect);val edit by rememberUpdatedState(onEdit)
-    val draft=remember{mutableStateOf<SustainDrag?>(null)}
+    val draft=remember(channel){mutableStateOf<SustainDrag?>(null)}
+    val pending=remember(channel){mutableStateOf<SustainDrag?>(null)}
+    val hidden=remember(channel){derivedStateOf(referentialEqualityPolicy()){(draft.value?:pending.value)?.hold}}
+    val writable by rememberUpdatedState(editable)
     val selectedId=selected?.startEvent?.event?.id
     val budget=remember{mutableIntStateOf(300)}
     val heldSample=rememberSustainPreview(index,channel,viewport,ppq,budget)
+    var prev by remember(channel){mutableStateOf(index,referentialEqualityPolicy())}
+    LaunchedEffect(index,channel){if(prev!==index){val old=pending.value;snapshotFlow{heldSample.value!=null}.first{it}
+        if(old===pending.value)pending.value=null;prev=index}}
     val laneLabel=remember(den){Paint(Paint.ANTI_ALIAS_FLAG).apply{textSize=with(den){9.sp.toPx()};this.color=0xFFB0B0B0.toInt()}}
     Box(modifier.background(SurfaceDark).onSizeChanged{budget.intValue=(it.width/4).coerceIn(32,600)}.semantics{contentDescription="Sustain track. Tap a gap to add a pedal hold. Drag a hold or its ends to move or resize."}
         .pointerInput(index,channel,grid,gutter,ppq){
             awaitEachGesture{
                 val down=awaitFirstDown(requireUnconsumed=false)
-                if(down.position.x<gutter)return@awaitEachGesture
+                if(!writable||down.position.x<gutter)return@awaitEachGesture
                 val g=Metrics(viewport.value,size.width.toFloat(),size.height.toFloat(),gutter,0f)
                 val raw=g.tickAt(down.position.x);val start=snapped(raw,grid)
                 val held=index.sustainHolds(channel,raw,(raw+1).coerceAtLeast(raw)).firstOrNull()
@@ -520,10 +635,13 @@ internal fun SustainCanvas(
                 val actualEnd=held?.actualEndTick?:max(raw+ppq.toLong(),actualStart+ppq.toLong())
                 val leftHandle=held!=null&&abs(g.x(actualStart)-down.position.x)<=handle
                 val rightHandle=held!=null&&!leftHandle&&abs(g.x(actualEnd)-down.position.x)<=handle
-                var last=down;var moved=false;var nextStart=actualStart;var nextEnd=actualEnd
+                var last=down;var moved=false;var nextStart=actualStart;var nextEnd=actualEnd;var cancelled=false
                 try{
                     while(last.pressed){
-                        last=awaitPointerEvent().changes.firstOrNull{it.id==down.id}?:break
+                        val ev=awaitPointerEvent()
+                        val next=ev.changes.firstOrNull{it.id==down.id}
+                        if(next==null||ev.changes.any{it.id!=down.id&&it.pressed}){cancelled=true;break}
+                        last=next
                         if((last.position-down.position).getDistance()>viewConfiguration.touchSlop)moved=true
                         if(moved){
                             val delta=snapped(g.tickAt(last.position.x),grid)-start
@@ -537,16 +655,21 @@ internal fun SustainCanvas(
                         }
                         last.consume()
                     }
-                    if(held==null){
-                        choose(null)
-                        if(moved)add(nextStart,nextEnd)else{
-                            val limit=start+ppq.toLong().coerceAtLeast(1)
-                            val next=index.query(channel,64,start,limit).firstOrNull{it.event.tick>start}?.event?.tick
-                            val finish=if(next!=null)(next-1).coerceAtLeast(start+1)else limit
-                            add(start,finish)
-                        }
-                    }else if(moved){edit(held,nextStart,nextEnd);choose(null)}
-                    else choose(held)
+                    if(!cancelled){
+                        if(held==null){
+                            choose(null)
+                            if(!moved){
+                                val limit=start+ppq.toLong().coerceAtLeast(1)
+                                val next=index.query(channel,64,start,limit).firstOrNull{it.event.tick>start}?.event?.tick
+                                nextStart=start;nextEnd=if(next!=null)(next-1).coerceAtLeast(start+1)else limit
+                            }
+                            val sent=SustainDrag(null,nextStart,nextEnd);pending.value=sent
+                            add(nextStart,nextEnd){ok->if(!ok&&pending.value===sent)pending.value=null}
+                        }else if(moved && (actualStart!=nextStart||actualEnd!=nextEnd)){
+                            val sent=SustainDrag(held,nextStart,nextEnd);pending.value=sent
+                            edit(held,nextStart,nextEnd){ok->if(!ok&&pending.value===sent)pending.value=null};choose(null)
+                        }else choose(held)
+                    }
                 }finally{draft.value=null}
             }
         }
@@ -561,7 +684,10 @@ internal fun SustainCanvas(
             val h=size.height;val top=h*.19f;val bottom=h*.82f
             drawLine(Line,Offset(gutter,bottom),Offset(size.width,bottom),1f)
             clipRect(gutter,0f,size.width,size.height){
-                heldSample.value.forEach{hold->
+                val hiddenHold=hidden.value
+                heldSample.value.orEmpty().forEach{hold->
+                    if(hiddenHold!=null&&(hold.id==hiddenHold.startEvent.event.id ||
+                        hold.id==null&&hold.end>hiddenHold.actualStartTick&&hold.start<(hiddenHold.actualEndTick?:Long.MAX_VALUE)))return@forEach
                     val a=max(gutter,g.x(hold.start));val b=min(size.width,g.x(hold.end))
                     if(b>a){
                         val chosen=hold.id!=null&&hold.id==selectedId
@@ -574,7 +700,7 @@ internal fun SustainCanvas(
         Canvas(Modifier.matchParentSize().graphicsLayer()){
             val g=Metrics(viewport.value,size.width,size.height,gutter,0f)
             val x=g.x(cursor());if(x in gutter..size.width)drawLine(Color.White,Offset(x,0f),Offset(x,size.height),1.5f)
-            draft.value?.let{d->
+            (draft.value?:pending.value)?.let{d->
                 val a=max(gutter,g.x(d.start));val b=min(size.width,g.x(d.end));val y=size.height*.19f
                 if(b>a){
                     drawRect(color.copy(alpha=.45f),Offset(a,y),Size(b-a,size.height*.63f))

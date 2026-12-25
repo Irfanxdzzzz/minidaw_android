@@ -97,7 +97,7 @@ class EditorScreenSmoke {
             rule.onNodeWithContentDescription("Track 1: Piano").performTouchInput{doubleClick(center)}
             val roll=rule.onNodeWithContentDescription(rollDescription)
             roll.assertExists()
-            val x=with(rule.density){39.dp.toPx()}+safeLeft
+            val x=with(rule.density){49.dp.toPx()}+safeLeft
             val y=with(rule.density){26.dp.toPx()}
             roll.performTouchInput {
                 down(Offset(x,y))

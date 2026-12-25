@@ -13,6 +13,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -29,6 +30,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -177,7 +179,7 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
                 onOpen = model::open,
                 onRename = model::rename,
                 onDelete = model::delete,
-                onImport = { importMidi.launch(arrayOf("*/*")) },
+                onImport = { importMidi.launch(arrayOf("audio/midi", "audio/x-midi", "audio/mid", "audio/sp-midi", "application/x-midi", "application/octet-stream")) },
                 onPickSoundFont = {
                     if (model.soundFontLoading) model.show("SoundFont is loading")
                     else pickFont.launch(arrayOf("*/*"))
@@ -260,10 +262,6 @@ private fun ProjectHome(
                     modifier = Modifier.size(48.dp).semantics { contentDescription = "Project actions" }
                 ) { MenuDots() }
                 DropdownMenu(expanded = homeMenu, onDismissRequest = { homeMenu = false }) {
-                    DropdownMenuItem(text = { Text("Import MIDI") }, onClick = {
-                        homeMenu = false
-                        onImport()
-                    })
                     DropdownMenuItem(text = {
                         Column {
                             Text("SoundFont")
@@ -281,36 +279,53 @@ private fun ProjectHome(
             trackColor = SurfaceLine)
         else HorizontalDivider(color = SurfaceLine)
 
-        if (projects.isEmpty()) {
-            Column(
-                Modifier.weight(1f).fillMaxWidth().padding(horizontal = 28.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                ProjectGlyph(Modifier.size(44.dp), TextMuted)
-                Spacer(Modifier.height(18.dp))
-                Text("No projects yet", fontSize = 17.sp, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(6.dp))
-                Text("Create a project or import a MIDI file.", color = TextMuted,
-                    style = MaterialTheme.typography.bodySmall,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                Spacer(Modifier.height(10.dp))
-                TextButton(onClick = onImport, enabled = !busy) { Text("Import MIDI") }
-            }
-        } else {
-            Row(
-                Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Recent", fontSize = 13.sp, color = TextMuted, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.weight(1f))
-                Text("${projects.size} local", color = TextMuted, fontSize = 12.sp)
-            }
-            LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
-                items(projects, key = { it.id }) { project ->
-                    ProjectRow(project, busy, { onOpen(project.id) },
-                        { dialog = HomeDialog.Rename(project) }, { dialog = HomeDialog.Delete(project) })
+        // One library layout regardless of whether the first project exists. The document
+        // picker stays Android-owned; this app's launcher is always the first full-width row.
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(bottom = 20.dp)) {
+            item(key = "import") {
+                Surface(onClick = onImport, enabled = !busy,
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp),
+                    shape = RoundedCornerShape(16.dp), color = SurfacePanel, contentColor = White,
+                    border = BorderStroke(1.dp, SurfaceLine)) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 76.dp)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Canvas(Modifier.size(26.dp)) {
+                            val w = size.width; val h = size.height; val line = 1.6.dp.toPx()
+                            drawLine(White, Offset(w*.5f,h*.06f), Offset(w*.5f,h*.60f), line)
+                            drawLine(White, Offset(w*.29f,h*.40f), Offset(w*.5f,h*.61f), line)
+                            drawLine(White, Offset(w*.5f,h*.61f), Offset(w*.71f,h*.40f), line)
+                            drawLine(White, Offset(w*.1f,h*.59f), Offset(w*.1f,h*.87f), line)
+                            drawLine(White, Offset(w*.1f,h*.87f), Offset(w*.9f,h*.87f), line)
+                            drawLine(White, Offset(w*.9f,h*.87f), Offset(w*.9f,h*.59f), line)
+                        }
+                        Spacer(Modifier.width(15.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Import MIDI", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                            Text("Choose a .mid or .midi file from your device", color = TextMuted,
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text("›", modifier = Modifier.clearAndSetSemantics {}, color = White, fontSize = 24.sp)
+                    }
                 }
+            }
+            item(key = "recent-heading") {
+                Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 26.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("Recent projects", Modifier.weight(1f).semantics { heading() },
+                        fontSize = 15.sp, color = White, fontWeight = FontWeight.SemiBold)
+                    Text("${projects.size} local", color = TextMuted, fontSize = 12.sp)
+                }
+            }
+            if (projects.isEmpty()) item(key = "empty") {
+                Text("No projects yet", Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                    color = TextMuted, style = MaterialTheme.typography.bodyMedium)
+            }
+            items(projects, key = { it.id }) { project ->
+                ProjectRow(project, busy, { onOpen(project.id) },
+                    { dialog = HomeDialog.Rename(project) }, { dialog = HomeDialog.Delete(project) })
             }
         }
     }
@@ -383,7 +398,8 @@ private fun ProjectRow(info: ProjectInfo, busy: Boolean, open: () -> Unit, renam
                 Text(info.name, fontWeight = FontWeight.Medium, fontSize = 16.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(2.dp))
-                Text(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(info.modified)),
+                Text(remember(info.modified, androidx.compose.ui.platform.LocalConfiguration.current) {
+                    DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(info.modified)) },
                     color = TextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }

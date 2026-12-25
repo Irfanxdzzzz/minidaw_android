@@ -2,14 +2,14 @@
 
 Standalone local-first MIDI editor prototype for Android. Separate application ID: `game.papiano.midieditor`. No sign-in, server, Internet permission, audio/video encoder, or production credentials.
 
-## Workspace navigation (0.1.2)
+## Workspace navigation (0.1.3)
 
-- Portrait projects: create/open a local project, or use the top menu to import MIDI or choose a SoundFont. Rename and delete are in each project’s menu.
+- Portrait projects: create or reopen a local project, use the persistent **Import MIDI** row to choose a file from the Android system picker, or open the top menu to choose a SoundFont. Rename and delete are in each project’s menu.
 - Opening a project requests a fullscreen landscape arrangement. Tap track/clip for contextual actions; double-tap to open that track’s piano roll. Back returns to the arrangement before leaving the project.
 - Hold and drag over the timeline or piano roll to mark an area; contextual copy, paste, snap and delete operate on exact selected notes, not unrelated channel automation. Accessible selection controls provide a non-gesture route.
 - Swipe the piano-roll top grip down to return to arrangement. Swipe/drag the bottom title grip up to reveal the playing keyboard; the separate **Velocity** grip immediately above the transport opens its own lane. Tap alternatives are available for accessibility.
-- Sustain is a dedicated editable CC64 step/hold lane, with on/off spans rather than a generic constant pedal slider. Velocity remains independent alongside either keyboard or sustain; keyboard and sustain editing alternate to preserve piano-roll space on short phones.
-- Pinch zoom follows the focal tick/pitch continuously and ruler labels thin out when space is limited. The visual transport is only 30dp high; its interaction region and menu alternatives preserve usable controls.
+- Sustain is a dedicated editable CC64 step/hold lane, with on/off spans rather than a generic constant pedal slider. The velocity lane, sustain lane and playable keyboard have independent controls.
+- Pinch zoom follows the focal tick/pitch continuously and ruler labels thin out when space is limited. The transport stays compact; non-gesture menu alternatives are available.
 - Project export, instrument/channel, volume and other editing controls appear through relevant menus rather than filling the workspace.
 - Android system bars return on the portrait project screen. The landscape canvas is edge-to-edge, including the cutout area; interactive controls use local safe touch insets. The editor’s system bars can be revealed temporarily by swiping from the edge.
 
@@ -33,11 +33,11 @@ bash ./gradlew :midi-core:check :audio:testDebugUnitTest :editor:testDebugUnitTe
 Output: `app/build/outputs/apk/debug/app-debug.apk`. On Android 10+ (arm64-v8a, armeabi-v7a, or x86_64), install the debug APK and open MiniDAW. This is a debug-signed build, not a production release. No production signing key is included. Respect audio asset licensing and review the provenance file at `audio/ASSET_SOURCES.md` before distributing an APK.
 
 
-## GitHub Actions (manual)
+## GitHub Actions
 
-Open **Actions → Build Android debug APK → Run workflow**, choose the desired branch, and run. The job installs the pinned Android SDK/NDK/CMake versions through the official sdkmanager, runs the native SoundFont playback contract and JVM tests and compiles the Android instrumentation smoke tests, and builds a debug-signed APK. Download the `MiniDAW-debug-<run number>` artifact; it contains the APK and its SHA-256 checksum. The job retains artifacts for seven days and requires no repository secrets or release signing. Each ephemeral runner uses a debug key; APKs from separate runs may not install as updates to one another. Export important projects to MIDI before uninstalling a previous build. Consistent long-term updates require a privately managed signing key, not a key committed to this repository. It does not run automatically on pushes, install the app on a device, or publish a release.
+Open **Actions → Verify Android editor and build APKs → Run workflow**, then choose the branch. Maintainers can also trigger the same checks with a marked workflow update on `main`. The job builds the application and test APKs, runs the native and JVM tests, and boots an API 35 Android emulator for the connected UI tests before publishing APK artifacts.
 
-The launcher smoke test can be executed on a USB-connected/emulated Android device with `bash ./gradlew :app:connectedDebugAndroidTest`. Building the test APK is not equivalent to passing the device test.
+Download `MiniDAW-performance-<run number>` or `MiniDAW-debug-<run number>` from a **successful** run. Both include SHA-256 checksums. The test-report artifact can also exist on failure and is not evidence that the build or UI checks passed. Artifacts use seven-day retention. The workflow does not publish a Play release. Emulator tests run against the debug build and do not establish real-phone performance, screen-reader usability, or exact behavior on a manufacturer's document picker.
 
 ## Release-like performance comparison (0.1.2)
 

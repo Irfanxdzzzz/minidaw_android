@@ -34,8 +34,12 @@ class SoundFontEngine(context: Context) : Closeable {
     private val app = context.applicationContext
     private val lock = Any()
     private val generation = AtomicLong()
-    private val sampleRate = AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)
-        .takeIf { it in 8000..192000 } ?: 48000
+    // Audio service lookup belongs with native bank/device initialization on the audio worker;
+    // creating the Android ViewModel must not make a synchronous audio service call.
+    private val sampleRate: Int by lazy {
+        AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)
+            .takeIf { it in 8000..192000 } ?: 48000
+    }
     private var handle = 0L
     private var closed = false
     @Volatile private var output: AudioOutput? = null

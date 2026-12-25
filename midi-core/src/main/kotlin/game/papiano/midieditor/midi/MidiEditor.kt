@@ -166,8 +166,10 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
 
     fun updateNote(note: MidiNote, startTick: Long = note.startTick, endTick: Long = note.endTick,
         key: Int = note.key, velocity: Int = note.velocity, channel: Int = note.channel) {
-        editNotes(listOf(note)) { it.copy(startTick = startTick, endTick = endTick,
-            key = key, velocity = velocity, channel = channel) }
+        val changesPairing = startTick != note.startTick || endTick != note.endTick ||
+            key != note.key || channel != note.channel
+        editNotesInternal(listOf(note), verifyPairs = changesPairing) { it.copy(startTick = startTick,
+            endTick = endTick, key = key, velocity = velocity, channel = channel) }
     }
     fun editNotes(notes: List<MidiNote>, transform: (MidiNote) -> MidiNote) =
         editNotesInternal(notes, verifyPairs = false, transform)
@@ -208,7 +210,22 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
                     t.copy(events = mergeNewNotes(stationary, moved))
                 }
             })
-            if (verifyPairs) verifyNotePairs(candidate, p.notes().map { intended[it.onEventId] ?: it })
+            if (verifyPairs) {
+                if (p.locallyPaired && candidate.locallyPaired) {
+                    // Immutable untouched tracks have identical pairings. Validate only changed
+                    // tracks, including their untouched neighbours (crossing same-pitch notes).
+                    for (before in p.tracks) if (before.id in affectedTracks) {
+                        val after = candidate.tracks.first { it.id == before.id }
+                        require(before.localNotes.notes.size == after.localNotes.notes.size &&
+                            before.localNotes.notes.all { old ->
+                                after.localNoteById(old.onEventId) == (intended[old.onEventId] ?: old)
+                            }) { "This edit would create ambiguous same-pitch MIDI note pairing; choose another position" }
+                    }
+                } else {
+                    // Unmatched or cross-track endpoints require global source-order verification.
+                    verifyNotePairs(candidate, p.notes().map { intended[it.onEventId] ?: it })
+                }
+            }
             candidate
         }
     }
@@ -217,6 +234,35 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         return selectedIds.map { id ->
             requireNotNull(project.noteIndex.byId(id)) { "Selection changed; select notes again" }
         }.sortedWith(compareBy<MidiNote> { it.startTick }.thenBy { it.onEventId })
+    }
+
+    /**
+     * One atomic drag for a single note or selected frame. Resize preserves starts, velocity,
+     * channel and the original off encoding; movement preserves duration and track membership.
+     * MIDI has no explicit note-pair IDs, so reject edits that cannot survive a save/re-open.
+     */
+    fun transformFrame(ids: Set<Long>, tickDelta: Long, pitchDelta: Int, resize: Boolean) {
+        if (ids.isEmpty() || (tickDelta == 0L && (resize || pitchDelta == 0))) return
+        val selected = selectedNotes(ids)
+        editNotesInternal(selected, verifyPairs = true) { n ->
+            if (resize) {
+                val minimum = Math.addExact(n.startTick, 1L)
+                val end = if (tickDelta < 0L && tickDelta <= minimum - n.endTick) minimum
+                    else Math.addExact(n.endTick, tickDelta).coerceAtLeast(minimum)
+                n.copy(endTick = end)
+            } else {
+                n.copy(startTick = Math.addExact(n.startTick, tickDelta),
+                    endTick = Math.addExact(n.endTick, tickDelta), key = Math.addExact(n.key, pitchDelta))
+            }
+        }
+    }
+
+    /** Non-gesture equivalent of dragging note ends: exact duration in MIDI ticks. */
+    fun setFrameLength(ids: Set<Long>, duration: Long) {
+        require(duration > 0) { "Note length must be at least one tick" }
+        editNotesInternal(selectedNotes(ids), verifyPairs = true) { n ->
+            n.copy(endTick = checkedAdd(n.startTick, duration))
+        }
     }
 
     /** Quantize selected note onsets only; durations, channels, release encoding and CC stay intact. */

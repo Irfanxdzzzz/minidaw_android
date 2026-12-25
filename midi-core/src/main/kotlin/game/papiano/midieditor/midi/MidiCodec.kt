@@ -167,9 +167,14 @@ object MidiCodec {
 
     /** Normalize the conductor map only if necessary; conforming files keep all source order. */
     private fun type1Tracks(project: MidiProject): List<MidiTrack> {
-        fun global(e: MidiEvent): Boolean = (e.message as? MidiMessage.Meta)?.type in setOf(0x51, 0x58)
-        if (project.tracks.drop(1).none { t -> t.events.any(::global) }) return project.tracks
-        val map = project.timeline().map { it.event }.filter(::global)
+        fun global(e: MidiEvent): Boolean {
+            val type = (e.message as? MidiMessage.Meta)?.type
+            return type == 0x51 || type == 0x58
+        }
+        // Autosave runs for every dirty snapshot. The conductor check only needs known
+        // metadata, not a scan/set allocation per note or a full merged voice-event timeline.
+        if (project.tracks.drop(1).none { t -> t.metaEvents.any(::global) }) return project.tracks
+        val map = project.orderedMetaEvents().map { it.event }.filter(::global)
         val first = project.tracks.first()
         val metaByTick = map.groupBy { it.tick }
         val firstByTick = first.events.filterNot(::global).groupBy { it.tick }

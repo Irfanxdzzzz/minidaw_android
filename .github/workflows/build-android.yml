@@ -1,4 +1,4 @@
-name: Build Android debug APK
+name: Verify Android editor and build APKs
 
 on:
   workflow_dispatch:
@@ -18,7 +18,7 @@ jobs:
   debug-apk:
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[minidaw-ci]')
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Checkout source
         uses: actions/checkout@v6
@@ -60,6 +60,54 @@ jobs:
           :app:assembleDebug
           :app:assemblePerformance
 
+      # Build success by itself is not verification: drive the installed app before
+      # publishing APKs. The runner is ephemeral; neither SDK nor tests run locally.
+      - name: Execute real Android UI and project flows on API 35
+        timeout-minutes: 19
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/minidaw-device"
+          mkdir -p "$out"
+          test -e /dev/kvm || { echo "::error::Runner lacks /dev/kvm; device verification did not run"; exit 1; }
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
+          adb="$ANDROID_HOME/platform-tools/adb"
+          image="system-images;android-35;google_apis;x86_64"
+          "$sdk/sdkmanager" --install emulator "$image"
+          echo no | "$sdk/avdmanager" create avd --force --name minidaw-ci --package "$image"
+          export ANDROID_SERIAL=emulator-5554
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          "$ANDROID_HOME/emulator/emulator" -avd minidaw-ci -port 5554 -accel on -no-window -no-boot-anim -no-snapshot -no-audio -gpu swiftshader -cores 2 -memory 2048 -skin 1080x1920 > "$out/emulator.txt" 2>&1 &
+          emulator_pid=$!
+          collect() {
+            "$adb" logcat -d -b crash -v brief > "$out/crashes.txt" 2>&1 || true
+            "$adb" logcat -d -s MiniDawFrame:I > "$out/interaction-frame-times.txt" 2>&1 || true
+            # Only test-generated screenshots; retain even when a later assertion fails.
+            "$adb" pull /sdcard/Download/minidaw-ui-evidence "$out/ui" >/dev/null 2>&1 || true
+            "$adb" emu kill >/dev/null 2>&1 || true
+            kill "$emulator_pid" 2>/dev/null || true
+          }
+          trap collect EXIT
+          timeout 180 "$adb" wait-for-device
+          booted=0
+          for _ in {1..120}; do
+            if [[ "$("$adb" shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then booted=1; break; fi
+            kill -0 "$emulator_pid" || { tail -80 "$out/emulator.txt"; exit 1; }
+            sleep 2
+          done
+          [[ "$booted" == 1 ]] || { tail -80 "$out/emulator.txt"; exit 1; }
+          "$adb" shell input keyevent 82
+          "$adb" shell wm size 1080x1920
+          "$adb" shell wm density 420
+          "$adb" shell settings put system accelerometer_rotation 0
+          "$adb" shell settings put system user_rotation 1
+          for scale in window_animation_scale transition_animation_scale animator_duration_scale; do
+            "$adb" shell settings put global "$scale" 0
+          done
+          bash ./gradlew --no-daemon --console=plain --max-workers=2 -Pandroid.testInstrumentationRunnerArguments.minidawEvidence=true :editor:connectedDebugAndroidTest :app:connectedDebugAndroidTest
+          python3 .github/scripts/smoke-installed-performance.py "$adb" app/build/outputs/apk/performance/app-performance.apk "$out"
+
       - name: Calculate APK checksums
         run: |
           (cd app/build/outputs/apk/debug && sha256sum app-debug.apk > app-debug.apk.sha256)
@@ -99,5 +147,10 @@ jobs:
             audio/build/reports/tests/
             editor/build/test-results/
             editor/build/reports/tests/
+            app/build/outputs/androidTest-results/
+            editor/build/outputs/androidTest-results/
+            app/build/reports/androidTests/
+            editor/build/reports/androidTests/
+            ${{ runner.temp }}/minidaw-device/
           if-no-files-found: ignore
           retention-days: 7

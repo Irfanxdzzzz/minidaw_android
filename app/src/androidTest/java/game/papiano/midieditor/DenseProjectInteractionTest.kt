@@ -1,0 +1,170 @@
+package game.papiano.midieditor
+
+import android.content.ContentValues
+import android.net.Uri
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.util.Log
+import android.view.FrameMetrics
+import android.view.Window
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.lifecycle.ViewModelProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import game.papiano.midieditor.midi.*
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Drive the installed app at a measurable workload. This is an emulator regression,
+ * not a substitute for release-mode device frame traces. Only synthetic non-song data. */
+@RunWith(AndroidJUnit4::class)
+class DenseProjectInteractionTest {
+    @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+
+    private fun waitFor(description: String) {
+        ui.waitUntil(30_000) {
+            ui.onAllNodesWithContentDescription(description, substring = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    private fun fixture(): ByteArray {
+        var id = 0L
+        val tracks = List(2) { channel ->
+            val name = if (channel == 0) "Timing" else "Control"
+            val events = buildList {
+                add(MidiEvent(0, id++, MidiMessage.Meta(3, name.map { it.code })))
+                add(MidiEvent(0, id++, MidiMessage.Channel(0xc0 + channel, channel * 41)))
+                add(MidiEvent(0, id++, MidiMessage.Channel(0xb0 + channel, 7, 91 + channel)))
+                add(MidiEvent(0, id++, MidiMessage.Channel(0xb0 + channel, 64, 95)))
+                add(MidiEvent(960, id++, MidiMessage.Channel(0xb0 + channel, 64, 0)))
+                repeat(8192) { i ->
+                    val start = (i / 8) * 48L
+                    val key = 48 + (i % 8) * 2 + channel
+                    add(MidiEvent(start, id++, MidiMessage.Channel(0x90 + channel, key, 64 + i % 55)))
+                    add(MidiEvent(start + 24L, id++, MidiMessage.Channel(0x80 + channel, key)))
+                }
+            }
+            MidiTrack(channel.toLong(), name, events)
+        }
+        return MidiCodec.write(MidiProject("Frame test", 480, tracks))
+    }
+
+    /** Measure real Window TOTAL_DURATION, not UI test waits. Also report elapsed wall
+     * time separately: it includes test synchronization. The runner isn't the user's GPU. */
+    private fun sample(label: String, action: () -> Unit): Long {
+        val values = Collections.synchronizedList(mutableListOf<Long>())
+        val dropped = AtomicInteger()
+        val thread = HandlerThread("minidaw-frame-collector").apply { start() }
+        val handler = Handler(thread.looper)
+        val listener = Window.OnFrameMetricsAvailableListener { _, metrics, skipped ->
+            val duration = metrics.getMetric(FrameMetrics.TOTAL_DURATION)
+            if (duration > 0) values.add(duration)
+            dropped.addAndGet(skipped)
+        }
+        ui.runOnIdle { ui.activity.window.addOnFrameMetricsAvailableListener(listener, handler) }
+        try {
+            val before = SystemClock.elapsedRealtime()
+            action()
+            ui.waitForIdle()
+            // Ensure at least one actual presentation while the measured view is visible.
+            ui.runOnIdle { ui.activity.window.decorView.postInvalidateOnAnimation() }
+            ui.waitUntil(5_000) { values.isNotEmpty() }
+            val elapsed = SystemClock.elapsedRealtime() - before
+            val done = CountDownLatch(1)
+            handler.post { done.countDown() }
+            assertTrue(done.await(2, TimeUnit.SECONDS))
+            val sorted = synchronized(values) { values.sorted() }
+            val p95 = sorted[((sorted.size * 95L + 99) / 100 - 1).toInt()]
+            Log.i("MiniDawFrame", "notes=16384 action=$label frames=${sorted.size} " +
+                "p95_ms=${p95/1e6} max_ms=${sorted.last()/1e6} " +
+                "over_16_7ms=${sorted.count { it > 16_700_000L }} " +
+                "listener_drops=${dropped.get()} automation_wall_ms=$elapsed")
+            return sorted.last()
+        } finally {
+            ui.runOnIdle { ui.activity.window.removeOnFrameMetricsAvailableListener(listener) }
+            thread.quitSafely()
+        }
+    }
+
+    @Test fun importedDenseMidiCanToggleStackedPanesRepeatedlyAndExportWithoutMutation() {
+        val ctx = ui.activity.applicationContext
+        val resolver = ctx.contentResolver
+        val created = mutableListOf<Uri>()
+        fun document(suffix: String): Uri {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "minidaw-test-${System.nanoTime()}-$suffix.mid")
+                put(MediaStore.MediaColumns.MIME_TYPE, "audio/midi")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/MiniDAW-instrumentation/")
+            }
+            return checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)).also(created::add)
+        }
+        val model = ui.runOnIdle { ViewModelProvider(ui.activity)[AppModel::class.java] }
+        val bytes = fixture()
+        try {
+            val source = document("source")
+            checkNotNull(resolver.openOutputStream(source)).use { it.write(bytes) }
+            ui.runOnIdle { model.importMidi(source) } // Actual DocumentsUI result handler; picker itself not driven here.
+            waitFor("Track 1: Timing")
+            sample("open-roll") {
+                ui.onNodeWithContentDescription("Track 1: Timing").performTouchInput { doubleClick(center) }
+                waitFor("Back to arrangement")
+            }
+            val velocityWorst = mutableListOf<Long>()
+            val pianoWorst = mutableListOf<Long>()
+            repeat(3) { i ->
+                velocityWorst += sample("velocity-open-$i") {
+                    ui.onNodeWithContentDescription("Swipe up to show velocity lane").performClick()
+                    waitFor("Velocity lane.")
+                }
+                pianoWorst += sample("keyboard-open-$i") {
+                    ui.onNodeWithContentDescription("Swipe up to show piano keyboard").performClick()
+                    waitFor("Live piano keyboard.")
+                    ui.onNodeWithContentDescription("Velocity lane.", substring = true).assertIsDisplayed()
+                    ui.onNodeWithContentDescription("Live piano keyboard.", substring = true).assertIsDisplayed()
+                    ui.onNodeWithContentDescription("Piano roll.", substring = true).assertIsDisplayed()
+                }
+                ui.onNodeWithContentDescription("Keyboard options").performClick()
+                ui.onNodeWithText("Hide piano keyboard").performScrollTo().performClick()
+                ui.onNodeWithContentDescription("Velocity options").performClick()
+                ui.onNodeWithText("Hide velocity lane").performScrollTo().performClick()
+            }
+            // Reject reproducible severe freezes, not a single cold-start outlier. This
+            // coarse stop condition is deliberately *not* a claimed 60-fps phone benchmark.
+            for ((pane, samples) in listOf("velocity" to velocityWorst, "piano" to pianoWorst)) {
+                assertTrue("Repeated >700ms rendered frames opening $pane: $samples ns",
+                    samples.count { it > 700_000_000L } < 2)
+            }
+            sample("return-to-arrangement") {
+                ui.onNodeWithContentDescription("Back to arrangement").performClick()
+                waitFor("Back to projects")
+            }
+            val out = document("export")
+            ui.runOnIdle { assertNotNull(model.prepareExport()); model.exportMidi(out) }
+            ui.waitUntil(30_000) { ui.runOnIdle { !model.busy } }
+            // No model edits requested. Our fixture uses canonical explicit-status type 1:
+            // note timing, track layout, velocity, CC7, CC64 and programs must survive byte-for-byte.
+            val exported = checkNotNull(resolver.openInputStream(out)).use { it.readBytes() }
+            assertArrayEquals(bytes, exported)
+        } finally {
+            val id = ui.runOnIdle { model.current?.id }
+            if (id != null) {
+                ui.runOnIdle { model.home() }
+                ui.waitUntil(30_000) { ui.runOnIdle { !model.busy } }
+                if (ui.runOnIdle { model.current == null }) {
+                    ui.runOnIdle { model.delete(id) }
+                    ui.waitUntil(15_000) { ui.runOnIdle { !model.busy } }
+                }
+            }
+            created.forEach { resolver.delete(it, null, null) }
+        }
+    }
+}

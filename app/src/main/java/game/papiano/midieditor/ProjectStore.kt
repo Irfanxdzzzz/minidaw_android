@@ -43,7 +43,7 @@ class ProjectStore(private val directory: File) {
     @Synchronized
     fun save(opened: OpenProject) {
         val normalized = normalizeName(opened.project.name)
-        val bytes = MidiCodec.write(opened.project.copy(name = normalized))
+        val bytes = MidiCodec.write(opened.project) // project display name is stored in the wrapper, not the SMF
         require(bytes.size <= MAX_MIDI_BYTES) { "Project exceeds the file limit" }
         val target = file(opened.id)
         val temp = File.createTempFile("save-", ".tmp", directory)
@@ -71,7 +71,7 @@ class ProjectStore(private val directory: File) {
         val bytes = ByteArray(size)
         it.readFully(bytes)
         require(it.read() == -1) { "Invalid project data" }
-        OpenProject(id, MidiCodec.read(bytes, name).copy(name = name))
+        OpenProject(id, MidiCodec.read(bytes, name))
     }
 
     @Synchronized
@@ -88,8 +88,36 @@ class ProjectStore(private val directory: File) {
 
     @Synchronized
     fun rename(id: String, newName: String) {
-        val previous = open(id)
-        save(previous.copy(project = previous.project.copy(name = normalizeName(newName))))
+        val normalized = normalizeName(newName)
+        val target = file(id)
+        val temp = File.createTempFile("rename-", ".tmp", directory)
+        try {
+            DataInputStream(BufferedInputStream(target.inputStream())).use { input ->
+                val previous = readName(input)
+                val size = input.readInt()
+                require(size in 14..MAX_MIDI_BYTES) { "Invalid project data size" }
+                if (previous == normalized) return
+                FileOutputStream(temp).use { raw ->
+                    val output = DataOutputStream(BufferedOutputStream(raw))
+                    output.writeInt(MAGIC)
+                    output.writeUTF(normalized)
+                    output.writeInt(size)
+                    // Only the wrapper changed. Preserve every original embedded SMF byte.
+                    val buffer = ByteArray(16 * 1024)
+                    var remaining = size
+                    while (remaining > 0) {
+                        val n = minOf(buffer.size, remaining)
+                        input.readFully(buffer, 0, n)
+                        output.write(buffer, 0, n)
+                        remaining -= n
+                    }
+                    require(input.read() == -1) { "Invalid project data" }
+                    output.flush()
+                    raw.fd.sync()
+                }
+            }
+            Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally { temp.delete() }
     }
 
     @Synchronized
