@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import android.os.Bundle
 import android.os.Build
 import android.view.WindowManager
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -34,6 +35,8 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -44,6 +47,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import game.papiano.midieditor.editor.EditorScreen
+import kotlinx.coroutines.delay
 import java.text.DateFormat
 import java.util.Date
 
@@ -81,6 +85,17 @@ class MainActivity : ComponentActivity() {
                 MiniDawApp(model, ::presentEditor)
             }
         }
+    }
+
+    override fun dispatchTouchEvent(event:MotionEvent):Boolean {
+        // Narrow emulator/debug diagnostic only; no touch logging in the performance app or on
+        // a real user's device. Record dispatcher ownership without capturing any MIDI data.
+        val trace=(applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)!=0 &&
+            (Build.FINGERPRINT.contains("generic")||Build.FINGERPRINT.contains("emulator")||Build.HARDWARE.contains("ranchu")) &&
+            (event.actionMasked==MotionEvent.ACTION_DOWN||event.actionMasked==MotionEvent.ACTION_UP)
+        val consumed=super.dispatchTouchEvent(event)
+        if(trace)android.util.Log.d("MiniDawGrip","activity action="+event.actionMasked+" x="+event.rawX.toInt()+" y="+event.rawY.toInt()+" consumed="+consumed+" focused="+hasWindowFocus())
+        return consumed
     }
 
     /** Portrait project browser keeps normal Android chrome. The landscape
@@ -154,10 +169,19 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
         uri?.let(model::pickSoundFont)
     }
     val snack = remember { SnackbarHostState() }
+    var editorNotice by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(inEditor) { presentEditor(inEditor) }
-    LaunchedEffect(model.message) {
-        val message = model.message ?: return@LaunchedEffect
-        snack.showSnackbar(message, duration = SnackbarDuration.Short)
+    LaunchedEffect(inEditor,model.message) {
+        val message=model.message
+        if(!inEditor)editorNotice=null
+        if(message==null){editorNotice=null;return@LaunchedEffect}
+        if(inEditor){
+            // A Material snackbar Surface can overlap the grip/transport and consume a user's
+            // first touch after import. The editor uses a purely visual live-region notice.
+            editorNotice=message
+            delay(3200L)
+            editorNotice=null
+        }else snack.showSnackbar(message,duration=SnackbarDuration.Short)
         model.clearMessage(message)
     }
     // The editor's inner back handler gets first refusal (roll → arrangement).
@@ -214,11 +238,16 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
                 color = White, strokeWidth = 2.dp
             )
         }
-        SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).then(
-            if (inEditor) Modifier.windowInsetsPadding(
-                editorControlInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
-            ) else Modifier
-        ))
+        if(!inEditor)SnackbarHost(snack,Modifier.align(Alignment.BottomCenter))
+        else editorNotice?.let{notice->
+            // No Surface/clickable/pointerInput: the notice never becomes a touch target.
+            Text(notice,Modifier.align(Alignment.TopStart)
+                .windowInsetsPadding(editorControlInsets.only(WindowInsetsSides.Horizontal+WindowInsetsSides.Top))
+                .padding(start=8.dp,top=4.dp).widthIn(max=360.dp)
+                .background(SurfacePanel.copy(alpha=.96f),RoundedCornerShape(6.dp))
+                .semantics{liveRegion=LiveRegionMode.Polite}.padding(horizontal=10.dp,vertical=7.dp),
+                color=White,fontSize=12.sp,maxLines=3,overflow=TextOverflow.Ellipsis)
+        }
     }
 }
 

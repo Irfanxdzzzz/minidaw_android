@@ -574,6 +574,7 @@ fun EditorScreen(
             val started=withContext(Dispatchers.Default){transport.play(snapshot.playbackView(),start,minimumEndTick=start+snapshot.ppq*4096L)}
             if(request==transportRequest[0]){
                 transportPending=false
+                if(debugUi)android.util.Log.d("MiniDawGrip","record request channel=$ch started=$started playing=${transport.isPlaying} ready=${engine.isReady} error=${transport.lastError}")
                 if(!started||!transport.isPlaying){message=transport.lastError?:"Unable to start recording.";return@launch}
                 trackId=representative.id;channel=ch
                 recordOriginTick=start;recordEndTick=start;recordOriginNs=System.nanoTime()

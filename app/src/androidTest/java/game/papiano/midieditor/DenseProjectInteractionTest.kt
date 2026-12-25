@@ -59,6 +59,15 @@ class DenseProjectInteractionTest {
         val point=bound.center+shift
         Log.i("MiniDawFrame","physicalVelocityTap windowBounds=$bound screenShift=$shift screen=$point")
         val automation=InstrumentationRegistry.getInstrumentation().uiAutomation
+        val importNotice=ui.onAllNodesWithText("MIDI imported",substring=true)
+            .fetchSemanticsNodes().map{it.boundsInWindow}
+        Log.i("MiniDawFrame","physicalVelocityTap immediateImportStatusBounds=$importNotice")
+        assertTrue("Import feedback overlays the real velocity tap target: $importNotice / $bound",
+            importNotice.none{it.contains(bound.center)})
+        // The previous failure happened while the immediate post-import message may have
+        // occupied this physical target. Preserve actual screen evidence *before* the tap.
+        if(InstrumentationRegistry.getArguments().getString("minidawEvidence")=="true")
+            runCatching{saveDeviceEvidence("dense-before-velocity-tap")}
         val start=SystemClock.uptimeMillis()
         fun inject(action:Int,eventTime:Long) {
             val event=MotionEvent.obtain(start,eventTime,action,point.x,point.y,0)
@@ -73,6 +82,18 @@ class DenseProjectInteractionTest {
         inject(MotionEvent.ACTION_UP,SystemClock.uptimeMillis())
     }
 
+    private fun saveDeviceEvidence(label:String){
+        val image=InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()?:return
+        val resolver=ui.activity.applicationContext.contentResolver
+        try{
+            val uri=checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,ContentValues().apply{
+                put(MediaStore.MediaColumns.DISPLAY_NAME,"$label.png")
+                put(MediaStore.MediaColumns.MIME_TYPE,"image/png")
+                put(MediaStore.MediaColumns.RELATIVE_PATH,"Download/minidaw-ui-evidence/")
+            }))
+            checkNotNull(resolver.openOutputStream(uri)).use{check(image.compress(Bitmap.CompressFormat.PNG,100,it))}
+        }finally{image.recycle()}
+    }
     private fun fixture(): ByteArray {
         var id = 0L
         val tracks = List(2) { channel ->

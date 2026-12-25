@@ -392,27 +392,53 @@ class EditorProductionInteractionTest {
         fun start() {
             recordDialog()
             rule.onNodeWithText("Channel 1 ·",substring=true).performScrollTo().performClick()
-            rule.onNodeWithText("Start recording").performClick()
-            rule.waitUntil(10_000) { rule.onAllNodesWithContentDescription("Stop live recording").fetchSemanticsNodes().isNotEmpty() }
+            // Recording intentionally emits continuous animation frames, just as playback.
+            // Do not ask Espresso to find an idle point during an open-ended real take.
+            rule.mainClock.autoAdvance=false
+            rule.onNodeWithText("Start recording").performTouchInput{click(center)}
+            rule.waitUntil(15_000) {
+                rule.mainClock.advanceTimeByFrame()
+                rule.onAllNodesWithContentDescription("Stop live recording").fetchSemanticsNodes().isNotEmpty()
+            }
         }
-        start()
-        desc("MIDI arrangement.").assertIsDisplayed()
-        roll.assertDoesNotExist()
-        desc("Live piano keyboard.").assertIsDisplayed()
-        desc("Track 1: Piano").performTouchInput { click(center) }
-        desc("Stop live recording").assertIsDisplayed()
-        desc("MIDI arrangement.").assertIsDisplayed()
-        rule.onNodeWithContentDescription("Edit").assertDoesNotExist()
-        desc("Stop live recording").performClick()
-        // An empty take must not pollute a project.
-        rule.waitUntil(10_000) { changed.get() == original && rule.onAllNodesWithContentDescription("Live record MIDI").fetchSemanticsNodes().isNotEmpty() }
-        assertEquals(original,changed.get())
-        start()
-        desc("MIDI arrangement.").assertIsDisplayed(); roll.assertDoesNotExist()
-        desc("Live piano keyboard.").assertIsDisplayed()
-        desc("Live piano keyboard.").performTouchInput { down(Offset(width*.55f,height*.88f)); advanceEventTime(180); up() }
-        desc("Stop live recording").performClick()
-        rule.waitUntil(10_000) { changed.get().notes().size == 2 && changed.get().tracks.size == 2 }
+        fun stopTake(expected:()->Boolean) {
+            desc("Stop live recording").performTouchInput{click(center)}
+            rule.waitUntil(15_000) {
+                rule.mainClock.advanceTimeByFrame()
+                expected() && rule.onAllNodesWithContentDescription("Live record MIDI").fetchSemanticsNodes().isNotEmpty()
+            }
+            rule.mainClock.autoAdvance=true
+        }
+        try{
+            start()
+            desc("MIDI arrangement.").assertIsDisplayed()
+            roll.assertDoesNotExist()
+            desc("Live piano keyboard.").assertIsDisplayed()
+            desc("Track 1: Piano").performTouchInput { click(center) }
+            rule.mainClock.advanceTimeByFrame()
+            desc("Stop live recording").assertIsDisplayed()
+            desc("MIDI arrangement.").assertIsDisplayed()
+            rule.onNodeWithContentDescription("Edit").assertDoesNotExist()
+            stopTake{changed.get()==original}
+            assertEquals(original,changed.get())
+
+            start()
+            desc("MIDI arrangement.").assertIsDisplayed(); roll.assertDoesNotExist()
+            desc("Live piano keyboard.").assertIsDisplayed()
+            desc("Live piano keyboard.").performTouchInput { down(Offset(width*.55f,height*.88f)) }
+            // A real split down/up gives the native wall-clock recorder actual held time.
+            android.os.SystemClock.sleep(180)
+            rule.mainClock.advanceTimeByFrame()
+            desc("Live piano keyboard.").performTouchInput { up() }
+            rule.mainClock.advanceTimeByFrame()
+            runCatching{visualEvidence("live-record-arrangement")}
+            stopTake{changed.get().notes().size==2&&changed.get().tracks.size==2}
+        }catch(e:Throwable){
+            android.util.Log.i("MiniDawFrame","recording diagnostics audioReady=${engine.isReady} error=${engine.lastError}")
+            runCatching{android.util.Log.i("MiniDawFrame",rule.onRoot().printToString())}
+            runCatching{visualEvidence("recording-failure")}
+            throw e
+        }finally{rule.mainClock.autoAdvance=true}
         desc("Live piano keyboard.").assertDoesNotExist()
         desc("MIDI arrangement.").assertIsDisplayed()
         roll.assertDoesNotExist()
@@ -574,14 +600,29 @@ class EditorProductionInteractionTest {
         rule.onNodeWithText("2").performScrollTo().performClick()
         val search=rule.onNode(hasSetTextAction() and hasText("Find instrument"))
         search.performScrollTo().performTextInput("Viola")
-        rule.onNode(hasText("Viola") and SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.Role,androidx.compose.ui.semantics.Role.RadioButton)).performScrollTo().performClick()
+        // Android's IME may overlay the lower list even when accessibility reports
+        // the radio node. Dismiss the keyboard like a real user, then verify the choice.
+        androidx.test.espresso.Espresso.closeSoftKeyboard()
+        rule.onNodeWithText("Create channel").assertIsNotEnabled() // search is not a selection
+        val viola=rule.onNode(hasText("Viola") and SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.Role,androidx.compose.ui.semantics.Role.RadioButton))
+        viola.performScrollTo()
+        viola.performTouchInput{click(center)}
+        try{
+            viola.assertIsSelected()
+            rule.onNodeWithText("Selected instrument: Viola").assertExists()
+            rule.onNodeWithText("Create channel").assertIsEnabled()
+        }catch(e:Throwable){
+            runCatching{visualEvidence("instrument-selection-failure")}
+            android.util.Log.i("MiniDawFrame","Viola not selected before channel creation; "+rule.onRoot().printToString())
+            throw e
+        }
         rule.onNodeWithText("Create channel").performClick()
         rule.waitUntil(10_000) { changed.get().tracks.size == 3 }
         val project=changed.get()
         assertEquals(setOf(0,1),channels())
         for (track in beforeNewChannel.tracks) assertEquals(track,project.tracks.single{it.id==track.id})
         assertEquals(0,project.channelStateAt(0,0L).program)
-        assertEquals(41,project.channelStateAt(1,0L).program)
+        assertEquals("Viola selected before create; actual new channel raw events=${project.tracks.last().events}",41,project.channelStateAt(1,0L).program)
         val flat=MidiCodec.read(MidiCodec.write(project))
         assertEquals(0,flat.channelStateAt(0,0L).program)
         assertEquals(41,flat.channelStateAt(1,0L).program)

@@ -60,7 +60,7 @@ jobs:
           :app:assembleDebug
           :app:assemblePerformance
 
-      # Build success (including the drawer scope compile fix) is not verification: drive the installed app before
+      # Build success (including passive status, instrument selection, and recording checks) is not verification: drive the installed app before
       # publishing APKs. The runner is ephemeral; neither SDK nor tests run locally.
       - name: Execute real Android UI and project flows on API 35
         timeout-minutes: 19

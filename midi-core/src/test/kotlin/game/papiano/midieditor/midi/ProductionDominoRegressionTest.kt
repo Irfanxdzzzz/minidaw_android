@@ -98,4 +98,24 @@ class ProductionDominoRegressionTest {
         assertRejected(e){e.insertNote(track,0,60,470,481,90)}
         assertEquals(480L,MidiSystem.getSequence(ByteArrayInputStream(MidiCodec.write(e.project))).tickLength)
     }
+    @Test fun newChannelProgramAndSharedSiblingRetainExactIndependentExport() {
+        val e=MidiEditor(MidiProject.blank("Two instruments"))
+        val first=e.project.tracks.single()
+        val before=e.project
+        val viola=e.addTrack("Viola",1,41)
+        val sibling=e.addChannelTrack("Viola second voice",1)
+        e.insertNote(first.id,0,65,80,130,91)
+        e.insertNote(viola,1,67,150,250,83)
+        e.insertNote(sibling,1,71,280,400,110)
+        assertEquals(0,e.project.channelStateAt(0,0).program)
+        assertEquals(41,e.project.channelStateAt(1,0).program)
+        val pc=decode(e.project).filter { it.status ushr 4==12 }
+        assertEquals(listOf(VoiceEvent(0,0xc0,0,0),VoiceEvent(0,0xc1,41,0)),pc)
+        val reconstructed=MidiCodec.read(MidiCodec.write(e.project))
+        assertEquals(0,reconstructed.channelStateAt(0,0).program)
+        assertEquals(41,reconstructed.channelStateAt(1,0).program)
+        assertEquals(listOf(0,1,1),reconstructed.tracks.map{it.channelNumbers.single()})
+        repeat(5){assertTrue(e.undo())}
+        assertSame(before,e.project)
+    }
 }

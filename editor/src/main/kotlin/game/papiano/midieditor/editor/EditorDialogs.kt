@@ -2,6 +2,7 @@ package game.papiano.midieditor.editor
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -15,6 +16,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
@@ -45,7 +48,7 @@ private fun NumberField(value:String,onChange:(String)->Unit,label:String,modifi
 }
 @Composable
 private fun ChoiceRow(text:String,selected:Boolean,onClick:()->Unit){
-    Row(Modifier.fillMaxWidth().heightIn(min=48.dp).semantics{this.selected=selected}.clickable(role=Role.RadioButton,onClick=onClick),verticalAlignment=Alignment.CenterVertically){
+    Row(Modifier.fillMaxWidth().heightIn(min=48.dp).selectable(selected=selected,role=Role.RadioButton,onClick=onClick),verticalAlignment=Alignment.CenterVertically){
         RadioButton(selected=selected,onClick=null,modifier=Modifier.padding(horizontal=8.dp))
         Text(text,fontSize=13.sp)
     }
@@ -365,9 +368,18 @@ internal data class RecordingTarget(val channel:Int,val instrument:String)
     var program by remember{mutableIntStateOf(0)}
     var search by remember{mutableStateOf("")}
     var name by remember{mutableStateOf("")}
-    val instruments=remember(search){gmInstruments.withIndex().filter{it.value.contains(search,ignoreCase=true)}}
-    Modal("Create MIDI channel",onDismiss,"Create channel",channel in available,{
-        onAdd(name.trim().ifBlank{if(channel==9)"Drums" else gmInstruments[program]},channel,if(channel==9)0 else program)
+    val instruments=remember(search){gmInstruments.withIndex().filter{it.value.contains(search.trim(),ignoreCase=true)}}
+    val focus=LocalFocusManager.current
+    val context=LocalContext.current
+    val debug=(context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)!=0
+    // Searching is not selecting: a hidden previously selected program must not silently
+    // create a different instrument while the user is looking at another instrument.
+    val chosenVisible=channel==9 || instruments.any{it.index==program}
+    Modal("Create MIDI channel",onDismiss,"Create channel",channel in available && chosenVisible,{
+        val selectedProgram=if(channel==9)0 else program
+        if(debug)android.util.Log.d("MiniDawGrip","create channel=$channel program=$selectedProgram")
+        focus.clearFocus(force=true)
+        onAdd(name.trim().ifBlank{if(channel==9)"Drums" else gmInstruments[selectedProgram]},channel,selectedProgram)
     }){
         Text("Create a new instrument on an unused MIDI channel.",color=TextMuted,fontSize=12.sp)
         if(available.isEmpty())Text("All 16 MIDI channels are in use. Add a track inside an existing channel.")
@@ -391,9 +403,15 @@ internal data class RecordingTarget(val channel:Int,val instrument:String)
             if(channel==9)Text("General MIDI percussion channel.",color=TextMuted)
             else{
                 OutlinedTextField(search,{search=it},label={Text("Find instrument")},singleLine=true,modifier=Modifier.fillMaxWidth())
+                if(chosenVisible)Text("Selected instrument: ${gmInstruments[program]}",fontSize=12.sp,color=Color.White)
+                else Text("Select an instrument from the search results, or clear the search.",fontSize=12.sp,color=TextMuted)
                 LazyColumn(Modifier.fillMaxWidth().height(132.dp)){
                     items(instruments,key={it.index}){item->
-                        ChoiceRow(item.value,program==item.index){program=item.index}
+                        ChoiceRow(item.value,program==item.index){
+                            program=item.index
+                            focus.clearFocus(force=true)
+                            if(debug)android.util.Log.d("MiniDawGrip","selected program=${item.index}")
+                        }
                     }
                 }
             }
