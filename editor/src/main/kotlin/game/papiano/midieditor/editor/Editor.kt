@@ -725,6 +725,7 @@ fun EditorScreen(
     }
     BackHandler {if(contextTarget!=null)contextTarget=null else if(drawerExpanded)drawerExpanded=false else backWorkspace()}
     BoxWithConstraints(Modifier.fillMaxSize().background(SurfaceDark)) {
+    val workspaceWidth=maxWidth
     val density=LocalDensity.current
     val endInsets=with(density){controlInsets.getBottom(density).toDp()+controlInsets.getTop(density).toDp()}
     val showTransport=transportExpanded||recording||transportPending
@@ -881,7 +882,7 @@ fun EditorScreen(
                         Text("▲",fontSize=12.sp,color=TextMuted)
                     }
                 }
-                val drawerWidth=minOf((maxWidth*.43f).coerceIn(120.dp,280.dp),(maxWidth-144.dp).coerceAtLeast(48.dp))
+                val drawerWidth=minOf((workspaceWidth*.43f).coerceIn(120.dp,280.dp),(workspaceWidth-144.dp).coerceAtLeast(48.dp))
                 ChannelSettingsDrawer(Modifier.width(drawerWidth).fillMaxHeight().windowInsetsPadding(controlInsets.only(WindowInsetsSides.End)),
                     controlIndex,channel,slowTick,ready,engine.soundFontName?:"Choose SF2",recording||transportPending||takeCommitPending||takeFailure,
                     onProgram={dialog=EditorDialog.PROGRAM},onVolume={dialog=EditorDialog.VOLUME},onPan={dialog=EditorDialog.PAN},
