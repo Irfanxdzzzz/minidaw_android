@@ -60,7 +60,7 @@ jobs:
           :app:assembleDebug
           :app:assemblePerformance
 
-      # Build success (including fixed search entry and visible instrument results) is not verification: drive the installed app before
+      # Build success (including the actual Android radio row hierarchy) is not verification: drive the installed app before
       # publishing APKs. The runner is ephemeral; neither SDK nor tests run locally.
       - name: Execute real Android UI and project flows on API 35
         timeout-minutes: 19

@@ -658,12 +658,33 @@ class EditorProductionInteractionTest {
             try {
             rule.waitUntil(10_000){
                 val root=automation.rootInActiveWindow
-                val candidates=root?.findAccessibilityNodeInfosByText("Viola").orEmpty().filter{
-                    it.packageName?.toString()==expectedPackage && it.text?.toString()=="Viola" &&
-                        it.className?.toString()=="android.widget.RadioButton" && it.isClickable && it.isVisibleToUser
+                // CI #13 native hierarchy: Compose exposes each selectable row
+                // as a clickable View containing a TextView label and a separate
+                // RadioButton role node of the same bounds. The search input also
+                // contains Viola, so require the actual labeled radio row.
+                val candidates=mutableListOf<android.graphics.Rect>()
+                fun scan(node:android.view.accessibility.AccessibilityNodeInfo?,depth:Int=0){
+                    if(node==null||depth>16||!node.isVisibleToUser)return
+                    // Traverse the same Android child hierarchy captured in #13;
+                    // virtual-node text search support varies by provider.
+                    val children=(0 until node.childCount).mapNotNull{node.getChild(it)}
+                    if(node.packageName?.toString()==expectedPackage && node.isClickable){
+                        val bounds=android.graphics.Rect().also{node.getBoundsInScreen(it)}
+                        val hasLabel=children.any{child->
+                            child.packageName?.toString()==expectedPackage && child.isVisibleToUser &&
+                                child.className?.toString()=="android.widget.TextView" && child.text?.toString()=="Viola"
+                        }
+                        val hasRadio=children.any{child->
+                            child.packageName?.toString()==expectedPackage && child.isVisibleToUser &&
+                                child.className?.toString()=="android.widget.RadioButton" &&
+                                android.graphics.Rect().also{child.getBoundsInScreen(it)}==bounds
+                        }
+                        if(hasLabel && hasRadio && !bounds.isEmpty)candidates.add(bounds)
+                    }
+                    children.forEach{scan(it,depth+1)}
                 }
-                val radio=candidates.singleOrNull()
-                radioBounds=radio?.let{node->android.graphics.Rect().also{node.getBoundsInScreen(it)}}?.takeIf{!it.isEmpty}
+                scan(root)
+                radioBounds=candidates.singleOrNull()
                 radioBounds!=null
             }
             }catch(e:Throwable){
