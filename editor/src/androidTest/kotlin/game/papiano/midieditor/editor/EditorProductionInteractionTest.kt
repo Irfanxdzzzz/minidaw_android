@@ -615,7 +615,8 @@ class EditorProductionInteractionTest {
         rule.onNodeWithText("1").assertIsNotEnabled()
         rule.onNodeWithText("2").performScrollTo().performClick()
         val search=rule.onNode(hasSetTextAction() and hasText("Find instrument"))
-        search.performScrollTo().performTextInput("Viola")
+        // The landscape chooser now keeps the search box fixed above its own result list.
+        search.assertIsDisplayed().performTextInput("Viola")
         // Android's IME may overlay the lower list even when accessibility reports
         // the radio node. Dismiss the keyboard like a real user, then verify the choice.
         // A Compose Dialog owns a separate focused Window. Espresso's default
