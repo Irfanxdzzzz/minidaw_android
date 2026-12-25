@@ -107,7 +107,7 @@ jobs:
             # adb logcat/shell can wait forever if a crashed emulator is offline.
             if [[ "$(timeout -k 2 4 "$adb" get-state 2>/dev/null || :)" == device ]]; then
               timeout -k 2 6 "$adb" logcat -d -b crash -v brief > "$out/crashes.txt" 2>&1 || true
-              timeout -k 2 6 "$adb" logcat -d -s MiniDawFrame:I > "$out/interaction-frame-times.txt" 2>&1 || true
+              timeout -k 2 6 "$adb" logcat -d -s MiniDawFrame:I MiniDawGrip:D > "$out/interaction-frame-times.txt" 2>&1 || true
               timeout -k 2 12 "$adb" pull /sdcard/Download/minidaw-ui-evidence "$out/ui" >/dev/null 2>&1 || true
               timeout -k 2 6 "$adb" emu kill >/dev/null 2>&1 || true
             fi

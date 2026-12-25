@@ -8,6 +8,8 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import android.view.FrameMetrics
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.Window
 import androidx.compose.ui.test.*
 import androidx.compose.ui.geometry.Offset
@@ -38,6 +40,37 @@ class DenseProjectInteractionTest {
             ui.onAllNodesWithContentDescription(description, substring = true)
                 .fetchSemanticsNodes().isNotEmpty()
         }
+    }
+
+    /** A tap through Android's real input dispatcher using screen-space coordinates.
+     * This is a physical-input check (not a semantics callback and no fallback). It separates
+     * Compose-test coordinate/timing failures from the actual installed activity hit target. */
+    private fun nativeTap(node: SemanticsNodeInteraction) {
+        node.assertIsDisplayed()
+        val bound=node.fetchSemanticsNode().boundsInWindow
+        val shift=ui.runOnIdle {
+            val screen=IntArray(2)
+            val window=IntArray(2)
+            val decor=ui.activity.window.decorView
+            decor.getLocationOnScreen(screen)
+            decor.getLocationInWindow(window)
+            Offset((screen[0]-window[0]).toFloat(),(screen[1]-window[1]).toFloat())
+        }
+        val point=bound.center+shift
+        Log.i("MiniDawFrame","physicalVelocityTap windowBounds=$bound screenShift=$shift screen=$point")
+        val automation=InstrumentationRegistry.getInstrumentation().uiAutomation
+        val start=SystemClock.uptimeMillis()
+        fun inject(action:Int,eventTime:Long) {
+            val event=MotionEvent.obtain(start,eventTime,action,point.x,point.y,0)
+            try {
+                event.source=InputDevice.SOURCE_TOUCHSCREEN
+                assertTrue("Android dispatcher rejected physical velocity grip tap action=$action",
+                    automation.injectInputEvent(event,true))
+            } finally { event.recycle() }
+        }
+        inject(MotionEvent.ACTION_DOWN,start)
+        SystemClock.sleep(85)
+        inject(MotionEvent.ACTION_UP,SystemClock.uptimeMillis())
     }
 
     private fun fixture(): ByteArray {
@@ -144,7 +177,7 @@ class DenseProjectInteractionTest {
                     // Real touch motion on a small grip must escape the grip's bounds to
                     // cross touch slop. Also exercise the actual accessibility action.
                     when(i){
-                        0->grip.performClick()
+                        0->nativeTap(grip)
                         1->grip.performTouchInput{down(center);moveTo(center-Offset(0f,120f),150L);up()}
                         else->grip.performSemanticsAction(SemanticsActions.OnClick){it()}
                     }

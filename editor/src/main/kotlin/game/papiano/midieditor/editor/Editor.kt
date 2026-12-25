@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
@@ -21,8 +22,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -54,6 +62,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.isActive
 import kotlin.math.roundToLong
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -91,6 +100,7 @@ fun EditorScreen(
     val scope=rememberCoroutineScope()
     val owner=LocalLifecycleOwner.current
     val context=LocalContext.current
+    val debugUi=(context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)!=0
     val controlInsets=WindowInsets.displayCutout.union(WindowInsets.safeGestures)
     val hardware=remember(context){HardwareMidi(context)}
     var hardwareStatus by remember{mutableStateOf("No MIDI device connected")}
@@ -118,6 +128,7 @@ fun EditorScreen(
     var playhead by playheadState
     val slowTick=remember{mutableLongStateOf(0L)}
     var transportPending by remember{mutableStateOf(false)}
+    var transportError by remember{mutableStateOf<String?>(null)}
     val transportRequest=remember{longArrayOf(0)}
     val exactPlaybackEnd=remember{longArrayOf(0L)}
     val commands=remember{ArrayDeque<EditorCommand>()}
@@ -509,9 +520,10 @@ fun EditorScreen(
         contextTarget=null
     }
     fun startPlay(){
-        if(!ready){message="Load a SoundFont before playback.";return}
+        transportError=null
+        if(!ready){transportError="Audio output is not ready.";message=transportError!!;return}
         if(transportPending)return
-        if(editBusy){message="Finishing edits…";return}
+        if(editBusy){transportError="Finishing edits…";message=transportError!!;return}
         releaseHeld()
         val snapshot=model
         val tick=if(cursorTick()>=snapshot.playbackDurationTicks && snapshot.playbackDurationTicks>0L){
@@ -532,7 +544,11 @@ fun EditorScreen(
                 exactPlaybackEnd[0]=prepared.third
                 if(prepared.second!=tick)setCursor(prepared.second)
                 transportPending=false;playing=prepared.first&&transport.isPlaying
-                if(!playing)message=transport.lastError?:"No playable notes from this position."
+                if(debugUi)android.util.Log.d("MiniDawGrip","play request result started=${prepared.first} playing=$playing ready=${engine.isReady} error=${transport.lastError}")
+                if(!playing){
+                    transportError=transport.lastError?:"No playable notes from this position."
+                    message=transportError!!
+                }
             }
         }
     }
@@ -718,18 +734,18 @@ fun EditorScreen(
         else if(playing){
             val ended=transport.lastError==null&&(transport.positionTick==0L||transport.positionTick>=exactPlaybackEnd[0])
             if(ended)currentStop(true)
-            else{setCursor(transport.positionTick);playing=false}
+            else{setCursor(transport.positionTick);playing=false;transportError=transport.lastError}
         }
     }
     BackHandler {if(contextTarget!=null)contextTarget=null else if(drawerExpanded)drawerExpanded=false else backWorkspace()}
     BoxWithConstraints(Modifier.fillMaxSize().background(SurfaceDark)) {
     val workspaceWidth=maxWidth
     val density=LocalDensity.current
-    val endInsets=with(density){controlInsets.getBottom(density).toDp()+controlInsets.getTop(density).toDp()}
+    val bottomCutout=with(density){WindowInsets.displayCutout.getBottom(density).toDp()}
     val showTransport=transportExpanded||recording||transportPending
     val transportHeight=if(showTransport)48.dp else 18.dp
-    val paneRange=(maxHeight-endInsets-transportHeight-18.dp-(if(!velocityOpen)18.dp else 0.dp)).value.coerceAtLeast(1f)
-    val heights=allocatePanes(paneRange,if(recording)pianoShare else 0f,if(velocityOpen&&!automationView&&!songView)veloShare else 0f,if(sustainOpen&&!automationView&&!songView)sustainShare else 0f)
+    val keyboardRange=(maxHeight-bottomCutout-transportHeight).value.coerceAtLeast(1f)
+    val keyboardHeight=allocatePanes(keyboardRange,if(recording)pianoShare else 0f,0f,0f).piano
     Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Bottom))){
         // A dedicated grip above the roll ruler; it cannot compete with bar labels.
         if(!songView)DirectionGrip(
@@ -737,7 +753,18 @@ fun EditorScreen(
                 .windowInsetsPadding(controlInsets.only(WindowInsetsSides.Horizontal+WindowInsetsSides.Top)).height(18.dp),
             description=if(automationView)"Swipe down to close sustain editor" else "Swipe down to close piano roll",direction=1,label=null,onActivate=::backWorkspace
         )
-        Box(Modifier.weight(1f).fillMaxWidth()){
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()){
+            // Actual post-inset, post-transport body height. This layout is not affected by
+            // an unconsumed safe gesture inset or a screenshot's artificial font density.
+            val showVelocityGrip=!songView&&!automationView&&!velocityOpen
+            val velocityGripHeight=if(showVelocityGrip)48.dp else 0.dp
+            val measuredBodyHeight=maxHeight
+            val paneRange=(measuredBodyHeight-velocityGripHeight).value.coerceAtLeast(1f)
+            val heights=allocatePanes(paneRange,0f,if(velocityOpen&&!automationView&&!songView)veloShare else 0f,
+                if(sustainOpen&&!automationView&&!songView)sustainShare else 0f)
+            if(debugUi)LaunchedEffect(measuredBodyHeight,velocityOpen,veloShare>=.90f,sustainOpen,showTransport){
+                android.util.Log.d("MiniDawGrip","body=${measuredBodyHeight.value}dp paneRange=$paneRange velocity=${heights.velocity} sustain=${heights.sustain} expanded=${veloShare>=.90f}")
+            }
             Row(Modifier.fillMaxSize()){
             Column(Modifier.weight(1f).fillMaxHeight()){
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()){
@@ -867,7 +894,7 @@ fun EditorScreen(
                     }
                 }else if(!songView&&!automationView){
                     DirectionGrip(
-                        modifier=Modifier.fillMaxWidth().background(Panel).windowInsetsPadding(controlInsets.only(WindowInsetsSides.Horizontal)).height(18.dp),
+                        modifier=Modifier.fillMaxWidth().background(SurfaceDark).windowInsetsPadding(controlInsets.only(WindowInsetsSides.Horizontal)).height(48.dp),
                         description="Swipe up to show velocity lane",direction=-1,label="Velocity",onActivate={velocityOpen=true;contextTarget=null}
                     )
                 }
@@ -920,6 +947,7 @@ fun EditorScreen(
                 }
                 TransportAction(if(playing&&!recording)TransportIcon.PAUSE else TransportIcon.PLAY,
                     if(playing&&!recording)"Pause playback" else "Play project",active=playing&&!recording,enabled=!recording&&!transportPending&&!editBusy,
+                    status=transportError,
                     onClick={if(playing)stop()else startPlay()})
                 TransportAction(TransportIcon.STOP,"Stop and rewind",onClick={stop(true)})
                 TransportAction(TransportIcon.RECORD,if(recording)"Stop live recording" else "Live record MIDI",active=recording,enabled=!transportPending&&!editBusy,onClick={if(recording)stop()else if(takeFailure)dialog=EditorDialog.TAKE_RECOVERY else startRecord()})
@@ -935,9 +963,9 @@ fun EditorScreen(
             onActivate={transportExpanded=true}
         )
         if(recording){
-            Row(Modifier.fillMaxWidth().height(heights.piano.dp).background(SurfaceDark)
+            Row(Modifier.fillMaxWidth().height(keyboardHeight.dp).background(SurfaceDark)
                 .windowInsetsPadding(controlInsets.only(WindowInsetsSides.Horizontal))){
-                PaneGrip(midiKeyName(keyboardBase),"Keyboard options",Modifier.width(48.dp).fillMaxHeight(),paneRange,
+                PaneGrip(midiKeyName(keyboardBase),"Keyboard options",Modifier.width(48.dp).fillMaxHeight(),keyboardRange,
                     {pianoShare=(pianoShare+it).coerceIn(.10f,.62f)},{dialog=EditorDialog.KEYBOARD_MENU})
                 KeyboardPad(Modifier.weight(1f).fillMaxHeight(),keyboardBase,if(fixedVelocity)defaultVelocity else null,
                     ::noteDown,{noteUp(it)},activeColor=color)
@@ -1245,10 +1273,10 @@ internal fun Control(text:String,description:String=text,active:Boolean=false,en
 
 
 @Composable
-private fun TransportAction(icon:TransportIcon,description:String,active:Boolean=false,enabled:Boolean=true,onClick:()->Unit){
+private fun TransportAction(icon:TransportIcon,description:String,active:Boolean=false,enabled:Boolean=true,status:String?=null,onClick:()->Unit){
     val tint=if(enabled)Color.White else TextMuted.copy(alpha=.42f)
     Box(Modifier.width(48.dp).height(48.dp)
-        .semantics{contentDescription=description;if(active)stateDescription="Active"}
+        .semantics{contentDescription=description;if(status!=null)stateDescription=status else if(active)stateDescription="Active"}
         .clickable(enabled=enabled,role=Role.Button,onClick=onClick),contentAlignment=Alignment.Center){
         if(active)Box(Modifier.size(30.dp).background(Color(0xFF28282A),RoundedCornerShape(6.dp)))
         Canvas(Modifier.size(20.dp)){
@@ -1336,19 +1364,49 @@ private fun ContextStrip(x:Float,y:Float,items:List<MenuAction>,modifier:Modifie
  * equivalent; swiping in the intended direction activates once at release. */
 private fun Modifier.liftGesture(direction:Int,description:String,onActivate:()->Unit):Modifier =
     composed {
-        // The normal click modifier owns taps, cancellation, Enter and accessibility. A
-        // vertical drag consumes only after axis slop, canceling the click and firing once.
         val activate by rememberUpdatedState(onActivate)
-        this.semantics{contentDescription=description}
-            .clickable(role=Role.Button,onClickLabel=description){activate()}
-            .pointerInput(direction,description){
-                var distance=0f
-                detectVerticalDragGestures(
-                    onDragStart={distance=0f},
-                    onDragCancel={distance=0f},
-                    onDragEnd={if(direction*distance>0f)activate();distance=0f}
-                ){change,amount->distance+=amount;change.consume()}
+        val context=LocalContext.current
+        val debug=(context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)!=0
+        fun fired(kind:String){
+            if(debug)android.util.Log.d("MiniDawGrip","$description activated via $kind")
+            activate()
+        }
+        // A dedicated grip owns DOWN through UP. No competing parent tap/drag detectors,
+        // and no activation on perpendicular motion, cancellation or a second pointer.
+        this.semantics{
+            contentDescription=description;role=Role.Button
+            onClick(label=description){fired("accessibility");true}
+        }.onKeyEvent{event->
+            if(event.key==Key.Enter||event.key==Key.Spacebar||event.key==Key.DirectionCenter){
+                if(event.type==KeyEventType.KeyUp)fired("keyboard")
+                true
+            }else false
+        }.focusable().pointerInput(direction,description){
+            awaitEachGesture{
+                val down=awaitFirstDown(requireUnconsumed=true)
+                down.consume()
+                if(debug)android.util.Log.d("MiniDawGrip","$description down (target $size)")
+                var last=down
+                var cancelled=false
+                var moved=false
+                while(last.pressed){
+                    val event=awaitPointerEvent()
+                    if(event.changes.any{it.id!=down.id&&it.pressed}){cancelled=true;break}
+                    val next=event.changes.firstOrNull{it.id==down.id}
+                    if(next==null||next.isConsumed){cancelled=true;break}
+                    last=next
+                    val delta=last.position-down.position
+                    if(delta.getDistance()>viewConfiguration.touchSlop)moved=true
+                    last.consume()
+                }
+                val delta=last.position-down.position
+                val swiped=moved && delta.y*direction>viewConfiguration.touchSlop && abs(delta.y)>abs(delta.x)
+                if(debug)android.util.Log.d("MiniDawGrip","$description end moved=$moved swiped=$swiped cancelled=$cancelled")
+                if(!cancelled&&!last.pressed){
+                    if(swiped)fired("swipe")else if(!moved)fired("tap")
+                }
             }
+        }
     }
 
 @Composable

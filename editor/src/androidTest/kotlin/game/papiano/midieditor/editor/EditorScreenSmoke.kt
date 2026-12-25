@@ -11,6 +11,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
@@ -89,7 +90,7 @@ class EditorScreenSmoke {
         val engine=SoundFontEngine(InstrumentationRegistry.getInstrumentation().targetContext)
         val seed=MidiEditor(MidiProject.blank("Clipboard"))
         seed.createClip(seed.project.tracks.first().id,0,7680)
-        seed.insertNote(seed.project.tracks.first().id,0,60,120,360,87)
+        seed.insertNote(seed.project.tracks.first().id,0,60,960,1200,87)
         var state=seed.project
         var safeLeft=0f;var safeTop=0f
         try {
@@ -106,15 +107,35 @@ class EditorScreenSmoke {
             rule.onNodeWithContentDescription("MIDI arrangement.",substring=true).performTouchInput{doubleClick(Offset(width*.07f,with(rule.density){35.dp.toPx()}))}
             val roll=rule.onNodeWithContentDescription(rollDescription)
             roll.assertExists()
-            val x=with(rule.density){49.dp.toPx()}+safeLeft
-            val y=with(rule.density){26.dp.toPx()}
+            // Anchor the marquee to the visible synthetic note. The previous fixture
+            // used a 1dp start beside the ruler/gutter and could become an edge gesture
+            // when Android moved its cutout during the real landscape transition.
+            var region: androidx.compose.ui.geometry.Rect?=null
+            rule.waitUntil(10_000){
+                val p=roll.captureToImage().toPixelMap()
+                var l=p.width;var t=p.height;var r=-1;var b=-1
+                for(y in 0 until p.height)for(x in 0 until p.width){
+                    val c=p[x,y]
+                    if(c.red>.4f&&c.red>c.green*1.35f&&c.blue>c.green*1.13f){l=minOf(l,x);t=minOf(t,y);r=maxOf(r,x);b=maxOf(b,y)}
+                }
+                if(r>=0)region=androidx.compose.ui.geometry.Rect(l.toFloat(),t.toFloat(),r.toFloat(),b.toFloat())
+                region!=null
+            }
+            val noteBounds=checkNotNull(region)
+            val pad=with(rule.density){8.dp.toPx()}
             roll.performTouchInput {
-                down(Offset(x,y))
-                advanceEventTime(650)
-                moveTo(Offset(width*.7f,height*.85f))
+                down(noteBounds.topLeft-Offset(pad,pad))
+                advanceEventTime(750)
+                moveTo(noteBounds.bottomRight+Offset(pad,pad))
                 up()
             }
-            rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("Copy").fetchSemanticsNodes().isNotEmpty()}
+            try {
+                rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("Copy").fetchSemanticsNodes().isNotEmpty()}
+            }catch(e:Throwable){
+                android.util.Log.i("MiniDawFrame","copy frame gesture failed noteBounds=$noteBounds")
+                android.util.Log.i("MiniDawFrame",rule.onRoot().printToString())
+                throw e
+            }
             rule.onNodeWithContentDescription("Copy").performClick()
             rule.waitUntil(10_000){rule.onAllNodesWithText("notes copied",substring=true).fetchSemanticsNodes().isNotEmpty()}
             tools("Delete selection")

@@ -45,7 +45,7 @@ class EditorProductionInteractionTest {
     private val changed = AtomicReference<MidiProject>()
     private var pxPerDp = 1f
     private val roll get() = desc("Piano roll.")
-    private fun desc(prefix: String) = rule.onNodeWithContentDescription(prefix, substring = true)
+    private fun desc(prefix: String) = rule.onNodeWithContentDescription(prefix, substring = prefix.endsWith("."))
     private fun awaitDesc(label: String, prefix: Boolean = label.endsWith(".")) {
         rule.waitUntil(10_000) { rule.onAllNodesWithContentDescription(label, substring = prefix).fetchSemanticsNodes().isNotEmpty() }
     }
@@ -157,8 +157,12 @@ class EditorProductionInteractionTest {
         grip.performClick()
         rule.onNodeWithText("Expand velocity").performScrollTo().performClick()
         val expanded = desc("Velocity lane.").fetchSemanticsNode().boundsInRoot.height
-        assertTrue("velocity must expand over most of the editor", expanded >= 350f * pxPerDp * .65f)
+        val measuredStage=rule.onNodeWithTag("evidence-stage").fetchSemanticsNode().boundsInRoot.height
         visualEvidence("velocity-expanded")
+        val usable=expanded+roll.fetchSemanticsNode().boundsInRoot.height
+        val diagnostic="expanded px=$expanded; measured stage px=$measuredStage; configured 350dp px=${350f*pxPerDp}; roll+velocity px=$usable; usableRatio=${expanded/usable}; density=$pxPerDp"
+        android.util.Log.i("MiniDawFrame", "velocity-large-text $diagnostic")
+        assertTrue("velocity must expand over most of the editor: $diagnostic", expanded >= 350f * pxPerDp * .65f)
         grip.performClick()
         rule.onNodeWithText("Restore velocity height").performScrollTo().performClick()
         val reduced = desc("Velocity lane.").fetchSemanticsNode().boundsInRoot.height
@@ -351,10 +355,22 @@ class EditorProductionInteractionTest {
         desc("Live piano keyboard.").assertDoesNotExist()
         fun playing() = rule.onAllNodesWithContentDescription("Pause playback").fetchSemanticsNodes().isNotEmpty()
         fun stopped() = rule.onAllNodesWithContentDescription("Play project").fetchSemanticsNodes().isNotEmpty()
-        repeat(2) {
-            desc("Play project").performClick()
-            rule.waitUntil(10_000) { playing() }
-            rule.waitUntil(10_000) { stopped() }
+        repeat(2) { attempt ->
+            val begin=android.os.SystemClock.elapsedRealtime()
+            // Native audio/transport use elapsed real time. Advance Compose frames manually
+            // only while audio is running, so test idleness cannot skip a short playback.
+            rule.mainClock.autoAdvance=false
+            try {
+                desc("Play project").performTouchInput { click(center) }
+                rule.waitUntil(15_000) { rule.mainClock.advanceTimeByFrame(); playing() }
+                android.util.Log.i("MiniDawFrame","playback attempt=$attempt started_ms=${android.os.SystemClock.elapsedRealtime()-begin}")
+                rule.waitUntil(15_000) { rule.mainClock.advanceTimeByFrame(); stopped() }
+            } catch (e: Throwable) {
+                android.util.Log.i("MiniDawFrame","playback attempt=$attempt elapsed_ms=${android.os.SystemClock.elapsedRealtime()-begin} audioReady=${engine.isReady} audioError=${engine.lastError}")
+                runCatching { android.util.Log.i("MiniDawFrame",rule.onRoot().printToString()) }
+                runCatching { visualEvidence("playback-failure-$attempt") }
+                throw e
+            } finally { rule.mainClock.autoAdvance=true }
             desc("Editing tools").performClick()
             rule.onNodeWithText("View").performScrollTo().performClick()
             rule.onNodeWithText("Seek to tick").performScrollTo().performClick()
@@ -558,7 +574,7 @@ class EditorProductionInteractionTest {
         rule.onNodeWithText("2").performScrollTo().performClick()
         val search=rule.onNode(hasSetTextAction() and hasText("Find instrument"))
         search.performScrollTo().performTextInput("Viola")
-        rule.onNodeWithText("Viola").performScrollTo().performClick()
+        rule.onNode(hasText("Viola") and SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.Role,androidx.compose.ui.semantics.Role.RadioButton)).performScrollTo().performClick()
         rule.onNodeWithText("Create channel").performClick()
         rule.waitUntil(10_000) { changed.get().tracks.size == 3 }
         val project=changed.get()
