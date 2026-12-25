@@ -6,6 +6,8 @@ data class NewMidiNote(val trackId: Long, val channel: Int, val key: Int,
     val startTick: Long, val endTick: Long, val velocity: Int)
 data class RecordedControl(val trackId: Long, val channel: Int, val tick: Long,
     val controller: Int, val value: Int)
+data class PendingChannelTake(val id:String,val channel:Int,val startTick:Long,val endTick:Long,
+    val notes:List<NewMidiNote>,val controls:List<RecordedControl>)
 
 /**
  * Local project editing. Each gesture commits one immutable snapshot, so undo/redo is atomic.
@@ -35,6 +37,9 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         val previous = project
         val next = transform(previous)
         if (next == previous) return
+        // An authored clip changes audible MIDI without changing raw source. Never publish
+        // edits which only fail later while playing/exporting, or silently lose note pairings.
+        if(next.clipLayout.isNotEmpty())next.playbackView()
         // Honor fresh IDs supplied by explicit public transactions; never reuse an ID after undo.
         val maxEvent = next.maxEventId
         if (maxEvent >= nextEventId) nextEventId = nextId(maxEvent)
@@ -61,6 +66,56 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         project = future.removeLast()
         return true
     }
+    /** Clip gestures commit once; source notes/controllers are untouched until audible rendering. */
+    private fun changeClip(trackId:Long, clipId:Long, change:(List<MidiClip>,MidiClip)->List<MidiClip>) {
+        val row=project.clipsForTrack(trackId)
+        val original=row.firstOrNull{it.id==clipId} ?: throw IllegalArgumentException("Clip no longer exists")
+        val replacements=change(row,original)
+        validateClips(replacements)
+        require(replacements.all{it.endTick<=0x0fffffffL && it.sourceAt(it.endTick)<=0x0fffffffL}){"Clip range exceeds supported MIDI time"}
+        transact{ p -> p.copy(clipLayout=p.clipLayout.filterNot{it.trackId==trackId}+replacements.sortedBy{it.startTick}).also{it.playbackView()} }
+    }
+
+    /** An empty clip is an authored range, not a fake MIDI note. Allocate it independent clean
+     * source space when the requested timeline lies over another clip's hidden source material. */
+    fun createClip(trackId:Long,startTick:Long,endTick:Long):Long {
+        val t=track(trackId)
+        require(project.sustainChannelForTrack(trackId)==null){"Use the sustain editor for pedal automation"}
+        require(startTick>=0 && endTick>startTick && endTick<=0x0fffffffL){"Enter a positive MIDI clip range within the supported tick limit"}
+        val row=project.clipsForTrack(trackId)
+        val id=if(row.isEmpty())0L else Math.addExact(row.maxOf{it.id},1L)
+        val span=endTick-startTick
+        val anchor=if(row.isEmpty())startTick else maxOf(startTick,t.summary.endTick,
+            row.maxOf{it.sourceAt(it.endTick)},row.maxOf{it.sourceStart})
+        require(anchor<=0x0fffffffL-span){"Clip source exceeds MIDI time range"}
+        val window=MidiClip(id,trackId,if(row.isEmpty())0L else anchor,Long.MAX_VALUE,startTick,endTick,startTick-anchor)
+        val clips=row.map{if(it.sourceEnd>anchor)it.copy(sourceEnd=anchor)else it}+window
+        validateClips(clips)
+        transact{p->p.copy(clipLayout=p.clipLayout.filterNot{it.trackId==trackId}+clips.sortedBy{it.startTick})}
+        return id
+    }
+
+    fun splitClip(trackId:Long,clipId:Long,tick:Long)=changeClip(trackId,clipId){ row,c ->
+        require(tick>c.startTick && tick<c.endTick){"Split inside the clip, not at its edge"}
+        val split=shiftTick(tick,-c.offset).coerceIn(c.sourceStart,c.sourceEnd)
+        val next=Math.addExact(row.maxOf{it.id},1L)
+        row.filterNot{it.id==c.id}+listOf(c.copy(endTick=tick,sourceEnd=split),
+            c.copy(id=next,startTick=tick,sourceStart=split))
+    }
+    fun resizeClip(trackId:Long,clipId:Long,startTick:Long,endTick:Long)=changeClip(trackId,clipId){row,c->
+        val resized=c.copy(startTick=startTick,endTick=endTick)
+        require(startTick>=c.offset && resized.sourceAt(startTick)>=c.sourceStart && resized.sourceAt(endTick)<=c.sourceEnd) {
+            "Clip cannot extend into another clip's source range; create a new clip in that space"
+        }
+        row.map{if(it.id==c.id)resized else it}
+    }
+    fun moveClip(trackId:Long,clipId:Long,startTick:Long)=changeClip(trackId,clipId){row,c->
+        require(startTick>=0){"Clip cannot start before zero"}
+        val delta=startTick-c.startTick
+        row.map{if(it.id==c.id)c.copy(startTick=startTick,endTick=Math.addExact(c.endTick,delta),
+            offset=Math.addExact(c.offset,delta))else it}
+    }
+
     fun renameProject(name: String) {
         require(name.isNotBlank())
         transact { it.copy(name = name) }
@@ -75,7 +130,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
     }
     private fun checkNote(channel: Int, key: Int, startTick: Long, endTick: Long, velocity: Int) {
         require(channel in 0..15 && key in 0..127 && velocity in 1..127)
-        require(startTick >= 0 && endTick >= startTick)
+        require(startTick >= 0 && endTick >= startTick && endTick<=0x0fffffffL){"Note exceeds supported MIDI time range"}
     }
     private fun noteEvents(channel: Int, key: Int, startTick: Long, endTick: Long, velocity: Int): List<MidiEvent> {
         checkNote(channel, key, startTick, endTick, velocity)
@@ -83,14 +138,88 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
             channelEvent(endTick, 0x80, channel, key))
     }
 
+    private fun checkClipRange(trackId:Long,start:Long,end:Long) {
+        if(project.clipLayout.isEmpty() || project.clipLayout.none{it.trackId==trackId})return
+        require(project.clipsForTrack(trackId).any{ c->
+            start>=maxOf(c.sourceStart,c.sourceAt(c.startTick)) && end<=minOf(c.sourceEnd,c.sourceAt(c.endTick)) &&
+                start<minOf(c.sourceEnd,c.sourceAt(c.endTick))
+        }){"Outside clip range: extend the clip or create another clip"}
+    }
+
     /** Insert a note; never alters CC64 to simulate its length. */
     fun insertNote(trackId: Long, channel: Int, key: Int, startTick: Long, endTick: Long, velocity: Int): MidiNote {
         require(endTick > startTick) { "New notes need nonzero duration" }
         val t = track(trackId)
+        checkClipRange(trackId,startTick,endTick)
         val pair = noteEvents(channel, key, startTick, endTick, velocity)
         val result = MidiNote(trackId, pair[0].id, pair[1].id, channel, key, startTick, endTick, velocity)
-        replaceTrack(t.copy(events = mergeNewNotes(t.events, pair)))
+        transact{p-> val candidate=p.copy(tracks=p.tracks.map{if(it.id==trackId)t.copy(events=mergeNewNotes(t.events,pair))else it});verifyNotePairs(candidate,p.notes()+result);candidate }
         return result
+    }
+
+    /** Arm only selects an existing instrument. Empty stop/cancel never creates a track.
+     * Raw timestamps are timeline ticks; source IDs from the live input are intentionally ignored. */
+    fun commitChannelTake(channel:Int,startTick:Long,endTick:Long,notes:List<NewMidiNote>,controls:List<RecordedControl>,takeId:String?=null):Long? {
+        if(notes.isEmpty() && controls.isEmpty())return null
+        require(takeId==null || java.util.UUID.fromString(takeId).toString()==takeId){"Invalid take identity"}
+        if(takeId!=null && project.committedTakeId==takeId)return null
+        require(channel in 0..15 && startTick>=0 && endTick>=startTick)
+        require(project.tracks.any{channel in it.channelNumbers}){"Choose an existing channel"}
+        require(project.tracks.size<MidiCodec.MAX_TRACKS){"Track limit reached"}
+        val unique=LinkedHashMap<Pair<Long,Int>,Int>()
+        for(c in controls){
+            require(c.channel==channel && c.tick>=0 && c.controller in 0..127 && c.value in 0..127)
+            unique[c.tick to c.controller]=c.value
+        }
+        // Latest actually-recorded automation is the channel-wide authored value. Replace
+        // only identical controller/timestamp identities within the same atomic undo.
+        val changes=HashMap<Long,MutableSet<Long>>()
+        val updated=HashMap<Long,MutableList<MidiEvent>>()
+        for((k,v) in unique.toMap()){
+            val existing=project.controlIndex.query(channel,k.second,k.first,k.first)
+            if(existing.isNotEmpty()){
+                val first=existing.first()
+                if(existing.size>1 || (first.event.message as MidiMessage.Channel).data2!=v) {
+                    for(e in existing)changes.getOrPut(e.trackId){HashSet()}.add(e.event.id)
+                    updated.getOrPut(first.trackId){ArrayList()}.add(first.event.copy(message=MidiMessage.Channel(0xb0 or channel,k.second,v)))
+                }
+                unique.remove(k)
+            }
+        }
+        if(notes.isEmpty() && unique.isEmpty() && updated.isEmpty())return null
+        require(project.tracks.sumOf{it.events.size.toLong()}+notes.size.toLong()*2+unique.size+3<=MidiCodec.MAX_EVENTS){"Recording exceeds the MIDI event limit"}
+        val rangeStart=minOf(startTick,notes.minOfOrNull{it.startTick}?:startTick,unique.keys.minOfOrNull{it.first}?:startTick)
+        val rangeEnd=maxOf(endTick,Math.addExact(rangeStart,1L),notes.maxOfOrNull{it.endTick}?:0L,controls.maxOfOrNull{it.tick}?:0L)
+        require(rangeEnd<=0x0fffffffL){"Take exceeds MIDI time range"}
+        val id=trackId()
+        val names=project.tracks.mapTo(HashSet()){it.name}
+        var number=1;while("Take $number" in names)number++
+        val name="Take $number"
+        val base=listOf(MidiEvent(0,eventId(),MidiMessage.Meta(3,midiText(name))),
+            MidiEvent(0,eventId(),MidiMessage.Meta(0x20,listOf(channel))),
+            MidiEvent(0,eventId(),MidiMessage.Meta(0x04,"Recorded Take".map{it.code})),
+            MidiEvent(rangeEnd,eventId(),MidiMessage.Meta(0x2f,emptyList())))
+        val additions=ArrayList<MidiEvent>(notes.size*2+unique.size)
+        unique.forEach{(k,v)->additions.add(channelEvent(k.first,0xb0,channel,k.second,v))}
+        val expected=notes.map { n->
+            require(n.channel==channel && n.endTick>n.startTick){"Invalid note in recorded channel"}
+            val pair=noteEvents(channel,n.key,n.startTick,n.endTick,n.velocity);additions.addAll(pair)
+            MidiNote(id,pair[0].id,pair[1].id,channel,n.key,n.startTick,n.endTick,n.velocity)
+        }
+        val row=MidiTrack(id,name,mergeNewNotes(base,additions))
+        val c=MidiClip(0L,id,0L,Long.MAX_VALUE,rangeStart,rangeEnd)
+        val last=project.tracks.indexOfLast{channel in it.channelNumbers && it.sustainRowChannel==null}
+        transact{p->
+            val rows=p.tracks.map{t->
+                val ids=changes[t.id]?:return@map t
+                t.copy(events=mergeNewNotes(t.events.filterNot{it.id in ids},updated[t.id].orEmpty()))
+            }.toMutableList()
+            rows.add(if(last<0)rows.size else last+1,row)
+            val candidate=p.copy(tracks=rows,clipLayout=p.clipLayout+c,committedTakeId=takeId?:p.committedTakeId)
+            verifyNotePairs(candidate,p.notes()+expected)
+            candidate
+        }
+        return id
     }
 
     /** Batch a live take in one immutable edit. Timing and velocity are never quantized. */
@@ -107,6 +236,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         notes.forEach { n ->
             require(n.trackId in trackOrder && n.endTick > n.startTick)
             checkNote(n.channel, n.key, n.startTick, n.endTick, n.velocity)
+            checkClipRange(n.trackId,n.startTick,n.endTick)
         }
         data class Key(val channel: Int, val controller: Int, val tick: Long)
         data class At(val channel: Int, val tick: Long)
@@ -144,7 +274,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
             additions.getOrPut(n.trackId) { ArrayList() }.addAll(pair)
             MidiNote(n.trackId, pair[0].id, pair[1].id, n.channel, n.key, n.startTick, n.endTick, n.velocity)
         }
-        transact { p -> p.copy(tracks = p.tracks.map { t ->
+        transact { p -> val candidate=p.copy(tracks = p.tracks.map { t ->
             val merged = additions[t.id]
             val base = if (controlByKey.isEmpty()) t.events else t.events.filterNot { e ->
                 val m = e.message as? MidiMessage.Channel
@@ -152,7 +282,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
             }
             if (merged == null && base.size == t.events.size) t
             else t.copy(events = mergeNewNotes(base, merged.orEmpty()))
-        }) }
+        });if(copies.isNotEmpty())verifyNotePairs(candidate,p.notes()+copies);candidate }
         return copies
     }
 
@@ -180,6 +310,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         val replacements = HashMap<Long, MidiEvent>()
         val affectedTracks = HashSet<Long>()
         val intended = HashMap<Long, MidiNote>()
+        var pairingChanged=verifyPairs
         for (old in selection) {
             val n = transform(old)
             require(n.trackId == old.trackId && n.offTrackId == old.offTrackId &&
@@ -188,6 +319,11 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
             }
             checkNote(n.channel, n.key, n.startTick, n.endTick, n.velocity)
             if (n == old) continue
+            if(n.startTick!=old.startTick || n.endTick!=old.endTick){
+                checkClipRange(old.trackId,old.startTick,old.endTick)
+                checkClipRange(n.trackId,n.startTick,n.endTick)
+            }
+            if(n.startTick!=old.startTick||n.endTick!=old.endTick||n.key!=old.key||n.channel!=old.channel)pairingChanged=true
             intended[n.onEventId] = n
             affectedTracks.add(n.trackId); affectedTracks.add(n.offTrackId)
             val originalOff = requireNotNull(project.eventById(old.offTrackId,old.offEventId)).message as MidiMessage.Channel
@@ -210,7 +346,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
                     t.copy(events = mergeNewNotes(stationary, moved))
                 }
             })
-            if (verifyPairs) {
+            if (pairingChanged) {
                 if (p.locallyPaired && candidate.locallyPaired) {
                     // Immutable untouched tracks have identical pairings. Validate only changed
                     // tracks, including their untouched neighbours (crossing same-pitch notes).
@@ -324,11 +460,12 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
             val end = Math.addExact(n.endTick, offsetTicks)
             val channel = targetChannel ?: n.channel
             val key = Math.addExact(n.key, keyOffset)
+            checkClipRange(targetTrackId,start,end)
             val pair = noteEvents(channel, key, start, end, n.velocity)
             newEvents.addAll(pair)
             MidiNote(targetTrackId, pair[0].id, pair[1].id, channel, key, start, end, n.velocity)
         }
-        replaceTrack(t.copy(events = mergeNewNotes(t.events, newEvents)))
+        transact{p->val candidate=p.copy(tracks=p.tracks.map{if(it.id==targetTrackId)t.copy(events=mergeNewNotes(t.events,newEvents))else it});verifyNotePairs(candidate,p.notes()+copies);candidate}
         return copies
     }
 
@@ -364,6 +501,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
             val pitch = key + e.pitchOffset
             val onTrack = project.tracks[row + e.onTrackOffset].id
             val offTrack = project.tracks[row + e.offTrackOffset].id
+            checkClipRange(onTrack,start,end)
             val on = channelEvent(start, 0x90, e.channel, pitch, e.velocity)
             val off = channelEvent(end, e.offCommand, e.channel, pitch, e.releaseVelocity)
             additions.getOrPut(onTrack) { mutableListOf() }.add(on)
@@ -668,10 +806,31 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         }) }
     }
 
+    /** Add another note source on an existing channel, without a program change or a duplicate instrument. */
+    fun addChannelTrack(name:String,channel:Int):Long = insertChannelRow(name,channel,false)
+    fun ensureSustainTrack(channel:Int):Long {
+        require(channel in 0..15)
+        return project.sustainTrackForChannel(channel) ?: insertChannelRow("Sustain Pedal",channel,true)
+    }
+    private fun insertChannelRow(name:String,channel:Int,pedal:Boolean):Long {
+        require(name.isNotBlank() && channel in 0..15)
+        require(project.tracks.size < MidiCodec.MAX_TRACKS){"Track limit reached"}
+        val id=trackId()
+        val events=buildList{
+            add(MidiEvent(0,eventId(),MidiMessage.Meta(0x03,midiText(name))))
+            add(MidiEvent(0,eventId(),MidiMessage.Meta(0x20,listOf(channel))))
+            if(pedal)add(MidiEvent(0,eventId(),MidiMessage.Meta(0x04,PEDAL_INSTRUMENT)))
+            add(MidiEvent(0,eventId(),MidiMessage.Meta(0x2f,emptyList())))
+        }
+        val last=project.tracks.indexOfLast{channel in it.channelNumbers && (pedal || it.sustainRowChannel==null)}
+        val row=MidiTrack(id,name,events)
+        transact{p->p.copy(tracks=p.tracks.toMutableList().also{it.add(if(last<0)it.size else last+1,row)})}
+        return id
+    }
     fun addTrack(name: String, channel: Int, program: Int = project.channelStateAt(0)[channel].program): Long {
         require(name.isNotBlank() && channel in 0..15 && program in 0..127)
         require(project.tracks.size < MidiCodec.MAX_TRACKS) { "Track limit reached" }
-        val used = project.timeline().any { (it.event.message as? MidiMessage.Channel)?.channel == channel }
+        val used = project.tracks.any { it.hasChannelEvents && channel in it.channelNumbers }
         require(!used || project.channelStateAt(0)[channel].program == program) {
             "Channel is shared; change its instrument explicitly or choose an unused channel"
         }
@@ -704,7 +863,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
                 (it.trackId != trackId && it.offTrackId == trackId)
         }
         require(!crossing) { "Track contains cross-track note endpoints; delete those note pairs first" }
-        transact { p -> p.copy(tracks = p.tracks.filterNot { it.id == trackId }) }
+        transact { p -> p.copy(tracks = p.tracks.filterNot { it.id == trackId },clipLayout=p.clipLayout.filterNot{it.trackId==trackId}) }
     }
     fun moveTrack(trackId: Long, newIndex: Int) {
         val t = track(trackId)

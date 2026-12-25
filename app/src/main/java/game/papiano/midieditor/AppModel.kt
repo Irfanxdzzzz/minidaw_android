@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import game.papiano.midieditor.audio.SoundFontEngine
 import game.papiano.midieditor.midi.MidiCodec
 import game.papiano.midieditor.midi.MidiProject
+import game.papiano.midieditor.midi.PendingChannelTake
 import java.io.File
 import java.io.FileOutputStream
 import kotlinx.coroutines.*
@@ -35,7 +36,42 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         private set
     private var working: OpenProject? = null
     fun editorSnapshot(): MidiProject? = working?.project
-    private fun showProject(opened: OpenProject) {
+    private var recoveredDraft:PendingChannelTake?=null
+    fun recoveredTake():PendingChannelTake?=recoveredDraft
+    private var draftWriting:Job?=null
+    private var pendingDraft:Pair<String,PendingChannelTake?>?=null
+
+    /** Conflated capture checkpoints: audio/gesture callbacks never wait for disk. A completed
+     * take remains recoverable until the same ID is atomically committed with the project. */
+    fun checkpointTake(take:PendingChannelTake?){
+        val opened=working?:return
+        val previous=recoveredDraft
+        recoveredDraft=take
+        if(take==null && previous!=null && opened.committedTakeId==previous.id){
+            requestAutosave(opened,immediate=true)
+            return
+        }
+        pendingDraft=opened.id to take
+        if(draftWriting?.isActive==true)return
+        draftWriting=viewModelScope.launch{
+            while(true){
+                val entry=pendingDraft?:break
+                pendingDraft=null
+                try{
+                    withContext(Dispatchers.IO){ storageLock.withLock{
+                        val draft=entry.second
+                        if(draft==null)store.discardTake(entry.first)else store.writeTake(entry.first,draft)
+                    }}
+                }catch(e:CancellationException){throw e}
+                catch(e:Exception){
+                    val detail=e.message ?: "storage error"
+                    show("Recording recovery checkpoint failed: "+detail)
+                }
+            }
+        }
+    }
+    private fun showProject(opened: OpenProject,draft:PendingChannelTake?=null) {
+        recoveredDraft=draft
         working = opened
         editorActive = true
         current = ProjectSession(opened.id)
@@ -127,9 +163,13 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun open(id: String) = operation {
-        val opened = withContext(Dispatchers.IO) { storageLock.withLock { store.open(id) } }
-        withContext(Dispatchers.Default) { prepareForEditor(opened.project) }
-        showProject(opened)
+        val (opened,recovery)=withContext(Dispatchers.IO){storageLock.withLock{
+            val p=store.open(id)
+            p to runCatching{store.pendingTake(id,p.committedTakeId)}.onFailure{store.quarantineTake(id)}
+        }}
+        withContext(Dispatchers.Default){prepareForEditor(opened.project)}
+        showProject(opened,recovery.getOrNull())
+        if(recovery.isFailure)show("Recording recovery was corrupt. Its file was retained; the project is safe.")
     }
 
     fun importMidi(uri: Uri) = operation {
@@ -160,7 +200,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     fun update(project: MidiProject) {
         val previous = working ?: return
         if (project === previous.project) return
-        val next = previous.copy(project = project)
+        val next = previous.copy(project = project,committedTakeId=project.committedTakeId?.takeIf{it==recoveredDraft?.id}?:previous.committedTakeId)
         working = next
         saved = false
         requestAutosave(next)
@@ -192,13 +232,20 @@ class AppModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun persist(snapshot: OpenProject) {
         try {
-            withContext(Dispatchers.IO) { storageLock.withLock { store.save(snapshot) } }
+            val recoveryError=withContext(Dispatchers.IO){ storageLock.withLock{
+                store.save(snapshot)
+                snapshot.committedTakeId?.let{key->
+                    runCatching{store.pendingTake(snapshot.id,key)}.exceptionOrNull()?.also{store.quarantineTake(snapshot.id)}
+                }
+            }}
+            if(recoveryError!=null)show("Project saved. A corrupt recording recovery file was retained separately.")
             if (working === snapshot) saved = true
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             if (working === snapshot) {
                 saved = false
-                show("Auto-save failed: ${e.message ?: "storage error"}. Your changes remain open.")
+                val detail=e.message ?: "storage error"
+                show("Auto-save failed: $detail. Your changes remain open.")
             }
         }
     }
@@ -212,6 +259,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         val snapshot = working ?: return@operation
         if (!saved) requestAutosave(snapshot, immediate = true)
         autosaveWorker?.join()
+        draftWriting?.join()
         if (!saved) return@operation
         val closing = working ?: return@operation
         val nextProjects = withContext(Dispatchers.IO) { storageLock.withLock { store.list() } }
@@ -219,6 +267,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         if (working !== closing || !saved) return@operation
         projects = nextProjects
         working = null
+        recoveredDraft=null
         editorActive = false
         current = null
         pauseOutputIfInactive()
@@ -335,13 +384,24 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         // ViewModelScope is cancelled when the owner finishes. A final dirty
         // snapshot can still be committed atomically after an in-flight save;
         // neither disk serialization nor native worker join blocks main.
-        val finalSnapshot = working?.takeIf { !saved }
+        val finalOpened=working
+        val finalSnapshot=finalOpened?.takeIf{!saved}
+        val finalDraft=recoveredDraft
         val finalStorageLock = storageLock
         val finalEngine = engine
         val finalAudioLock = audioLock
-        if (finalSnapshot != null) CoroutineScope(Dispatchers.IO).launch {
-            try { finalStorageLock.withLock { store.save(finalSnapshot) } }
-            catch (_: Exception) { android.util.Log.w("MiniDAW", "Final local project save failed") }
+        if(finalOpened!=null)CoroutineScope(Dispatchers.IO).launch {
+            try{
+                finalStorageLock.withLock{
+                    // Persist the last captured immutable checkpoint even when ViewModelScope
+                    // was cancelled before its journal worker obtained the storage lock.
+                    if(finalDraft!=null)store.writeTake(finalOpened.id,finalDraft)
+                    if(finalSnapshot!=null)store.save(finalSnapshot)
+                    // The completed project is durable before deleting its draft. A failed save
+                    // leaves the prior checkpoint intact, so reopen can offer recovery.
+                    if(finalDraft==null)store.discardTake(finalOpened.id)
+                }
+            }catch(_:Exception){android.util.Log.w("MiniDAW","Final local project or recording recovery save failed")}
         }
         CoroutineScope(Dispatchers.IO).launch {
             finalAudioLock.withLock { finalEngine.close() }

@@ -35,16 +35,27 @@ data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>
     /** Already collected during required event-ID validation; no scan on touch/navigation. */
     val channelNumbers: List<Int> get() = summary.channels
     val hasChannelEvents: Boolean get() = summary.hasChannelEvents
+    internal val sustainRowChannel: Int? get() = summary.pedalChannel
     internal val summary: TrackSummary by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         val ids = LongArray(events.size)
         var end = 0L
         var sorted = true
+        var pedalOnly = true
+        var pedalMarker = false
+        var takeMarker = false
         var channelMask = 0
         var prefix: Int? = null
         for ((i, e) in events.withIndex()) {
             when (val m = e.message) {
-                is MidiMessage.Channel -> channelMask = channelMask or (1 shl m.channel)
-                is MidiMessage.Meta -> if (prefix == null && m.type == 0x20) prefix = m.data.singleOrNull()?.takeIf { it in 0..15 }
+                is MidiMessage.Channel -> {
+                    channelMask = channelMask or (1 shl m.channel)
+                    if(m.command!=0xb0 || m.data1!=64)pedalOnly=false
+                }
+                is MidiMessage.Meta -> when(m.type){
+                    0x20 -> if(prefix==null)prefix=m.data.singleOrNull()?.takeIf{it in 0..15}
+                    0x04 -> {if(m.data==PEDAL_INSTRUMENT)pedalMarker=true;if(m.data=="Recorded Take".map{it.code})takeMarker=true}
+                    else -> Unit
+                }
                 else -> Unit
             }
             ids[i] = e.id
@@ -54,7 +65,8 @@ data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>
         if (!sorted) ids.sort()
         for (i in 1 until ids.size) require(ids[i] != ids[i - 1]) { "Duplicate MIDI event ID" }
         val channels = if (channelMask != 0) (0 until 16).filter { channelMask and (1 shl it) != 0 } else listOfNotNull(prefix)
-        TrackSummary(ids, ids.firstOrNull() ?: Long.MAX_VALUE, ids.lastOrNull() ?: -1L, end, channels, channelMask != 0)
+        TrackSummary(ids, ids.firstOrNull() ?: Long.MAX_VALUE, ids.lastOrNull() ?: -1L, end, channels, channelMask != 0,
+            channels.singleOrNull()?.takeIf{!takeMarker && pedalOnly && (channelMask!=0 || pedalMarker)})
     }
     private val byId by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { events.associateBy { it.id } }
     internal fun eventById(eventId: Long): MidiEvent? = byId[eventId]
@@ -105,7 +117,8 @@ data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>
         NoteAnalysis(ordered, unmatched.sortedWith(compareBy<TrackEvent> { it.event.tick }.thenBy { it.event.id }))
     }
 }
-internal data class TrackSummary(val ids: LongArray, val minId: Long, val maxId: Long, val endTick: Long, val channels: List<Int>, val hasChannelEvents: Boolean)
+internal val PEDAL_INSTRUMENT=midiText("Sustain Pedal")
+internal data class TrackSummary(val ids: LongArray, val minId: Long, val maxId: Long, val endTick: Long, val channels: List<Int>, val hasChannelEvents: Boolean,val pedalChannel:Int?)
 data class TrackEvent(val trackId: Long, val event: MidiEvent)
 
 data class MidiNote(
@@ -146,9 +159,16 @@ data class MidiProject(
     val name: String,
     val ppq: Int,
     val tracks: List<MidiTrack>,
-    val headerExtra: List<Int> = emptyList()
+    val headerExtra: List<Int> = emptyList(),
+    val clipLayout: List<MidiClip> = emptyList(),
+    val committedTakeId:String?=null
 ) {
     init {
+        require(clipLayout.size<=65536){"Too many arrangement clips"}
+        if(clipLayout.isNotEmpty()){
+            val ids=tracks.mapTo(HashSet()){it.id}
+            clipLayout.groupBy{it.trackId}.forEach{(id,row)->require(id in ids){"Unknown clip track"};validateClips(row)}
+        }
         require(ppq in 1..32767)
         require(tracks.isNotEmpty() && tracks.size <= 65535)
         require(headerExtra.all { it in 0..255 })
@@ -178,6 +198,15 @@ data class MidiProject(
             ranges.forEach { r -> r.ids.forEach { require(ids.add(it)) { "Duplicate MIDI event ID" } } }
         }
     }
+    fun sustainChannelForTrack(id:Long):Int? = tracksById[id]?.sustainRowChannel
+    fun sustainTrackForChannel(channel:Int):Long? = tracks.firstOrNull{it.sustainRowChannel==channel}?.id
+    private val arrangement by lazy { ClipArrangement(this) }
+    private val audible by lazy { arrangement.render() }
+    fun clipsForTrack(trackId: Long): List<MidiClip> = arrangement.clipsFor(trackId)
+    fun playbackView(): MidiProject = if (clipLayout.isEmpty()) this else audible
+    val playbackDurationTicks: Long get() = playbackView().durationTicks
+    fun sourceTickForTimeline(trackId: Long, tick: Long): Long = arrangement.toSource(trackId,tick)
+    fun timelineTickForSource(trackId: Long, tick: Long): Long = arrangement.toTimeline(trackId,tick)
     private val tracksById by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { tracks.associateBy { it.id } }
     internal fun eventById(trackId: Long, eventId: Long): MidiEvent? = tracksById[trackId]?.eventById(eventId)
     internal val maxEventId: Long get() = tracks.maxOf { it.summary.maxId }

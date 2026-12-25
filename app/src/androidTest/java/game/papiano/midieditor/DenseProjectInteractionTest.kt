@@ -95,7 +95,7 @@ class DenseProjectInteractionTest {
         }
     }
 
-    @Test fun importedDenseMidiCanToggleStackedPanesRepeatedlyAndExportWithoutMutation() {
+    @Test fun importedDenseMidiMaximizesVelocityHidesTransportAndExportsWithoutMutation() {
         val ctx = ui.activity.applicationContext
         val resolver = ctx.contentResolver
         val created = mutableListOf<Uri>()
@@ -116,31 +116,54 @@ class DenseProjectInteractionTest {
             waitFor("Track 1: Timing")
             sample("open-roll") {
                 ui.onNodeWithContentDescription("Track 1: Timing").performTouchInput { doubleClick(center) }
+                // Row previews are intentionally prepared off-main. If the first double tap
+                // opens options before the projection is ready, use the real accessible Edit.
+                ui.waitUntil(30_000) {
+                    ui.onAllNodesWithContentDescription("Back to arrangement").fetchSemanticsNodes().isNotEmpty() ||
+                        ui.onAllNodesWithText("Edit").fetchSemanticsNodes().isNotEmpty()
+                }
+                if(ui.onAllNodesWithContentDescription("Back to arrangement").fetchSemanticsNodes().isEmpty())
+                    ui.onNodeWithText("Edit").performClick()
                 waitFor("Back to arrangement")
             }
-            val velocityWorst = mutableListOf<Long>()
-            val pianoWorst = mutableListOf<Long>()
+            val worstByAction = linkedMapOf<String, MutableList<Long>>()
+            fun timed(label: String, i: Int, block: () -> Unit) {
+                worstByAction.getOrPut(label) { mutableListOf() }.add(sample("$label-$i", block))
+            }
+            fun options(item: String) {
+                ui.onNodeWithContentDescription("Velocity options").performClick()
+                ui.onNodeWithText(item).performScrollTo().performClick()
+            }
             repeat(3) { i ->
-                velocityWorst += sample("velocity-open-$i") {
+                timed("velocity-open", i) {
                     ui.onNodeWithContentDescription("Swipe up to show velocity lane").performClick()
                     waitFor("Velocity lane.")
                 }
-                pianoWorst += sample("keyboard-open-$i") {
-                    ui.onNodeWithContentDescription("Swipe up to show piano keyboard").performClick()
-                    waitFor("Live piano keyboard.")
-                    ui.onNodeWithContentDescription("Velocity lane.", substring = true).assertIsDisplayed()
-                    ui.onNodeWithContentDescription("Live piano keyboard.", substring = true).assertIsDisplayed()
-                    ui.onNodeWithContentDescription("Piano roll.", substring = true).assertIsDisplayed()
+                timed("velocity-expand", i) {
+                    options("Expand velocity")
+                    val v = ui.onNodeWithContentDescription("Velocity lane.", substring = true)
+                        .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                    val roll = ui.onNodeWithContentDescription("Piano roll.", substring = true)
+                        .fetchSemanticsNode().boundsInRoot
+                    assertTrue("Expanded velocity is not the dominant editor lane: $v / $roll",
+                        v.height >= 0.70f * (v.height + roll.height))
                 }
-                ui.onNodeWithContentDescription("Keyboard options").performClick()
-                ui.onNodeWithText("Hide piano keyboard").performScrollTo().performClick()
-                ui.onNodeWithContentDescription("Velocity options").performClick()
-                ui.onNodeWithText("Hide velocity lane").performScrollTo().performClick()
+                timed("hide-transport", i) {
+                    ui.onNodeWithContentDescription("Hide transport").performClick()
+                    waitFor("Show transport")
+                    ui.onNodeWithContentDescription("Play project").assertDoesNotExist()
+                    ui.onNodeWithContentDescription("Velocity lane.", substring = true).assertIsDisplayed()
+                }
+                ui.onNodeWithContentDescription("Show transport").performClick()
+                waitFor("Play project")
+                options("Restore velocity height")
+                options("Hide velocity lane")
+                ui.onNodeWithContentDescription("Velocity lane.", substring = true).assertDoesNotExist()
+                ui.onNodeWithContentDescription("Swipe up to show piano keyboard").assertDoesNotExist()
             }
-            // Reject reproducible severe freezes, not a single cold-start outlier. This
-            // coarse stop condition is deliberately *not* a claimed 60-fps phone benchmark.
-            for ((pane, samples) in listOf("velocity" to velocityWorst, "piano" to pianoWorst)) {
-                assertTrue("Repeated >700ms rendered frames opening $pane: $samples ns",
+            // Reject reproducible severe freezes, not a single cold-start outlier.
+            for ((action, samples) in worstByAction) {
+                assertTrue("Repeated >700ms rendered frames during $action: $samples ns",
                     samples.count { it > 700_000_000L } < 2)
             }
             sample("return-to-arrangement") {

@@ -3,12 +3,18 @@ package game.papiano.midieditor
 import android.content.pm.ActivityInfo
 import android.os.Build
 import android.view.WindowManager
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.*
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.core.view.ViewCompat
+import androidx.lifecycle.ViewModelProvider
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -70,9 +76,25 @@ class ProjectFlowTest {
         compose.onNodeWithText("Create").performClick()
         awaitWorkspace()
         // The first project screen is arrangement, not the note editor.
-        compose.onNodeWithContentDescription("Track 1: Piano").performTouchInput { doubleClick() }
+        fun timeline() = compose.onNodeWithContentDescription("MIDI arrangement.", substring = true)
+        timeline().performTouchInput { click(Offset(width*0.13f, with(compose.density){35.dp.toPx()})) }
+        compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("+ New clip").fetchSemanticsNodes().isNotEmpty()}
+        compose.onNodeWithContentDescription("+ New clip").performClick()
+        fun input(label:String, value:String) {
+            val field=compose.onNode(hasSetTextAction() and hasText(label))
+            field.performScrollTo().performTextClearance();field.performTextInput(value)
+        }
+        input("Start tick","1920");input("End tick","3840")
+        compose.onNodeWithText("Apply").performClick()
         compose.waitUntil(15_000) {
             compose.onAllNodesWithContentDescription("Back to arrangement").fetchSemanticsNodes().isNotEmpty()
+        }
+        val model=compose.runOnIdle { ViewModelProvider(compose.activity)[AppModel::class.java] }
+        compose.runOnIdle {
+            val snapshot=checkNotNull(model.editorSnapshot())
+            val clip=snapshot.clipsForTrack(snapshot.tracks.first().id).single()
+            assertEquals(1920L,clip.startTick);assertEquals(3840L,clip.endTick)
+            assertTrue("empty clip creation must not create a note",snapshot.notes().isEmpty())
         }
         compose.onNodeWithContentDescription("Back to arrangement").performClick()
         awaitWorkspace()
@@ -80,6 +102,20 @@ class ProjectFlowTest {
         awaitHome()
         compose.onNodeWithText(first).performClick()
         awaitWorkspace()
+        // A genuinely empty clip must still exist after close/reopen. Select its body,
+        // then inspect its actual range rather than trusting the visual placeholder.
+        timeline().performTouchInput { click(Offset(width*0.1875f,with(compose.density){35.dp.toPx()})) }
+        compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("Resize clip").fetchSemanticsNodes().isNotEmpty()}
+        compose.onNodeWithContentDescription("Resize clip").performScrollTo().performClick()
+        compose.onNode(hasSetTextAction() and hasText("Start tick")).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText,AnnotatedString("1920")))
+        compose.onNode(hasSetTextAction() and hasText("End tick")).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText,AnnotatedString("3840")))
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle {
+            val snapshot=checkNotNull(ViewModelProvider(compose.activity)[AppModel::class.java].editorSnapshot())
+            assertTrue(snapshot.notes().isEmpty())
+            assertEquals(1920L,snapshot.clipsForTrack(snapshot.tracks.first().id).single().startTick)
+            assertEquals(3840L,snapshot.clipsForTrack(snapshot.tracks.first().id).single().endTick)
+        }
         compose.onNodeWithContentDescription("Back to projects").performClick()
         awaitHome()
 
@@ -110,4 +146,43 @@ class ProjectFlowTest {
             assertEquals(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, compose.activity.requestedOrientation)
         }
     }
+
+    @Test fun activityRecreationRetainsCommittedClipAndNote() {
+        val name="Recreate-${System.nanoTime()}"
+        compose.onNodeWithContentDescription("New project").performClick()
+        compose.onNode(hasSetTextAction()).performTextClearance()
+        compose.onNode(hasSetTextAction()).performTextInput(name)
+        compose.onNodeWithText("Create").performClick()
+        awaitWorkspace()
+        compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("Add clip to Piano").fetchSemanticsNodes().isNotEmpty()}
+        compose.onNodeWithContentDescription("Add clip to Piano").performClick()
+        fun number(label:String,v:String){
+            val field=compose.onNode(hasSetTextAction() and hasText(label))
+            field.performScrollTo().performTextClearance();field.performTextInput(v)
+        }
+        number("Start tick","0");number("End tick","1920")
+        compose.onNodeWithText("Apply").performClick()
+        compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("Piano roll.",substring=true).fetchSemanticsNodes().isNotEmpty()}
+        compose.onNodeWithContentDescription("Piano roll.",substring=true)
+            .performTouchInput { click(Offset(width*.5f,height*.5f)) }
+        val before=compose.runOnIdle{ViewModelProvider(compose.activity)[AppModel::class.java]}
+        compose.waitUntil(10_000){compose.runOnIdle{before.editorSnapshot()?.notes()?.size==1}}
+        val expected=compose.runOnIdle{checkNotNull(before.editorSnapshot())}
+        // Exercise flush/ON_STOP, Activity teardown and new Compose host. No claim
+        // of crash-kill durability for an edit still queued in the old composition.
+        compose.activityRule.scenario.recreate()
+        awaitWorkspace()
+        compose.runOnIdle{
+            val actual=checkNotNull(ViewModelProvider(compose.activity)[AppModel::class.java].editorSnapshot())
+            assertEquals(expected.notes(),actual.notes())
+            assertEquals(expected.clipLayout,actual.clipLayout)
+        }
+        compose.onNodeWithContentDescription("Back to projects").performClick()
+        awaitHome()
+        compose.onNodeWithContentDescription("Options for $name").performClick()
+        compose.onNodeWithText("Delete").performClick()
+        compose.onNodeWithText("Delete").performClick()
+        compose.waitUntil(10_000){compose.onAllNodesWithText(name).fetchSemanticsNodes().isEmpty()}
+    }
+
 }

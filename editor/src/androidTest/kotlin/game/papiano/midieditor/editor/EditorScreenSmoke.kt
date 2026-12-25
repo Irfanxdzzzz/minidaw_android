@@ -29,8 +29,16 @@ class EditorScreenSmoke {
     private val palette=darkColorScheme(primary=Color.White,background=Color.Black,surface=Color(0xFF101010))
     private val rollDescription="Piano roll. Hold and drag to select an area; Editing tools has accessible controls."
     private fun openRollFromContext(){
-        rule.onNodeWithContentDescription("Track 1: Piano").performClick()
-        rule.onNodeWithContentDescription("Edit").performClick()
+        val timeline=rule.onNodeWithContentDescription("MIDI arrangement.",substring=true)
+        timeline.performTouchInput { click(Offset(width*.13f,with(rule.density){35.dp.toPx()})) }
+        rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("+ New clip").fetchSemanticsNodes().isNotEmpty()}
+        rule.onNodeWithContentDescription("+ New clip").performClick()
+        val start=rule.onNode(hasSetTextAction() and hasText("Start tick"))
+        val end=rule.onNode(hasSetTextAction() and hasText("End tick"))
+        start.performScrollTo().performTextClearance();start.performTextInput("0")
+        end.performScrollTo().performTextClearance();end.performTextInput("7680")
+        rule.onNodeWithText("Apply").performClick()
+        rule.waitUntil(10_000){rule.onAllNodesWithContentDescription(rollDescription).fetchSemanticsNodes().isNotEmpty()}
         rule.onNodeWithContentDescription(rollDescription).assertExists()
         rule.onNodeWithContentDescription("Back to arrangement").assertExists()
     }
@@ -80,6 +88,7 @@ class EditorScreenSmoke {
     @Test fun markedFrameCopyDeleteLongHoldPasteUndoRedo() {
         val engine=SoundFontEngine(InstrumentationRegistry.getInstrumentation().targetContext)
         val seed=MidiEditor(MidiProject.blank("Clipboard"))
+        seed.createClip(seed.project.tracks.first().id,0,7680)
         seed.insertNote(seed.project.tracks.first().id,0,60,120,360,87)
         var state=seed.project
         var safeLeft=0f;var safeTop=0f
@@ -94,7 +103,7 @@ class EditorScreenSmoke {
                 }
             }
             // Double tap opens the dedicated editor without exposing track settings.
-            rule.onNodeWithContentDescription("Track 1: Piano").performTouchInput{doubleClick(center)}
+            rule.onNodeWithContentDescription("MIDI arrangement.",substring=true).performTouchInput{doubleClick(Offset(width*.07f,with(rule.density){35.dp.toPx()}))}
             val roll=rule.onNodeWithContentDescription(rollDescription)
             roll.assertExists()
             val x=with(rule.density){49.dp.toPx()}+safeLeft
@@ -170,10 +179,11 @@ class EditorScreenSmoke {
                 down(center);moveTo(center+Offset(0f,-80f));up()
             }
             rule.onNodeWithContentDescription("Velocity lane.",substring=true).assertExists()
-            rule.onNodeWithContentDescription("Swipe up to show piano keyboard").performTouchInput{
-                down(center);moveTo(center+Offset(0f,-95f));up()
-            }
-            rule.onNodeWithContentDescription("Live piano keyboard.",substring=true).assertExists()
+            rule.onNodeWithContentDescription("Swipe up to show piano keyboard").assertDoesNotExist()
+            rule.onNodeWithContentDescription("Hide transport").performClick()
+            rule.onNodeWithContentDescription("Show transport").performClick()
+            rule.onNodeWithContentDescription("Play project").assertIsDisplayed()
+            rule.onNodeWithContentDescription("Live piano keyboard.",substring=true).assertDoesNotExist()
             rule.onNodeWithContentDescription("Velocity lane.",substring=true).assertExists()
             rule.onNodeWithContentDescription("Swipe down to close piano roll").performTouchInput{
                 down(center);moveTo(center+Offset(0f,95f));up()

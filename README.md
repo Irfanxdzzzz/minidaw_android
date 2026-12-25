@@ -22,6 +22,12 @@ Standalone local-first MIDI editor prototype for Android. Separate application I
 
 The app saves its own private project files and exports only Standard MIDI File Type 1 (.mid). Original files are never overwritten by editing. Distinct tracks may share one channel; channel volume, program, and sustain are channel-wide. Imported files retain their original track/channel data instead of guessing left or right hand. SF2 playback is local only; no SF3/SFZ or audio export claim.
 
+## Arrangement editor (0.1.4)
+
+The arrangement contains editable clip ranges, including empty ranges. Split, move and trim/extend are non-destructive; hidden source notes remain in the private project so extending restores them. MIDI export renders the visible note regions into ordinary Type 1 events. Tempo, program, channel volume/pan and CC64 stay on the project's time axis instead of being duplicated by clip moves. Editing that would assign an ambiguous MIDI note-on/off pair is rejected atomically.
+
+Add channel introduces a distinct MIDI instrument/channel. Add track within an existing channel adds an independent note track using that channel's instrument. Its Sustain Pedal row addresses the channel's actual CC64 stream, including imported intermediate values. Recording stays on the arrangement and commits a new same-channel take on Stop; an empty or cancelled take creates nothing. At an identical controller timestamp, the latest actual recorded value replaces the previous value as part of the same undo step. Export remains MIDI only.
+
 ## Build
 
 Use JDK 21, Android SDK Platform 36, Build Tools 36, NDK 27.2.12479018, CMake 3.22.1 and the supplied Gradle Wrapper 9.5.0. Set ANDROID_HOME to Android SDK path.

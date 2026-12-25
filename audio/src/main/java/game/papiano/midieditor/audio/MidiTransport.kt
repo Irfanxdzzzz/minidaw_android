@@ -52,6 +52,7 @@ internal class PlaybackSchedule(val project:MidiProject) {
 
 internal class PlaybackPlan(val project:MidiProject,minimumEndTick:Long=0L,
     internal val schedule:PlaybackSchedule=PlaybackSchedule(project)) {
+    val rewindAtEnd=minimumEndTick<=project.durationTicks
     val endTick=maxOf(project.durationTicks,minimumEndTick)
     val endUs=project.microsAtTick(endTick)
     val events get()=schedule.events
@@ -143,13 +144,15 @@ class MidiTransport internal constructor(private val engine:PlaybackOutput):Clos
             request
         }
         // A large file is built outside the scheduler/UI-position lock.
-        val schedule=cachedSchedule?.takeIf{it.project===project}?:PlaybackSchedule(project)
-        val p=PlaybackPlan(project,maxOf(tick,minimumEndTick),schedule)
-        val restore=project.seekMessages(tick)
+        val audible=project.playbackView()
+        val origin=if(minimumEndTick==0L && tick>=audible.durationTicks)0L else tick
+        val schedule=cachedSchedule?.takeIf{it.project===audible}?:PlaybackSchedule(audible)
+        val p=PlaybackPlan(audible,maxOf(origin,minimumEndTick),schedule)
+        val restore=audible.seekMessages(origin)
         return synchronized(lock){
             if(closed || ticket!=request)return@synchronized false
             cachedSchedule=schedule
-            beginLocked(p,tick,restore)
+            beginLocked(p,origin,restore)
         }
     }
 
@@ -204,7 +207,7 @@ class MidiTransport internal constructor(private val engine:PlaybackOutput):Clos
             }else clickUs=Long.MAX_VALUE
             engine.click(accent)
         }
-        if(now>=p.endUs){stoppedTick=p.endTick;engine.allNotesOff();cancelLocked()}
+        if(now>=p.endUs){stoppedTick=if(p.rewindAtEnd)0L else p.endTick;engine.allNotesOff();cancelLocked()}
     }
 
     private fun scheduleNextLocked() {
@@ -226,7 +229,7 @@ class MidiTransport internal constructor(private val engine:PlaybackOutput):Clos
         },delay,TimeUnit.MICROSECONDS)
     }
     private fun cancelLocked(){
-        isPlaying=false;wakeToken++;future?.cancel(false);future=null;publishStopped()
+        publishStopped();isPlaying=false;wakeToken++;future?.cancel(false);future=null
     }
 
     fun pause()=synchronized(lock){
@@ -244,6 +247,7 @@ class MidiTransport internal constructor(private val engine:PlaybackOutput):Clos
             request++;ticket=request
             val current=plan
             if(!isPlaying || current==null){stoppedTick=tick;publishStopped();return true}
+            if(tick>=current.endTick && current.rewindAtEnd){stoppedTick=0;cancelLocked();engine.allNotesOff();return true}
             p=if(tick>current.endTick)PlaybackPlan(current.project,tick,current.schedule)else current
             stoppedTick=tick;cancelLocked();engine.allNotesOff()
         }

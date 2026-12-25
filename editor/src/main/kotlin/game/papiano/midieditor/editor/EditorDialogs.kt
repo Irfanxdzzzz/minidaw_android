@@ -24,6 +24,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import game.papiano.midieditor.midi.MidiNote
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 private fun Modal(title:String,onDismiss:()->Unit,confirm:String="Done",enabled:Boolean=true,onConfirm:()->Unit,content:@Composable ColumnScope.()->Unit){
@@ -177,22 +180,25 @@ internal fun RecordVelocityDialog(initialFixed:Boolean,initial:Int,onDismiss:()-
 }
 @Composable
 internal fun NotesDialog(notes:List<MidiNote>,initial:MidiNote?,channel:Int,playhead:Long,defaultVelocity:Int,ppq:Int,onDismiss:()->Unit,
-                         onSelect:(MidiNote)->Unit,onSave:(MidiNote?,Int,Long,Long,Int,Int)->Unit,onDelete:(MidiNote)->Unit,onPreview:(Int,Int,Int)->Unit){
+                         onSelect:(MidiNote)->Unit,onSave:(MidiNote?,Int,Long,Long,Int,Int)->Unit,onDelete:(MidiNote)->Unit,onPreview:(Int,Int,Int)->Unit,bounds:LongRange?=null){
     var chosenId by remember{mutableStateOf(initial?.onEventId)}
     val note=remember(notes,chosenId){chosenId?.let{id->notes.firstOrNull{it.onEventId==id}}}
     var key by remember(note){mutableStateOf((note?.key?:60).toString())}
     var tick by remember(note){mutableStateOf((note?.startTick?:playhead).toString())}
-    var end by remember(note){mutableStateOf((note?.endTick?:playhead+ppq/2).toString())}
+    var end by remember(note){mutableStateOf((note?.endTick?:bounds?.let{(playhead+ppq/2).coerceAtMost(it.last)}?:playhead+ppq/2).toString())}
     var vel by remember(note){mutableStateOf((note?.velocity?:defaultVelocity).toString())}
     var ch by remember(note){mutableStateOf(((note?.channel?:channel)+1).toString())}
     val k=key.toIntOrNull();val start=tick.toLongOrNull();val finish=end.toLongOrNull();val v=vel.toIntOrNull();val c=ch.toIntOrNull()
-    val valid=(k!=null && k in 0..127) && (v!=null && v in 1..127) && (c!=null && c in 1..16) && start!=null && finish!=null && start>=0 && (finish>start || note!=null&&finish==start)
+    val bounded=bounds==null || (start!=null&&finish!=null&&start>=bounds.first&&finish<=bounds.last&&
+        (note==null||note.startTick>=bounds.first&&note.endTick<=bounds.last))
+    val valid=bounded&&(k!=null && k in 0..127) && (v!=null && v in 1..127) && (c!=null && c in 1..16) && start!=null && finish!=null && start>=0 && (finish>start || note!=null&&finish==start)
     Modal("Notes • exact values",onDismiss,if(note==null)"Add note" else "Save note",valid,{onSave(note,k!!,start!!,finish!!,v!!,c!!-1);onDismiss()}){
         Row(verticalAlignment=Alignment.CenterVertically){
             Text("${notes.size} notes",fontSize=12.sp,modifier=Modifier.weight(1f),color=TextMuted)
             Control("New note",active=note==null,onClick={chosenId=null})
-            if(note!=null)Control("Delete note",onClick={onDelete(note);chosenId=null})
+            if(note!=null)Control("Delete note",enabled=bounds==null||note.startTick>=bounds.first&&note.endTick<=bounds.last,onClick={onDelete(note);chosenId=null})
         }
+        if(!bounded)Text("The note must stay within this clip's source range.",color=MaterialTheme.colorScheme.error,fontSize=12.sp)
         if(notes.isNotEmpty())LazyColumn(Modifier.fillMaxWidth().height(95.dp)){
             items(notes,key={it.onEventId}){n->
                 ChoiceRow("${midiKeyName(n.key)} • tick ${n.startTick} • vel ${n.velocity} • ch ${n.channel+1}",chosenId==n.onEventId){chosenId=n.onEventId;onSelect(n)}
@@ -211,13 +217,14 @@ internal fun NotesDialog(notes:List<MidiNote>,initial:MidiNote?,channel:Int,play
     }
 }
 @Composable
-internal fun CcDialog(points:List<CcPoint>,initial:CcPoint?,playhead:Long,channel:Int,onDismiss:()->Unit,onSave:(CcPoint?,Long,Int)->Unit,onDelete:(CcPoint)->Unit){
+internal fun CcDialog(points:List<CcPoint>,initial:CcPoint?,playhead:Long,channel:Int,onDismiss:()->Unit,onSave:(CcPoint?,Long,Int)->Unit,onDelete:(CcPoint)->Unit,loaded:Boolean=true){
     var chosenId by remember{mutableStateOf(initial?.id)}
-    val p=remember(points,chosenId){chosenId?.let{id->points.firstOrNull{it.id==id}}}
+    val p=remember(points,chosenId){chosenId?.let{id->points.firstOrNull{it.id==id}?:initial?.takeIf{it.id==id}}}
     var tick by remember(p){mutableStateOf((p?.tick?:playhead).toString())};var value by remember(p){mutableStateOf((p?.value?:127).toString())}
     val t=tick.toLongOrNull();val v=value.toIntOrNull()
-    val valid=t!=null && t>=0 && (v!=null && v in 0..127)
+    val valid=loaded&&t!=null && t>=0 && (v!=null && v in 0..127)
     Modal("Channel ${channel+1} • sustain CC64",onDismiss,if(p==null)"Insert" else "Save event",valid,{onSave(p,t!!,v!!);onDismiss()}){
+        if(!loaded){Text("Loading controller points…",color=TextMuted);return@Modal}
         Text("0–63 off, 64–127 on in General MIDI. Exact values are exported, including intermediate values.",fontSize=12.sp,color=TextMuted)
         Row(verticalAlignment=Alignment.CenterVertically){
             Text("${points.size} events",modifier=Modifier.weight(1f),fontSize=12.sp)
@@ -279,17 +286,25 @@ internal fun SeekDialog(initial:Long,onDismiss:()->Unit,onSeek:(Long)->Unit) {
 }
 @Composable
 internal fun SelectNotesDialog(notes:List<MidiNote>,initial:Set<Long>,onDismiss:()->Unit,onApply:(Set<Long>)->Unit) {
-    var ids by remember{mutableStateOf(initial)}
-    Modal("Select notes",onDismiss,"Select ${ids.size}",true,{onApply(ids)}) {
+    var ids by remember{mutableStateOf(initial,referentialEqualityPolicy())}
+    val scope=rememberCoroutineScope();var selecting by remember{mutableStateOf(false)}
+    val generation=remember{longArrayOf(0L)}
+    Modal("Select notes",onDismiss,"Select ${ids.size}",!selecting,{onApply(ids)}) {
         Row {
-            Control("Select all",onClick={ids=notes.map{it.onEventId}.toSet()})
-            Control("Clear",onClick={ids=emptySet()})
+            Control("Select all",enabled=!selecting,onClick={
+                val token=++generation[0];selecting=true
+                scope.launch{
+                    val result=withContext(Dispatchers.Default){notes.mapTo(linkedSetOf()){it.onEventId}}
+                    if(token==generation[0]){ids=result;selecting=false}
+                }
+            })
+            Control("Clear",onClick={generation[0]++;selecting=false;ids=emptySet()})
         }
         if(notes.isEmpty())Text("This track has no notes.")
         else LazyColumn(Modifier.fillMaxWidth().height(140.dp)) {
             items(notes,key={it.onEventId}){n->
                 val selected=n.onEventId in ids
-                Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(role=Role.Checkbox){ids=if(selected)ids-n.onEventId else ids+n.onEventId},verticalAlignment=Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=!selecting,role=Role.Checkbox){ids=if(selected)ids-n.onEventId else ids+n.onEventId},verticalAlignment=Alignment.CenterVertically) {
                     Checkbox(checked=selected,onCheckedChange=null,modifier=Modifier.padding(horizontal=8.dp))
                     Text("${midiKeyName(n.key)} • tick ${n.startTick} • ch ${n.channel+1}",fontSize=13.sp)
                 }
@@ -304,5 +319,84 @@ internal fun SelectNotesDialog(notes:List<MidiNote>,initial:Set<Long>,onDismiss:
     Modal("Note length",onDismiss,"Apply",duration!=null&&n>0,{duration?.let(onApply)}){
         Text("Set the duration of $n selected note(s). Start times stay unchanged.",color=TextMuted,fontSize=13.sp)
         NumberField(text,{text=it},"Duration (ticks)",Modifier.fillMaxWidth(),error=duration==null)
+    }
+}
+
+/** Exact clip operations are an accessible counterpart to edge and body drag. */
+@Composable internal fun ClipEditDialog(title:String,initialStart:Long,initialEnd:Long,splitAt:Long?,
+    mode:Int,onDismiss:()->Unit,onApply:(Long,Long)->Unit){
+    var startText by remember(initialStart,initialEnd,splitAt,mode){mutableStateOf(
+        (if(mode==0) splitAt?.coerceIn(initialStart+1,(initialEnd-1).coerceAtLeast(initialStart+1))?:initialStart+1
+        else initialStart).toString())}
+    var endText by remember(initialStart,initialEnd){mutableStateOf(initialEnd.toString())}
+    val start=startText.toLongOrNull();val end=endText.toLongOrNull()
+    val valid=when(mode){
+        0->start!=null&&start>initialStart&&start<initialEnd
+        1->start!=null&&end!=null&&start>=0&&end>start
+        else->start!=null&&start>=0
+    }
+    Modal(title,onDismiss,"Apply",valid,{onApply(start!!,if(mode==1)end!! else initialEnd)}){
+        Text("Timeline position: $initialStart–$initialEnd ticks",color=TextMuted,fontSize=12.sp)
+        NumberField(startText,{startText=it},if(mode==0)"Split tick" else "Start tick",Modifier.fillMaxWidth(),error=start==null)
+        if(mode==1)NumberField(endText,{endText=it},"End tick",Modifier.fillMaxWidth(),error=end==null)
+        if(mode==0)Text("Create two clips at this position.",color=TextMuted,fontSize=12.sp)
+        if(mode==2)Text("Keep the clip's duration while moving it.",color=TextMuted,fontSize=12.sp)
+    }
+}
+
+
+internal data class RecordingTarget(val channel:Int,val instrument:String)
+@Composable internal fun RecordingTargetDialog(targets:List<RecordingTarget>,preferredChannel:Int,
+    onDismiss:()->Unit,onStart:(RecordingTarget)->Unit){
+    var selected by remember(targets){mutableStateOf(targets.firstOrNull{it.channel==preferredChannel}?:targets.firstOrNull())}
+    Modal("Record MIDI",onDismiss,"Start recording",selected!=null,{selected?.let(onStart)}){
+        Text("Choose a channel and its instrument. A new recording track will be created on that channel.",color=TextMuted,fontSize=12.sp)
+        if(targets.isEmpty())Text("Add a MIDI channel before recording.")
+        else LazyColumn(Modifier.fillMaxWidth().heightIn(max=210.dp)){
+            items(targets,key={it.channel}){target->
+                ChoiceRow("Channel ${target.channel+1} · ${target.instrument}",selected==target){selected=target}
+            }
+        }
+    }
+}
+
+@Composable internal fun NewChannelDialog(defaultChannel:Int,available:Set<Int>,onDismiss:()->Unit,onAdd:(String,Int,Int)->Unit){
+    var channel by remember{mutableIntStateOf(defaultChannel)}
+    var program by remember{mutableIntStateOf(0)}
+    var search by remember{mutableStateOf("")}
+    var name by remember{mutableStateOf("")}
+    val instruments=remember(search){gmInstruments.withIndex().filter{it.value.contains(search,ignoreCase=true)}}
+    Modal("Add channel",onDismiss,"Create channel",channel in available,{
+        onAdd(name.trim().ifBlank{if(channel==9)"Drums" else gmInstruments[program]},channel,if(channel==9)0 else program)
+    }){
+        Text("Create a new instrument on an unused MIDI channel.",color=TextMuted,fontSize=12.sp)
+        if(available.isEmpty())Text("All 16 MIDI channels are in use. Add a track inside an existing channel.")
+        else{
+            Text("Unused MIDI channels",fontSize=13.sp)
+            for(row in 0..3){
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(1.dp)){
+                    for(c in row*4 until row*4+4){
+                        val enabled=c in available
+                        Box(Modifier.weight(1f).heightIn(min=42.dp)
+                            .background(if(c==channel)Accent.copy(alpha=.2f)else SurfaceDark)
+                            .semantics{selected=c==channel}
+                            .clickable(enabled=enabled,role=Role.RadioButton){channel=c},
+                            contentAlignment=Alignment.Center){
+                            Text((c+1).toString(),color=if(enabled)Color.White else TextMuted.copy(alpha=.4f),fontSize=13.sp)
+                        }
+                    }
+                }
+            }
+            OutlinedTextField(name,{name=it.take(100)},label={Text("Track name (optional)")},singleLine=true,modifier=Modifier.fillMaxWidth())
+            if(channel==9)Text("General MIDI percussion channel.",color=TextMuted)
+            else{
+                OutlinedTextField(search,{search=it},label={Text("Find instrument")},singleLine=true,modifier=Modifier.fillMaxWidth())
+                LazyColumn(Modifier.fillMaxWidth().height(132.dp)){
+                    items(instruments,key={it.index}){item->
+                        ChoiceRow(item.value,program==item.index){program=item.index}
+                    }
+                }
+            }
+        }
     }
 }

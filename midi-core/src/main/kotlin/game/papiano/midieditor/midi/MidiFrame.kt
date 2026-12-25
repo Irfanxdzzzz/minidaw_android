@@ -61,6 +61,7 @@ class MidiClipboard private constructor(
 ) {
     val minKey: Int get() = originKey
     val size: Int get() = entries.size
+    val durationTicks:Long get() = entries.maxOfOrNull{it.endOffset} ?: 0L
     val isEmpty: Boolean get() = entries.isEmpty()
     /** The minimum/maximum destination row offsets including any cross-track release endpoint. */
     val minTrackOffset: Int get() = entries.minOfOrNull { minOf(it.onTrackOffset, it.offTrackOffset) } ?: 0

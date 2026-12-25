@@ -193,6 +193,8 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
                 EditorScreen(
                     project = initialProject,
                     onProjectChange = model::update,
+                    onTakeCheckpoint=model::checkpointTake,
+                    recoveredTake=model.recoveredTake(),
                     onHome = model::home,
                     onExport = { model.prepareExport()?.let(exportMidi::launch) },
                     engine = model.engine,

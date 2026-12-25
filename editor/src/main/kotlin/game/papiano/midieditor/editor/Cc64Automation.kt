@@ -1,0 +1,217 @@
+package game.papiano.midieditor.editor
+
+import android.graphics.Paint
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.safeGestures
+import androidx.compose.foundation.layout.union
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import game.papiano.midieditor.midi.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.conflate
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+import kotlin.math.max
+import kotlin.math.ceil
+
+private data class AutomationPoint(val tick:Long,val value:Int,val real:CcPoint?)
+private data class AutomationSample(val revision:MidiControlIndex,val viewport:RollViewport,val points:List<AutomationPoint>,val startValue:Int)
+private data class AutomationDrag(val original:CcPoint?,val tick:Long,val value:Int)
+
+/** True channel-wide CC64 editor. Handles represent raw MIDI points; CC121 resets are
+ * displayed as a step but are not fake/editable CC64 events. */
+@Composable internal fun Cc64Automation(
+    modifier:Modifier,index:MidiControlIndex,channel:Int,viewport:MutableState<RollViewport>,
+    ppq:Int,duration:Long,grid:Long,meters:List<Meter>,color:Color,selected:CcPoint?,
+    editable:Boolean,cursor:()->Long,onSeek:(Long)->Unit,onSelect:(CcPoint?)->Unit,
+    onEdit:(CcPoint?,Long,Int,(Boolean)->Unit)->Unit,onViewportChanged:()->Unit
+){
+    val den=LocalDensity.current;val direction=LocalLayoutDirection.current
+    val safe=WindowInsets.displayCutout.union(WindowInsets.safeGestures)
+    val safeLeft=safe.getLeft(den,direction).toFloat()
+    val gutter=with(den){48.dp.toPx()}+safeLeft
+    val ruler=with(den){28.dp.toPx()};val inset=with(den){8.dp.toPx()}
+    val label=remember(den){Paint(Paint.ANTI_ALIAS_FLAG).apply{textSize=with(den){10.sp.toPx()}}}
+    val sample=remember(channel){mutableStateOf<AutomationSample?>(null)}
+    val draft=remember(channel){mutableStateOf<AutomationDrag?>(null)}
+    val pending=remember(channel){mutableStateOf<AutomationDrag?>(null)}
+    val onChoose by rememberUpdatedState(onSelect);val commit by rememberUpdatedState(onEdit)
+    val seek by rememberUpdatedState(onSeek);val navigate by rememberUpdatedState(onViewportChanged)
+    val canEdit by rememberUpdatedState(editable);val tickProvider by rememberUpdatedState(cursor)
+    val currentIndex by rememberUpdatedState(index)
+    LaunchedEffect(index,channel){
+        snapshotFlow{viewport.value}.conflate().collectLatest{v->
+            val next=withContext(Dispatchers.Default){
+                val points=index.query(channel,64,v.startTick,v.endTick).map{e->
+                    val m=e.event.message as MidiMessage.Channel
+                    AutomationPoint(e.event.tick,m.data2,CcPoint(e.trackId,e.event.id,e.event.tick,m.data2))
+                }
+                val resets=index.query(channel,121,v.startTick,v.endTick).map{AutomationPoint(it.event.tick,index.valueAt(channel,64,it.event.tick),null)}
+                val merged=(points+resets).sortedBy{it.tick}
+                val step=((merged.size+1499)/1500).coerceAtLeast(1)
+                val bounded=if(step==1)merged else merged.filterIndexed{i,_->i%step==0||i==merged.lastIndex}
+                AutomationSample(index,v,bounded,index.valueAt(channel,64,v.startTick))
+            }
+            if(currentIndex===index&&v==viewport.value){
+                val previous=sample.value
+                sample.value=next
+                if(previous!=null&&previous.revision!==index)pending.value=null
+            }
+        }
+    }
+    fun snap(t:Long)=snapTo(t,grid)
+    Box(modifier.background(SurfaceDark).semantics{
+        contentDescription="Sustain Pedal CC64 automation. Tap to add or select a point. Drag a point in time and value. Two fingers zoom; use Editing tools for exact values."
+    }.pointerInput(index,channel,ppq,grid,duration,gutter,ruler,inset){
+        awaitEachGesture{
+            val down=awaitFirstDown();val origin=down.position
+            val initial=viewport.value
+            val width=(size.width-gutter).coerceAtLeast(1f)
+            val h=(size.height-ruler-2*inset).coerceAtLeast(1f)
+            fun tick(x:Float)=(initial.left+(x-gutter)/width*initial.span).roundToLong().coerceAtLeast(0L)
+            fun y(v:Int)=ruler+inset+h*(1f-v/127f)
+            fun x(t:Long)=gutter+((t-initial.left)/initial.span*width).toFloat()
+            fun value(y:Float)=((1f-(y-ruler-inset)/h)*127f).roundToInt().coerceIn(0,127)
+            val radius=with(den){22.dp.toPx()}
+            val targetTick=tick(origin.x)
+            val tolerance=max(targetTick-tick(origin.x-radius),tick(origin.x+radius)-targetTick)
+            val hit=if(origin.y>=ruler && origin.x>=gutter && canEdit){
+                val drawn=sample.value?.takeIf{it.revision===index&&it.viewport==initial}?.points
+                    ?.asSequence()?.filter{it.real!=null}
+                    ?.map{it.real!! to (Offset(x(it.tick),y(it.value))-origin).getDistance()}
+                    ?.filter{it.second<=radius}?.minByOrNull{it.second}
+                val exact=index.nearestController(channel,64,targetTick,tolerance)?.let{e->
+                    val m=e.event.message as MidiMessage.Channel
+                    CcPoint(e.trackId,e.event.id,e.event.tick,m.data2)
+                }?.let{p->p to (Offset(x(p.tick),y(p.value))-origin).getDistance()}?.takeIf{it.second<=radius}
+                listOfNotNull(drawn,exact).minByOrNull{it.second}?.first
+            }else null
+            var last=down;var moved=false;var transformed=false;var pair:List<Offset>?=null
+            var cancelled=false;var gestureSeek=origin.x>=gutter&&origin.y<ruler
+            try {
+                while(last.pressed||pair!=null){
+                    val event=awaitPointerEvent();val fingers=event.changes.filter{it.pressed}
+                    if(fingers.size>=2){
+                        val now=fingers.take(2).map{it.position};val before=pair;pair=now;transformed=true;draft.value=null
+                        if(before!=null){
+                            val v=viewport.value
+                            val p=(before[0].x+before[1].x)/2;val c=(now[0].x+now[1].x)/2
+                            val oldDist=abs(before[1].x-before[0].x)
+                            val factor=if(oldDist>=24f)(abs(now[1].x-now[0].x)/oldDist).toDouble().coerceIn(.7,1.45)else 1.0
+                            fun fx(px:Float)=((px-gutter)/width).toDouble().coerceIn(0.0,1.0)
+                            viewport.value=v.transform(fx(p),.5,fx(c),.5,factor,1.0,ppq,duration)
+                        }
+                        event.changes.forEach{it.consume()};continue
+                    }
+                    if(transformed){pair=null;if(fingers.isEmpty())break;last=fingers.first();last.consume();continue}
+                    val change=event.changes.firstOrNull{it.id==down.id}
+                    if(change==null){cancelled=true;break}
+                    last=change
+                    if((change.position-origin).getDistance()>viewConfiguration.touchSlop)moved=true
+                    if(moved&&hit!=null&&canEdit){
+                        val raw=(hit.tick+tick(change.position.x)-tick(origin.x)).coerceAtLeast(0)
+                        draft.value=AutomationDrag(hit,snap(raw),value(change.position.y))
+                    }else if(moved&&!gestureSeek&&origin.x>=gutter){
+                        val delta=(-((change.position.x-origin.x)/width)*initial.span)
+                        viewport.value=initial.copy(left=(initial.left+delta).coerceAtLeast(0.0)).clamped(ppq,duration)
+                    }
+                    change.consume()
+                }
+                if(!cancelled&&!transformed){
+                    val d=draft.value
+                    when{
+                        gestureSeek->seek(snap(tick(last.position.x)))
+                        d!=null&&canEdit->{pending.value=d;onChoose(null);commit(d.original,d.tick,d.value){ok->if(!ok&&pending.value===d)pending.value=null}}
+                        hit!=null&&!moved->onChoose(hit)
+                        !moved&&canEdit&&sample.value?.let{it.revision===index&&it.viewport==initial}==true&&origin.x>=gutter&&origin.y>=ruler->{
+                            val next=AutomationDrag(null,snap(tick(origin.x)),value(origin.y))
+                            pending.value=next;onChoose(null);commit(null,next.tick,next.value){ok->if(!ok&&pending.value===next)pending.value=null}
+                        }
+                    }
+                }
+                if(transformed||moved&&hit==null&&!gestureSeek)navigate()
+            }finally{draft.value=null}
+        }
+    }){
+        Canvas(Modifier.matchParentSize().graphicsLayer()){
+            val v=viewport.value;val w=(size.width-gutter).coerceAtLeast(1f)
+            val h=(size.height-ruler-2*inset).coerceAtLeast(1f)
+            fun x(t:Long)=gutter+((t-v.left)/v.span*w).toFloat()
+            fun y(value:Int)=ruler+inset+h*(1f-value/127f)
+            drawRect(Panel,Offset.Zero,Size(gutter,size.height));drawRect(Panel,Offset.Zero,Size(size.width,ruler))
+            label.color=android.graphics.Color.LTGRAY
+            var previousLabel=Float.NEGATIVE_INFINITY
+            for(level in listOf(127,96,64,32,0)){
+                val yy=y(level)
+                if(yy<=size.height)drawLine(Line,Offset(gutter,yy),Offset(size.width,yy),1f)
+                val lower=ruler+label.textSize;val upper=size.height-1
+                if(lower<=upper){
+                    val baseline=(yy+label.textSize*.4f).coerceIn(lower,upper)
+                    if(baseline>=previousLabel+label.textSize){drawContext.canvas.nativeCanvas.drawText(level.toString(),safeLeft+4f,baseline,label);previousLabel=baseline}
+                }
+            }
+            val marks=arrangementGrid(meters,v.startTick,v.endTick,w,with(den){48.dp.toPx()},
+                labelWidth={label.measureText(it.toString())},labelInset=4f,labelGap=8f,labelStart=0f,labelEnd=w)
+            for(mark in marks){
+                val px=x(mark.tick)
+                if(px>=gutter&&px<=size.width){
+                    drawLine(if(mark.strong)TextMuted else Line,Offset(px,ruler),Offset(px,size.height),1f)
+                    mark.bar?.let{drawContext.canvas.nativeCanvas.drawText(it.toString(),px+4f,ruler*.65f,label)}
+                }
+            }
+            val data=sample.value
+            clipRect(gutter,ruler,size.width,size.height){
+                val transient=draft.value?:pending.value
+                val hidden=transient?.original?.id
+                var lastX=gutter
+                var prior=data?.takeIf{it.viewport==v&&it.revision===index}?.startValue?:0
+                val strength=with(den){1.6.dp.toPx()}
+                fun render(tick:Long,value:Int,real:CcPoint?,preview:Boolean){
+                    val xx=x(tick)
+                    if(xx<gutter){prior=value;return}
+                    if(xx>size.width)return
+                    drawLine(color,Offset(lastX,y(prior)),Offset(xx,y(prior)),strength)
+                    drawLine(color,Offset(xx,y(prior)),Offset(xx,y(value)),strength)
+                    if(real!=null||preview)drawCircle(if(preview||real?.id==selected?.id&&selected!=null)Color.White else color,
+                        with(den){4.dp.toPx()},Offset(xx,y(value)))
+                    lastX=xx;prior=value
+                }
+                var inserted=transient==null
+                for(point in data?.points.orEmpty()){
+                    if(!inserted&&transient!=null&&transient.tick<=point.tick){
+                        render(transient.tick,transient.value,null,true);inserted=true
+                    }
+                    if(hidden==null||point.real?.id!=hidden)render(point.tick,point.value,point.real,false)
+                }
+                if(!inserted&&transient!=null)render(transient.tick,transient.value,null,true)
+                drawLine(color,Offset(lastX,y(prior)),Offset(size.width,y(prior)),strength)
+            }
+        }
+        Canvas(Modifier.matchParentSize().graphicsLayer()){
+            val v=viewport.value;val px=gutter+((tickProvider()-v.left)/v.span*(size.width-gutter)).toFloat()
+            if(px in gutter..size.width)drawLine(Color.White,Offset(px,0f),Offset(px,size.height),1.4f)
+        }
+    }
+}

@@ -27,6 +27,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import game.papiano.midieditor.midi.*
@@ -54,16 +55,16 @@ internal val TrackColors = listOf(Color(0xFFD17DA7),Color(0xFF78B4CE),Color(0xFF
 internal fun trackColor(index:Int)=TrackColors[index.mod(TrackColors.size)]
 internal data class CcPoint(val trackId:Long,val id:Long,val tick:Long,val value:Int)
 internal class DomainFrame(val a:Long,val b:Long,val high:Int,val low:Int,val ids:Set<Long>,
-                          val minStart:Long,val minPitch:Int,val maxPitch:Int){
+                          val minStart:Long,val maxEnd:Long,val minPitch:Int,val maxPitch:Int){
     fun contains(t:Long,k:Int)=t in a..b&&k in low..high
     fun moved(dt:Long,dk:Int,resize:Boolean)=if(resize)
-        DomainFrame(a,(b+dt).coerceAtLeast(a),high,low,ids,minStart,minPitch,maxPitch)
+        DomainFrame(a,(b+dt).coerceAtLeast(a),high,low,ids,minStart,(maxEnd+dt).coerceAtLeast(minStart+1),minPitch,maxPitch)
     else DomainFrame((a+dt).coerceAtLeast(0L),(b+dt).coerceAtLeast(0L),(high+dk).coerceIn(0,127),
-        (low+dk).coerceIn(0,127),ids,minStart+dt,minPitch+dk,maxPitch+dk)
+        (low+dk).coerceIn(0,127),ids,minStart+dt,maxEnd+dt,minPitch+dk,maxPitch+dk)
 }
 /** One group snapshot per gesture, never a copy of the selected ID set per pointer event. */
 internal class DragGroup(val ids:Set<Long>,val preview:List<MidiNote>,val frame:DomainFrame?,
-    val minTick:Long,val minPitch:Int,val maxPitch:Int,val anchor:Long,val resize:Boolean)
+    val minTick:Long,val maxTick:Long,val minPitch:Int,val maxPitch:Int,val anchor:Long,val resize:Boolean)
 internal data class DragDraft(val group:DragGroup,val dt:Long,val dk:Int)
 private class VelocityDraft(val ids:Set<Long>,val notes:List<MidiNote>,val value:Int)
 /** Roll + automation lanes observe the same playhead and note manipulation until commit. */
@@ -161,7 +162,7 @@ private fun Paint.setColorAlpha(rgb:Int,alpha:Int){color=(rgb and 0x00FFFFFF) or
 @Composable
 internal fun PianoRollCanvas(
     modifier:Modifier,index:MidiNoteIndex,trackId:Long,ghost:Boolean,selected:Set<Long>,color:Color,
-    viewport:MutableState<RollViewport>,ppq:Int,duration:Long,grid:Long,playheadProvider:()->Long,
+    viewport:MutableState<RollViewport>,ppq:Int,duration:Long,grid:Long,timeBounds:LongRange?,playheadProvider:()->Long,
     selectTool:Boolean,editable:Boolean,interaction:RollInteraction,
     onSeek:(Long)->Unit,onAdd:(Int,Long)->Unit,onSelect:(Set<Long>)->Unit,
     onTransform:(Set<Long>,Long,Int,Boolean,(Boolean)->Unit)->Unit,onManipulate:()->Unit,onHold:(Long,Int,Float,Float)->Unit,
@@ -214,7 +215,13 @@ internal fun PianoRollCanvas(
     LaunchedEffect(selected){if(marked.value?.ids!=selected)marked.value=null}
     Box(modifier.background(SurfaceDark).onSizeChanged{budget.intValue=limitPreview((it.width-gutter).coerceAtLeast(1f),(it.height-ruler).coerceAtLeast(1f))}.semantics{
         contentDescription="Piano roll. Hold and drag to select an area; Editing tools has accessible controls."
-    }.pointerInput(index,trackId,grid,gutter,ruler,ppq,duration){
+        if(timeBounds!=null)stateDescription="Clip source ticks ${timeBounds.first} to ${timeBounds.last}"
+    }.pointerInput(index,trackId,grid,gutter,ruler,ppq,duration,timeBounds){
+        fun bounded(v:RollViewport):RollViewport{
+            val bounds=timeBounds?:return v
+            val span=v.span.coerceAtMost((bounds.last-bounds.first).toDouble().coerceAtLeast(1.0))
+            return v.copy(span=span,left=v.left.coerceIn(bounds.first.toDouble(),(bounds.last-span).coerceAtLeast(bounds.first.toDouble())))
+        }
         fun metrics()=Metrics(viewport.value,size.width.toFloat(),size.height.toFloat(),gutter,ruler)
         fun hit(g:Metrics,p:Offset):MidiNote?{
             if(p.x<gutter||p.y<ruler||!writable)return null
@@ -250,6 +257,10 @@ internal fun PianoRollCanvas(
             }
             val held=quick==null
             if(released&&!moved){
+                // A submitted optimistic transform may hide the source note while the old index
+                // is still installed. Don't allow stale hit positions to create new notes.
+                // Navigation (ruler seek and keyboard audition) is still available.
+                if(inGrid&&!writable)return@awaitEachGesture
                 if(existing==null)marked.value=null
                 when{
                     origin.x in safeLeft..gutter && origin.y>=ruler->audition(base.keyAt(origin.y))
@@ -278,7 +289,7 @@ internal fun PianoRollCanvas(
                     if(visible.isEmpty())ids.asSequence().take(1).mapNotNull(index::byId).toList()else visible
                 }else listOf(initialNote!!)
                 DragGroup(ids,subset,existingFrame,existingFrame?.minStart?:initialNote!!.startTick,
-                    existingFrame?.minPitch?:initialNote!!.key,existingFrame?.maxPitch?:initialNote!!.key,
+                    existingFrame?.maxEnd?:initialNote!!.endTick,existingFrame?.minPitch?:initialNote!!.key,existingFrame?.maxPitch?:initialNote!!.key,
                     if(resize)existingFrame?.b?:initialNote!!.endTick else existingFrame?.a?:initialNote!!.startTick,resize)
             }else null
             fun moveTo(p:Offset){
@@ -286,7 +297,12 @@ internal fun PianoRollCanvas(
                 val raw=base.tickAt(p.x)-base.tickAt(origin.x)
                 val delta=if(raw==0L)0L else snapped((groupNow.anchor+raw).coerceAtLeast(0),grid)-groupNow.anchor
                 val pitch=if(groupNow.resize)0 else (-((p.y-origin.y)/base.row).roundToInt()).coerceIn(-groupNow.minPitch,127-groupNow.maxPitch)
-                moveNote.value=DragDraft(groupNow,if(groupNow.resize)delta else delta.coerceAtLeast(-groupNow.minTick),pitch)
+                val bounds=timeBounds
+                if(bounds!=null&&(groupNow.minTick<bounds.first||groupNow.maxTick>bounds.last))return
+                val minDelta=if(groupNow.resize)Long.MIN_VALUE else (bounds?.first?:0L)-groupNow.minTick
+                val maxDelta=(bounds?.last?:Long.MAX_VALUE)-groupNow.maxTick
+                val boundedDelta=delta.coerceIn(minDelta,maxDelta)
+                moveNote.value=DragDraft(groupNow,boundedDelta,pitch)
             }
             val seeking=origin.y<ruler&&origin.x>=gutter&&pair==null
             var end=last.position;var previous=origin
@@ -302,7 +318,7 @@ internal fun PianoRollCanvas(
                 if(moved&&seeking){begin();draftSeek.value=snapped(base.tickAt(end.x),grid)}
                 if(moved&&pair==null&&!rectangle&&group==null&&!seeking){
                     val g=metrics()
-                    viewport.value=g.view.transform(g.fx(origin.x),g.fy(origin.y),g.fx(end.x),g.fy(end.y),1.0,1.0,ppq,duration)
+                    viewport.value=bounded(g.view.transform(g.fx(origin.x),g.fy(origin.y),g.fx(end.x),g.fy(end.y),1.0,1.0,ppq,duration))
                     previous=end;panned=true
                 }
                 while(last.pressed||pair!=null){
@@ -322,7 +338,7 @@ internal fun PianoRollCanvas(
                             val zx=if(abs(before.x)>=floorPx)(abs(after.x)/abs(before.x)).toDouble().coerceIn(.65,1.55)
                                 else if(abs(before.y)<floorPx)uniform else 1.0
                             val zy=if(abs(before.y)>=floorPx)(abs(after.y)/abs(before.y)).toDouble().coerceIn(.65,1.55)else 1.0
-                            viewport.value=g.view.transform(g.fx(pc.x),g.fy(pc.y),g.fx(nc.x),g.fy(nc.y),zx,zy,ppq,duration)
+                            viewport.value=bounded(g.view.transform(g.fx(pc.x),g.fy(pc.y),g.fx(nc.x),g.fy(nc.y),zx,zy,ppq,duration))
                         }
                         pair=now;fingers.forEach{it.consume()};continue
                     }
@@ -343,7 +359,7 @@ internal fun PianoRollCanvas(
                         seeking&&moved->{begin();draftSeek.value=snapped(base.tickAt(end.x),grid)}
                         moved->{
                             val g=metrics()
-                            viewport.value=g.view.transform(g.fx(previous.x),g.fy(previous.y),g.fx(end.x),g.fy(end.y),1.0,1.0,ppq,duration)
+                            viewport.value=bounded(g.view.transform(g.fx(previous.x),g.fy(previous.y),g.fx(end.x),g.fy(end.y),1.0,1.0,ppq,duration))
                             previous=end;panned=true
                         }
                     }
@@ -363,7 +379,7 @@ internal fun PianoRollCanvas(
                                     val ids=MidiFrame.select(exact,a,b,k1,k2)
                                     val members=exact.filter{it.onEventId in ids}
                                     DomainFrame(min(a,b),max(a,b),max(k1,k2),min(k1,k2),ids,
-                                        members.minOfOrNull{it.startTick}?:min(a,b),members.minOfOrNull{it.key}?:0,members.maxOfOrNull{it.key}?:127)
+                                        members.minOfOrNull{it.startTick}?:min(a,b),members.maxOfOrNull{it.endTick}?:max(a,b),members.minOfOrNull{it.key}?:0,members.maxOfOrNull{it.key}?:127)
                                 }
                                 if(request==frameGeneration[0]&&currentIndex===index&&currentTrack==trackId){
                                     marked.value=picked.takeIf{it.ids.isNotEmpty()};select(picked.ids)

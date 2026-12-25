@@ -102,7 +102,10 @@ object MidiCodec {
      * track are normalized into track 0. Original ticks, bytes and global same-tick order remain.
      * No other source meta/voice event is moved.
      */
-    fun write(project: MidiProject): ByteArray {
+    fun write(project: MidiProject): ByteArray = writeSource(project.playbackView())
+
+    /** Raw, untrimmed source for the private project container, never the public export path. */
+    fun writeSource(project: MidiProject): ByteArray {
         checkFormat(project.tracks.size <= MAX_TRACKS, "Project exceeds supported track limit")
         checkFormat(project.headerExtra.size <= MAX_EVENT_PAYLOAD, "Project header too large")
         val out = Sink()

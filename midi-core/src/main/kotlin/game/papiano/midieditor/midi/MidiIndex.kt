@@ -276,6 +276,19 @@ class MidiControlIndex internal constructor(timeline: List<TrackEvent>) {
         return controls[channel][controller].orEmpty()
     }
     private fun latest(list: List<Item>, tick: Long) = list.getOrNull(bound(list, tick, true) - 1)
+    /** Nearest real controller point; ties prefer the later authored value/tick. */
+    fun nearestController(channel:Int,controller:Int,tick:Long,tolerance:Long):TrackEvent? {
+        require(tick>=0 && tolerance>=0)
+        val points=list(channel,controller)
+        val split=bound(points,tick,true)
+        val left=points.getOrNull(split-1)
+        val firstRight=points.getOrNull(split)
+        val right=firstRight?.let{latest(points,it.tick)}
+        val a=left?.let{tick-it.tick}?:Long.MAX_VALUE
+        val b=right?.let{it.tick-tick}?:Long.MAX_VALUE
+        val choice=if(a<b)left else right?:left
+        return choice?.takeIf{minOf(a,b)<=tolerance}?.source
+    }
     private fun persistent(controller: Int): Boolean = controller == 0 || controller == 7 || controller == 10 || controller == 32
 
     /**

@@ -1,14 +1,18 @@
 package game.papiano.midieditor
 
+import game.papiano.midieditor.midi.MidiClip
 import game.papiano.midieditor.midi.MidiCodec
 import game.papiano.midieditor.midi.MidiProject
+import game.papiano.midieditor.midi.PendingChannelTake
+import game.papiano.midieditor.midi.NewMidiNote
+import game.papiano.midieditor.midi.RecordedControl
 import java.io.*
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 
 data class ProjectInfo(val id: String, val name: String, val modified: Long)
-data class OpenProject(val id: String, val project: MidiProject)
+data class OpenProject(val id: String, val project: MidiProject,val committedTakeId:String?=project.committedTakeId)
 
 internal const val MAX_MIDI_BYTES = 32 * 1024 * 1024
 
@@ -43,7 +47,7 @@ class ProjectStore(private val directory: File) {
     @Synchronized
     fun save(opened: OpenProject) {
         val normalized = normalizeName(opened.project.name)
-        val bytes = MidiCodec.write(opened.project) // project display name is stored in the wrapper, not the SMF
+        val bytes = MidiCodec.writeSource(opened.project) // project display name is stored in the wrapper, not the SMF
         require(bytes.size <= MAX_MIDI_BYTES) { "Project exceeds the file limit" }
         val target = file(opened.id)
         val temp = File.createTempFile("save-", ".tmp", directory)
@@ -54,6 +58,11 @@ class ProjectStore(private val directory: File) {
                 data.writeUTF(normalized)
                 data.writeInt(bytes.size)
                 data.write(bytes)
+                if (opened.project.clipLayout.isNotEmpty()) {
+                    val rows=opened.project.tracks.mapIndexed { i,t->t.id to i.toLong() }.toMap()
+                    writeClips(data,opened.project.clipLayout.map { it.copy(trackId=rows.getValue(it.trackId)) })
+                }
+                opened.committedTakeId?.let{data.writeInt(TAKE_MAGIC);data.writeUTF(it)}
                 data.flush()
                 output.fd.sync()
             }
@@ -70,8 +79,14 @@ class ProjectStore(private val directory: File) {
         require(size in 14..MAX_MIDI_BYTES) { "Invalid project data size" }
         val bytes = ByteArray(size)
         it.readFully(bytes)
-        require(it.read() == -1) { "Invalid project data" }
-        OpenProject(id, MidiCodec.read(bytes, name))
+        val metadata=readMetadata(it);val clips=metadata.first
+        val source=MidiCodec.read(bytes,name)
+        require(clips.all { c->c.trackId>=0L && c.trackId<source.tracks.size.toLong() }) { "Invalid stored clip track" }
+        val restored=source.copy(clipLayout=clips,committedTakeId=metadata.second)
+        // Load prepares the arranged playback snapshot on the caller's storage worker.
+        // Invalid arrangements surface in the import/open error path, never during gestures.
+        restored.playbackView()
+        OpenProject(id,restored)
     }
 
     @Synchronized
@@ -111,7 +126,9 @@ class ProjectStore(private val directory: File) {
                         output.write(buffer, 0, n)
                         remaining -= n
                     }
-                    require(input.read() == -1) { "Invalid project data" }
+                    val metadata=readMetadata(input)
+                    if(metadata.first.isNotEmpty())writeClips(output,metadata.first)
+                    metadata.second?.let{output.writeInt(TAKE_MAGIC);output.writeUTF(it)}
                     output.flush()
                     raw.fd.sync()
                 }
@@ -123,7 +140,80 @@ class ProjectStore(private val directory: File) {
     @Synchronized
     fun delete(id: String) {
         check(file(id).delete()) { "Could not delete project" }
+        journal(id).delete()
     }
+
+    // MDW1 readers below remain compatible with original files with no trailer.
+    // Public .mid files never contain this private metadata. Track ordinals survive SMF reparse.
+    private fun writeClips(out:DataOutputStream, clips:List<MidiClip>) {
+        require(clips.size in 1..65536){"Too many arrangement clips"}
+        out.writeInt(CLIP_MAGIC);out.writeInt(clips.size)
+        for(c in clips) {
+            out.writeLong(c.id);out.writeLong(c.trackId);out.writeLong(c.sourceStart);out.writeLong(c.sourceEnd)
+            out.writeLong(c.startTick);out.writeLong(c.endTick);out.writeLong(c.offset)
+        }
+    }
+    private fun trailer(input:DataInputStream):Int? {
+        val first=input.read()
+        if(first<0)return null
+        return (first shl 24) or (input.readUnsignedByte() shl 16) or (input.readUnsignedByte() shl 8) or input.readUnsignedByte()
+    }
+    private fun readMetadata(input:DataInputStream):Pair<List<MidiClip>,String?> {
+        var magic=trailer(input)
+        val clips=if(magic==CLIP_MAGIC){
+            val n=input.readInt();require(n in 1..65536){"Invalid arrangement size"}
+            List(n){ MidiClip(input.readLong(),input.readLong(),input.readLong(),input.readLong(),input.readLong(),input.readLong(),input.readLong()) }.also{magic=trailer(input)}
+        }else emptyList()
+        val take=if(magic==TAKE_MAGIC)input.readUTF().also{require(UUID.fromString(it).toString()==it);magic=trailer(input)}else null
+        require(magic==null){"Invalid project metadata"}
+        return clips to take
+    }
+    private fun journal(id:String)=File(directory,file(id).name+".take")
+
+    /** A small private draft, never an exported MIDI or a project row. Atomic replacement
+     * keeps the previous complete checkpoint if power is lost during writing. */
+    @Synchronized fun writeTake(id:String,take:PendingChannelTake) {
+        require(UUID.fromString(take.id).toString()==take.id)
+        require(take.channel in 0..15 && take.startTick>=0 && take.endTick>=take.startTick)
+        require(take.notes.size.toLong()*2+take.controls.size<=MidiCodec.MAX_EVENTS)
+        val target=journal(id)
+        val temp=File.createTempFile("take-", ".tmp",directory)
+        try{
+            FileOutputStream(temp).use{raw->
+                val out=DataOutputStream(BufferedOutputStream(raw))
+                out.writeInt(TAKE_MAGIC);out.writeUTF(take.id);out.writeInt(take.channel);out.writeLong(take.startTick);out.writeLong(take.endTick)
+                out.writeInt(take.notes.size)
+                for(n in take.notes){out.writeInt(n.key);out.writeLong(n.startTick);out.writeLong(n.endTick);out.writeInt(n.velocity)}
+                out.writeInt(take.controls.size)
+                for(c in take.controls){out.writeLong(c.tick);out.writeInt(c.controller);out.writeInt(c.value)}
+                out.flush();raw.fd.sync()
+            }
+            Files.move(temp.toPath(),target.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
+        }finally{temp.delete()}
+    }
+    @Synchronized fun pendingTake(id:String,committed:String?):PendingChannelTake? {
+        val path=journal(id)
+        if(!path.exists())return null
+        val take=DataInputStream(BufferedInputStream(path.inputStream())).use{input->
+            require(input.readInt()==TAKE_MAGIC){"Invalid recording recovery data"}
+            val key=input.readUTF();require(UUID.fromString(key).toString()==key)
+            val channel=input.readInt();require(channel in 0..15)
+            val start=input.readLong();val end=input.readLong();require(start>=0 && end>=start)
+            val count=input.readInt();require(count in 0..MidiCodec.MAX_EVENTS/2)
+            val notes=List(count){NewMidiNote(0,channel,input.readInt(),input.readLong(),input.readLong(),input.readInt())}
+            val cc=input.readInt();require(cc>=0 && cc+count*2<=MidiCodec.MAX_EVENTS)
+            val controls=List(cc){RecordedControl(0,channel,input.readLong(),input.readInt(),input.readInt())}
+            require(input.read()==-1)
+            PendingChannelTake(key,channel,start,end,notes,controls)
+        }
+        if(take.id==committed){path.delete();return null}
+        return take
+    }
+    @Synchronized fun quarantineTake(id:String){
+        val path=journal(id)
+        if(path.exists())Files.move(path.toPath(),File(directory,path.name+".corrupt-"+UUID.randomUUID()).toPath(),StandardCopyOption.ATOMIC_MOVE)
+    }
+    @Synchronized fun discardTake(id:String){val path=journal(id);if(path.exists())check(path.delete()){"Could not clear recording recovery"}}
 
     private fun readName(input: DataInputStream): String {
         require(input.readInt() == MAGIC) { "Not a MiniDAW project" }
@@ -131,6 +221,8 @@ class ProjectStore(private val directory: File) {
     }
 
     companion object {
+        private const val TAKE_MAGIC = 0x54414b31 // TAK1
+        private const val CLIP_MAGIC = 0x434c5031 // CLP1
         private const val MAGIC = 0x4d445731 // MDW1
         fun normalizeName(value: String): String = value.trim()
             .replace(Regex("[\\p{Cntrl}]"), "").trim().take(80)

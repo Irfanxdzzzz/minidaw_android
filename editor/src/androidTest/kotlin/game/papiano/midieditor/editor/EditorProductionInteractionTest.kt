@@ -27,6 +27,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import game.papiano.midieditor.audio.SoundFontEngine
+import game.papiano.midieditor.midi.MidiCodec
+import game.papiano.midieditor.midi.MidiMessage
 import game.papiano.midieditor.midi.MidiEditor
 import game.papiano.midieditor.midi.MidiProject
 import java.util.concurrent.atomic.AtomicReference
@@ -44,14 +46,20 @@ class EditorProductionInteractionTest {
     private var pxPerDp = 1f
     private val roll get() = desc("Piano roll.")
     private fun desc(prefix: String) = rule.onNodeWithContentDescription(prefix, substring = true)
+    private fun awaitDesc(label: String) {
+        rule.waitUntil(10_000) { rule.onAllNodesWithContentDescription(label, substring = true).fetchSemanticsNodes().isNotEmpty() }
+    }
+
 
     @After fun release() { engine.close() }
 
     private fun enter(duration: Long = 720L, height: MutableIntState = mutableIntStateOf(320),
-                      fontScale: Float = 1f, secondNote: Boolean = false) {
+                      fontScale: Float = 1f, secondNote: Boolean = false, arrangementFixture: Boolean = false, emptyFixture: Boolean = false) {
         val seed = MidiEditor(MidiProject.blank("Touch regression"))
-        seed.insertNote(seed.project.tracks.first().id, 0, 60, 960L, 960L + duration, 100)
+        if (!arrangementFixture && !emptyFixture) seed.createClip(seed.project.tracks.first().id, 0L, 7680L)
+        if (!emptyFixture) seed.insertNote(seed.project.tracks.first().id, 0, 60, 960L, if (arrangementFixture) 2880L else 960L + duration, 100)
         if (secondNote) seed.insertNote(seed.project.tracks.first().id, 0, 69, 2160L, 2400L, 81)
+        if (arrangementFixture && !emptyFixture) seed.insertNote(seed.project.tracks.first().id, 0, 69, 3360L, 4800L, 81)
         val initial = seed.project
         changed.set(initial)
         rule.setContent {
@@ -69,9 +77,13 @@ class EditorProductionInteractionTest {
                 }
             }
         }
-        rule.onNodeWithContentDescription("Track 1: Piano").performClick()
-        rule.onNodeWithContentDescription("Edit").performClick()
-        roll.assertIsDisplayed()
+        if (!arrangementFixture && !emptyFixture) {
+            desc("MIDI arrangement.").performTouchInput{click(Offset(width*.07f,35f*pxPerDp))}
+            awaitDesc("Edit")
+            rule.onNodeWithContentDescription("Edit").performClick()
+            awaitDesc("Piano roll.")
+            roll.assertIsDisplayed()
+        }
     }
 
     // Opt-in on the ephemeral Actions emulator only: do not leave test screenshots on a developer's device.
@@ -115,39 +127,47 @@ class EditorProductionInteractionTest {
         return checkNotNull(found)
     }
 
-    @Test fun stackedPanesRemainUsableInShortLandscapeWithLargeTextAndSemantics() {
+    @Test fun velocityUsesLargeScreenAreaAndCanRestoreTransportWithLargeText() {
         val height = mutableIntStateOf(350)
         enter(height = height, fontScale = 1.8f)
-        // These are accessibility click actions, not animated swipes. A person who
-        // can't hold/drag must still be able to open exactly the same two panels.
+        desc("Swipe up to show piano keyboard").assertDoesNotExist()
+        desc("Live piano keyboard.").assertDoesNotExist()
         desc("Swipe up to show velocity lane").assertHasClickAction().performClick()
-        desc("Swipe up to show piano keyboard").assertHasClickAction().performClick()
         for (h in listOf(350, 280, 350)) {
             rule.runOnIdle { height.intValue = h }
             val r = roll.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
             val v = desc("Velocity lane.").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-            val k = desc("Live piano keyboard.").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
             val p = desc("Play project").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-            // Prevent a semantic node with a collapsed/occluded body passing.
             assertTrue("roll collapsed at ${h}dp: $r", r.height >= 75f * pxPerDp)
             assertTrue("velocity collapsed at ${h}dp: $v", v.height >= 24f * pxPerDp)
-            assertTrue("keyboard collapsed at ${h}dp: $k", k.height >= 32f * pxPerDp)
-            assertTrue("stack out of order: $r / $v / $p / $k",
-                r.bottom <= v.top + 1 && v.bottom <= p.top + 1 && p.bottom <= k.top + 1)
-            if (h == 280) visualEvidence("stacked-280dp-font-1.8")
+            assertTrue("stack out of order: $r / $v / $p", r.bottom <= v.top + 1 && v.bottom <= p.top + 1)
         }
         val grip = desc("Velocity options")
+        fun resize(label: String) {
+            val action = grip.fetchSemanticsNode().config[SemanticsActions.CustomActions].single { it.label == label }
+            rule.runOnIdle { assertTrue(action.action()) }
+        }
         val oldHeight = desc("Velocity lane.").fetchSemanticsNode().boundsInRoot.height
-        val taller = grip.fetchSemanticsNode().config[SemanticsActions.CustomActions].single { it.label == "Make panel taller" }
-        rule.runOnIdle { assertTrue(taller.action()) }
+        resize("Make panel taller")
         val newHeight = desc("Velocity lane.").fetchSemanticsNode().boundsInRoot.height
-        assertTrue("screen-reader resize must visibly move the boundary: $oldHeight → $newHeight", newHeight > oldHeight + 1)
+        assertTrue("resize action must move boundary", newHeight > oldHeight + 1)
+        desc("Hide transport").assertHasClickAction().performClick()
+        desc("Show transport").assertIsDisplayed()
+        desc("Play project").assertDoesNotExist()
+        grip.performClick()
+        rule.onNodeWithText("Expand velocity").performScrollTo().performClick()
+        val expanded = desc("Velocity lane.").fetchSemanticsNode().boundsInRoot.height
+        assertTrue("velocity must expand over most of the editor", expanded >= 350f * pxPerDp * .65f)
+        visualEvidence("velocity-expanded")
+        grip.performClick()
+        rule.onNodeWithText("Restore velocity height").performScrollTo().performClick()
+        val reduced = desc("Velocity lane.").fetchSemanticsNode().boundsInRoot.height
+        assertTrue("expanded panel must restore", reduced < expanded)
+        desc("Show transport").assertHasClickAction().performClick()
+        desc("Play project").assertIsDisplayed()
         grip.performClick()
         rule.onNodeWithText("Hide velocity lane").performScrollTo().performClick()
         desc("Velocity lane.").assertDoesNotExist()
-        desc("Live piano keyboard.").assertIsDisplayed()
-        desc("Keyboard options").performClick()
-        rule.onNodeWithText("Hide piano keyboard").performScrollTo().performClick()
         desc("Live piano keyboard.").assertDoesNotExist()
         roll.assertIsDisplayed()
     }
@@ -175,6 +195,50 @@ class EditorProductionInteractionTest {
         history("Redo"); rule.waitUntil(10_000) { changed.get().notes().single().endTick == edited.endTick }
     }
 
+    /** Independent SMF scanner: count note-ons/offs even if an unpaired event
+     * would have been silently omitted by the editor note projection. */
+    private fun rawNoteCounts(bytes: ByteArray): Pair<Int, Int> {
+        val buffer = java.nio.ByteBuffer.wrap(bytes)
+        assertEquals(0x4D546864, buffer.int)
+        val headerLength = buffer.int
+        val tracks = buffer.getShort(10).toInt() and 65535
+        buffer.position(8 + headerLength)
+        var on = 0; var off = 0
+        fun u8() = buffer.get().toInt() and 255
+        fun vlq(): Int {
+            var n = 0
+            do { val b = u8(); n = (n shl 7) or (b and 127); if (b < 128) return n } while (true)
+        }
+        repeat(tracks) {
+            assertEquals(0x4D54726B, buffer.int)
+            val length = buffer.int
+            val end = buffer.position() + length
+            var running = -1
+            while (buffer.position() < end) {
+                vlq()
+                val first = u8()
+                val status = if (first >= 128) first else { buffer.position(buffer.position() - 1); running }
+                when {
+                    status == 0xFF -> { u8(); val size = vlq(); buffer.position(buffer.position() + size); running = -1 }
+                    status == 0xF0 || status == 0xF7 -> { val size = vlq(); buffer.position(buffer.position() + size); running = -1 }
+                    status in 0x80..0xEF -> {
+                        running = status
+                        u8()
+                        val cmd = status and 0xF0
+                        if (cmd != 0xC0 && cmd != 0xD0) {
+                            val second = u8()
+                            if (cmd == 0x90 && second > 0) on++
+                            if (cmd == 0x80 || (cmd == 0x90 && second == 0)) off++
+                        }
+                    }
+                    else -> error("Invalid event status $status")
+                }
+            }
+            assertEquals(end, buffer.position())
+        }
+        return on to off
+    }
+
     @Test fun movingNoteErasesOldInkWhileFingerIsStillDownAndCommitsOnce() {
         enter(duration = 720L)
         val original = changed.get().notes().single()
@@ -194,6 +258,18 @@ class EditorProductionInteractionTest {
         assertEquals(original.endTick - original.startTick, after.endTick - after.startTick)
         assertEquals(original.key, after.key)
         rule.waitUntil(5_000) { ink()?.let { it.left > before.right + 2 } == true }
+        assertEquals("no duplicate attack or release in exported MIDI", 1 to 1, rawNoteCounts(MidiCodec.write(changed.get())))
+        // Drag out then back: no effective tick/pitch change and no extra undo entry.
+        val newInk = waitForInk()
+        roll.performTouchInput {
+            down(newInk.middle); moveBy(Offset(35f * pxPerDp, 0f)); moveTo(newInk.middle); up()
+        }
+        rule.waitForIdle()
+        assertEquals(1 to 1, rawNoteCounts(MidiCodec.write(changed.get())))
+        desc("Project menu").performClick()
+        rule.onNodeWithText("Undo").performScrollTo().performClick()
+        rule.waitUntil(10_000) { changed.get().notes().singleOrNull() == original }
+        assertEquals(1 to 1, rawNoteCounts(MidiCodec.write(changed.get())))
     }
 
     @Test fun movingMarkedAreaMovesItsEmptySpaceAndBothNotesAsOneUndo() {
@@ -266,6 +342,312 @@ class EditorProductionInteractionTest {
         } finally { roll.performTouchInput { up() } }
         rule.waitUntil(10_000) { changed.get().notes().single().startTick > 960L }
         assertEquals(100, changed.get().notes().single().velocity)
+    }
+
+    @Test fun playbackCompletionRewindsToZeroAndLiveRecordAloneShowsKeyboard() {
+        assertTrue("Load test SoundFont: ${engine.lastError}", engine.loadDefaultSoundFont())
+        assertTrue("Start emulator Android audio: ${engine.lastError}", engine.start())
+        enter()
+        desc("Live piano keyboard.").assertDoesNotExist()
+        fun playing() = rule.onAllNodesWithContentDescription("Pause playback").fetchSemanticsNodes().isNotEmpty()
+        fun stopped() = rule.onAllNodesWithContentDescription("Play project").fetchSemanticsNodes().isNotEmpty()
+        repeat(2) {
+            desc("Play project").performClick()
+            rule.waitUntil(10_000) { playing() }
+            rule.waitUntil(10_000) { stopped() }
+            desc("Editing tools").performClick()
+            rule.onNodeWithText("View").performScrollTo().performClick()
+            rule.onNodeWithText("Seek to tick").performScrollTo().performClick()
+            rule.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.EditableText, androidx.compose.ui.text.AnnotatedString("0")))
+            rule.onNodeWithText("Cancel").performClick()
+        }
+        desc("Back to arrangement").performClick()
+        desc("MIDI arrangement.").assertIsDisplayed()
+        val original = changed.get()
+        val sourceTrack = original.tracks.single().id
+        fun recordDialog() {
+            desc("Live record MIDI").performClick()
+            rule.onNodeWithText("Record MIDI").assertIsDisplayed()
+        }
+        recordDialog()
+        rule.onNodeWithText("Cancel").performClick()
+        desc("MIDI arrangement.").assertIsDisplayed()
+        assertEquals(original,changed.get())
+        fun start() {
+            recordDialog()
+            rule.onNodeWithText("Channel 1 ·",substring=true).performScrollTo().performClick()
+            rule.onNodeWithText("Start recording").performClick()
+            rule.waitUntil(10_000) { rule.onAllNodesWithContentDescription("Stop live recording").fetchSemanticsNodes().isNotEmpty() }
+        }
+        start()
+        desc("MIDI arrangement.").assertIsDisplayed()
+        roll.assertDoesNotExist()
+        desc("Live piano keyboard.").assertIsDisplayed()
+        desc("Track 1: Piano").performTouchInput { click(center) }
+        desc("Stop live recording").assertIsDisplayed()
+        desc("MIDI arrangement.").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Edit").assertDoesNotExist()
+        desc("Stop live recording").performClick()
+        // An empty take must not pollute a project.
+        rule.waitUntil(10_000) { changed.get() == original && rule.onAllNodesWithContentDescription("Live record MIDI").fetchSemanticsNodes().isNotEmpty() }
+        assertEquals(original,changed.get())
+        start()
+        desc("MIDI arrangement.").assertIsDisplayed(); roll.assertDoesNotExist()
+        desc("Live piano keyboard.").assertIsDisplayed()
+        desc("Live piano keyboard.").performTouchInput { down(Offset(width*.55f,height*.88f)); advanceEventTime(180); up() }
+        desc("Stop live recording").performClick()
+        rule.waitUntil(10_000) { changed.get().notes().size == 2 && changed.get().tracks.size == 2 }
+        desc("Live piano keyboard.").assertDoesNotExist()
+        desc("MIDI arrangement.").assertIsDisplayed()
+        roll.assertDoesNotExist()
+        val recorded=changed.get()
+        assertEquals(original.tracks.single(),recorded.tracks.first{it.id==sourceTrack})
+        assertEquals(original.clipsForTrack(sourceTrack),recorded.clipsForTrack(sourceTrack))
+        val take=recorded.tracks.single{it.id!=sourceTrack}
+        assertEquals(listOf(0),take.channelNumbers)
+        assertEquals(1,recorded.notes().count{it.trackId==take.id && it.channel==0})
+        assertEquals(2 to 2, rawNoteCounts(MidiCodec.write(recorded)))
+        // User can manually edit the original clip afterward, not via an auto navigation.
+        desc("MIDI arrangement.").performTouchInput { click(Offset(width*.07f,35f*pxPerDp)) }
+        awaitDesc("Edit")
+        rule.onNodeWithContentDescription("Edit").performClick()
+        awaitDesc("Piano roll.")
+        roll.assertIsDisplayed()
+    }
+
+
+    @Test fun actualArrangementClipSplitResizeMoveAndUndo() {
+        enter(arrangementFixture = true)
+        val arrangement = desc("MIDI arrangement.")
+        fun performance() = MidiCodec.read(MidiCodec.write(changed.get())).notes().map {
+            listOf(it.startTick, it.endTick, it.key.toLong(), it.velocity.toLong(), it.channel.toLong())
+        }
+        val original = performance()
+        val clipTrack = changed.get().tracks.first().id
+        fun clips() = changed.get().clipsForTrack(clipTrack).sortedBy { it.startTick }
+        assertEquals(1, clips().size)
+        fun selectAt(tick: Long) {
+            arrangement.performTouchInput { click(Offset(width * tick / 15360f, 35f * pxPerDp)) }
+        }
+        fun apply(action: String, values: List<Pair<String,String>>) {
+            awaitDesc(action)
+            rule.onNodeWithContentDescription(action).assertHasClickAction().performScrollTo().performClick()
+            for ((label, v) in values) {
+                val field = rule.onNode(hasSetTextAction() and hasText(label))
+                field.performScrollTo().performTextClearance()
+                field.performTextInput(v.toString())
+            }
+            val revision = changed.get()
+            rule.onNodeWithText("Apply").performClick()
+            rule.waitUntil(10_000) { changed.get() !== revision }
+        }
+        // Two disjoint source notes, one consolidated clip, split between the notes.
+        selectAt(3120L)
+        apply("Split clip", listOf("Split tick" to "3120"))
+        assertEquals("splitting must not alter audible MIDI", original, performance())
+        assertEquals(listOf(960L to 3120L, 3120L to 4800L), clips().map { it.startTick to it.endTick })
+        selectAt(3970L)
+        apply("Resize clip", listOf("Start tick" to "3120", "End tick" to "4080"))
+        assertTrue("trim must alter actual exported performance", performance().last()[1] == 4080L)
+        assertEquals(4080L, clips().last().endTick)
+        assertEquals("source must be non-destructive", 4800L, changed.get().notes().last().endTick)
+        selectAt(3750L)
+        apply("Resize clip", listOf("Start tick" to "3120", "End tick" to "4800"))
+        assertEquals("extending restores previously hidden events", original, performance())
+        assertEquals(4800L, clips().last().endTick)
+
+        // Moving a clip's body after selection. Use exact gesture distance: 1 bar.
+        selectAt(3950L)
+        visualEvidence("arrangement-clips-before-move")
+        arrangement.performTouchInput {
+            val p = Offset(width * 3950f / 15360f, 35f * pxPerDp)
+            down(p); moveBy(Offset(width * 1920f / 15360f, 0f)); up()
+        }
+        rule.waitUntil(10_000) { performance().last()[0] > 3360L }
+        val moved = performance()
+        assertEquals(original.first(), moved.first())
+        assertTrue(clips().last().startTick > 3120L)
+        assertEquals(1680L, clips().last().endTick - clips().last().startTick)
+        assertEquals(1440L, moved.last()[1] - moved.last()[0])
+        assertEquals(original.last().drop(2), moved.last().drop(2))
+        desc("Project menu").performClick()
+        rule.onNodeWithText("Undo").performScrollTo().performClick()
+        rule.waitUntil(10_000) { performance() == original }
+    }
+
+
+    @Test fun sameChannelSiblingAndOneDedicatedSustainRowEditRealCc64() {
+        enter(arrangementFixture = true)
+        fun tools(label: String) {
+            desc("Editing tools").performClick()
+            rule.onNodeWithText(label).performScrollTo().performClick()
+        }
+        tools("Add track to channel 1")
+        rule.onNode(hasSetTextAction()).performTextClearance()
+        rule.onNode(hasSetTextAction()).performTextInput("Left Hand")
+        rule.onNodeWithText("Create").performClick()
+        rule.waitUntil(10_000) { changed.get().tracks.size == 2 }
+        assertEquals(2, changed.get().tracks.size)
+        assertTrue(changed.get().tracks.all { it.channelNumbers.toList() == listOf(0) })
+        tools("Sustain Pedal")
+        val graph = desc("Sustain Pedal CC64 automation.")
+        rule.waitUntil(10_000) { rule.onAllNodesWithContentDescription("Sustain Pedal CC64 automation.", substring=true).fetchSemanticsNodes().isNotEmpty() }
+        assertEquals(3, changed.get().tracks.size)
+        val pedalTrack = checkNotNull(changed.get().sustainTrackForChannel(0))
+        assertTrue(graph.fetchSemanticsNode().boundsInRoot.height >= 215f * pxPerDp)
+        roll.assertDoesNotExist()
+        desc("Velocity lane.").assertDoesNotExist()
+        graph.performTouchInput { click(Offset(width*.25f, height*.20f)) }
+        fun events() = changed.get().timeline().mapNotNull {
+            val m = it.event.message as? MidiMessage.Channel
+            if (m?.command == 0xb0 && m.channel == 0 && m.data1 == 64) it.event.tick to m.data2 else null
+        }
+        rule.waitUntil(10_000) { events().size == 1 && events().single().second >= 64 }
+        graph.performTouchInput { click(Offset(width*.65f,height*.90f)) }
+        rule.waitUntil(10_000) { events().size == 2 && events().last().second < 64 }
+        val first = events().first()
+        tools("Edit CC64 values")
+        rule.onNodeWithText("Tick ${first.first} • value ${first.second} • ON").performScrollTo().performClick()
+        val value = rule.onNode(hasSetTextAction() and hasText("Value (0–127)"))
+        value.performScrollTo().performTextClearance()
+        value.performTextInput("100")
+        rule.onNodeWithText("Save event").performClick()
+        rule.waitUntil(10_000) { events().first().second == 100 }
+        visualEvidence("full-height-sustain-pedal")
+        desc("Swipe down to close sustain editor").performClick()
+        for (label in listOf("Track 1: Piano","Track 2: Left Hand","Track 3: Sustain Pedal")) {
+            val node=desc(label).assertIsDisplayed().fetchSemanticsNode()
+            assertTrue(node.config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription].contains("Channel 1"))
+        }
+        visualEvidence("shared-channel-sustain-row")
+        // Opening an existing channel row must never create another row or CC event.
+        desc("Track 3: Sustain Pedal").performTouchInput { doubleClick(center) }
+        graph.assertIsDisplayed()
+        assertEquals(3, changed.get().tracks.size)
+        assertEquals(pedalTrack, changed.get().sustainTrackForChannel(0))
+        val exported = MidiCodec.read(MidiCodec.write(changed.get()))
+        assertEquals(2, exported.notes().size)
+        assertEquals(3, exported.tracks.size)
+        assertEquals(100, exported.channelStateAt(0, events().first().first).sustain)
+        assertTrue(exported.channelStateAt(0, events().last().first).sustain < 64)
+        assertEquals(2, exported.timeline().count {
+            val m = it.event.message as? MidiMessage.Channel
+            m?.command == 0xb0 && m.data1 == 64
+        })
+    }
+
+
+    @Test fun addChannelCreatesIndependentInstrumentAndSiblingDoesNotCreateNewChannel() {
+        enter(arrangementFixture = true)
+        fun channels() = changed.get().tracks.flatMap { it.channelNumbers }.toSet()
+        assertEquals(setOf(0), channels())
+        // Top-level and within-channel controls are separate, not merely labels in one dialog.
+        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasContentDescription("Add track to channel 1"))
+        desc("Add track to channel 1").assertHasClickAction().performClick()
+        rule.onNodeWithText("New track • Channel 1").assertIsDisplayed()
+        rule.onNode(hasSetTextAction()).performTextClearance()
+        rule.onNode(hasSetTextAction()).performTextInput("Other piano hand")
+        rule.onNodeWithText("Create").performClick()
+        rule.waitUntil(10_000) { changed.get().tracks.size == 2 }
+        assertEquals(setOf(0),channels())
+        val beforeNewChannel=changed.get()
+        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasContentDescription("Add channel"))
+        desc("Add channel").assertHasClickAction().performClick()
+        rule.onNodeWithText("Add channel").assertIsDisplayed()
+        rule.onNodeWithText("1").assertIsNotEnabled()
+        rule.onNodeWithText("2").performScrollTo().performClick()
+        val search=rule.onNode(hasSetTextAction() and hasText("Find instrument"))
+        search.performScrollTo().performTextInput("Viola")
+        rule.onNodeWithText("Viola").performScrollTo().performClick()
+        rule.onNodeWithText("Create channel").performClick()
+        rule.waitUntil(10_000) { changed.get().tracks.size == 3 }
+        val project=changed.get()
+        assertEquals(setOf(0,1),channels())
+        for (track in beforeNewChannel.tracks) assertEquals(track,project.tracks.single{it.id==track.id})
+        assertEquals(0,project.channelStateAt(0,0L).program)
+        assertEquals(41,project.channelStateAt(1,0L).program)
+        val flat=MidiCodec.read(MidiCodec.write(project))
+        assertEquals(0,flat.channelStateAt(0,0L).program)
+        assertEquals(41,flat.channelStateAt(1,0L).program)
+    }
+
+
+    @Test fun sideDrawerPullRestoreAndChannelSettingsRetainCurrentClip() {
+        val height=mutableIntStateOf(280)
+        enter(height=height,fontScale=1.5f)
+        val original=changed.get()
+        val clip=original.clipsForTrack(original.tracks.first().id).single()
+        val originalBounds=roll.fetchSemanticsNode().boundsInRoot
+        val open=desc("Open settings drawer")
+        open.assertHasClickAction()
+        rule.onNodeWithText("SoundFont").assertDoesNotExist()
+        open.performTouchInput {
+            down(center);moveBy(Offset(-100f*pxPerDp,0f));up()
+        }
+        awaitDesc("Close settings drawer")
+        desc("Close settings drawer").assertIsDisplayed().assertHasClickAction()
+        val drawerRoll=roll.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue("drawer should not cover/replace the editor",drawerRoll.width < originalBounds.width)
+        // Existing controls are contextual; opening/closing must not mutate notes or instrument.
+        assertEquals(original,changed.get())
+        rule.onNodeWithText("Instrument").assertIsDisplayed()
+        rule.onNodeWithText("Volume").performScrollTo().performClick()
+        rule.onNodeWithText("Cancel").performClick()
+        assertEquals(original,changed.get())
+        // Reopen if setting dialog intentionally dismissed drawer.
+        if(rule.onAllNodesWithContentDescription("Open settings drawer").fetchSemanticsNodes().isNotEmpty())open.performClick()
+        rule.onNodeWithText("Volume").performScrollTo().performClick()
+        val input=rule.onNode(hasSetTextAction() and hasText("Value (0–127)"))
+        input.performScrollTo().performTextClearance();input.performTextInput("73")
+        rule.onNodeWithText("Apply").performClick()
+        rule.waitUntil(10_000){changed.get().channelStateAt(0,0L).volume==73}
+        assertEquals(original.notes(),changed.get().notes())
+        assertEquals(clip,changed.get().clipsForTrack(clip.trackId).single())
+        if(rule.onAllNodesWithContentDescription("Close settings drawer").fetchSemanticsNodes().isNotEmpty()){
+            desc("Close settings drawer").performTouchInput{down(center);moveBy(Offset(18f*pxPerDp,0f));up()}
+        }
+        awaitDesc("Open settings drawer")
+        val restored=roll.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertEquals(originalBounds.width,restored.width,1f)
+        open.performClick()
+        awaitDesc("Close settings drawer")
+        desc("Close settings drawer").performClick()
+        awaitDesc("Open settings drawer")
+        val flat=MidiCodec.read(MidiCodec.write(changed.get()))
+        assertEquals(73,flat.channelStateAt(0,0L).volume)
+        assertEquals(1 to 1,rawNoteCounts(MidiCodec.write(changed.get())))
+    }
+
+
+    @Test fun noBareRollFromEmptyTrackAndUndoCreatingActiveClipReturnsToArrangement() {
+        enter(emptyFixture=true)
+        val original=changed.get()
+        val rail=desc("Track 1: Piano")
+        rail.performTouchInput{doubleClick(center)}
+        rule.waitForIdle()
+        roll.assertDoesNotExist()
+        assertTrue(changed.get().clipsForTrack(original.tracks.first().id).isEmpty())
+        // If double tap opened a range dialog, cancel it instead of silently opening an editor.
+        if(rule.onAllNodesWithText("Cancel").fetchSemanticsNodes().isNotEmpty())rule.onNodeWithText("Cancel").performClick()
+        desc("MIDI arrangement.").performTouchInput{click(Offset(width*.13f,35f*pxPerDp))}
+        awaitDesc("+ New clip")
+        desc("+ New clip").performClick()
+        fun fill(label:String,value:String){
+            val field=rule.onNode(hasSetTextAction() and hasText(label))
+            field.performScrollTo().performTextClearance();field.performTextInput(value)
+        }
+        fill("Start tick","1920");fill("End tick","3840")
+        rule.onNodeWithText("Apply").performClick()
+        awaitDesc("Piano roll.")
+        assertEquals("Clip source ticks 1920 to 3840",
+            roll.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription])
+        assertTrue(changed.get().notes().isEmpty())
+        desc("Project menu").performClick()
+        rule.onNodeWithText("Undo").performScrollTo().performClick()
+        rule.waitUntil(10_000){changed.get().clipsForTrack(original.tracks.first().id).isEmpty()}
+        awaitDesc("MIDI arrangement.")
+        roll.assertDoesNotExist()
+        assertEquals(original,changed.get())
     }
 
 }
