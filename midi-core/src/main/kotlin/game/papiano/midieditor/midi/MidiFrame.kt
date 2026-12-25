@@ -83,17 +83,15 @@ class MidiClipboard private constructor(
 
         fun capture(project: MidiProject, selectedIds: Set<Long>): MidiClipboard {
             if (selectedIds.isEmpty()) return empty()
-            val notes = project.notes().filter { it.onEventId in selectedIds }
-            require(notes.size == selectedIds.size) { "Selection changed; select notes again" }
+            val notes = selectedIds.map { id ->
+                requireNotNull(project.noteIndex.byId(id)) { "Selection changed; select notes again" }
+            }.sortedWith(compareBy<MidiNote> { it.startTick }.thenBy { it.onEventId })
             val tracks = project.tracks.mapIndexed { index, track -> track.id to index }.toMap()
             val firstRow = notes.minOf { tracks.getValue(it.trackId) }
             val originTick = notes.minOf { it.startTick }
             val originKey = notes.minOf { it.key }
-            val offIds = notes.mapTo(HashSet()) { it.offEventId }
-            val offEvents = project.tracks.asSequence().flatMap { it.events.asSequence() }
-                .filter { it.id in offIds }.associateBy { it.id }
             val entries = notes.map { n ->
-                val release = offEvents.getValue(n.offEventId).message as MidiMessage.Channel
+                val release = requireNotNull(project.eventById(n.offTrackId,n.offEventId)).message as MidiMessage.Channel
                 Entry(n.startTick - originTick, n.endTick - originTick, n.key - originKey,
                     tracks.getValue(n.trackId) - firstRow, tracks.getValue(n.offTrackId) - firstRow,
                     n.channel, n.velocity, release.command, release.data2)

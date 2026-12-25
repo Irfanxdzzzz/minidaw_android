@@ -20,6 +20,7 @@ internal object NativeAudio {
     external fun resetStopped(handle: Long)
     external fun renderPcm(handle: Long, out: ShortArray, frames: Int)
     external fun send(handle: Long, status: Int, data1: Int, data2: Int): Boolean
+    external fun sendBatch(handle:Long,packed:IntArray,from:Int,count:Int):Boolean
     external fun hasPreset(handle: Long, bank: Int, program: Int): Boolean
     external fun presetCount(handle: Long): Int
 }
@@ -167,6 +168,12 @@ class SoundFontEngine(context: Context) : Closeable {
         sendLocked(status, data1, data2)
     }
 
+    /** Transport's same-deadline MIDI batch: one lock and JNI crossing, ordered native enqueue. */
+    internal fun sendBatch(packed:IntArray,from:Int,count:Int):Boolean=synchronized(lock){
+        handle!=0L && output?.running==true && from>=0 && count>=0 &&
+            from<=packed.size-count && NativeAudio.sendBatch(handle,packed,from,count)
+    }
+
     private fun sendLocked(status: Int, data1: Int, data2: Int): Boolean {
         if (handle == 0L || output?.running != true || status !in 0x80..0xEF ||
             data1 !in 0..127 || data2 !in 0..127) return false
@@ -256,16 +263,18 @@ class SoundFontEngine(context: Context) : Closeable {
 
         private fun pump() {
             try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 if (useNative) {
                     // The original Papiano output core services device route changes off callback.
-                    while (running && NativeAudio.serviceDevice(handle)) Thread.sleep(5)
+                    // The device implementation samples hardware timestamps every 20ms.
+                    // This control pump does not render PCM and should not compete at audio priority.
+                    while (running && NativeAudio.serviceDevice(handle)) Thread.sleep(20)
                     NativeAudio.stopDevice(handle)
                     if (running) {
                         track = openTrack()
                         if (track == null) return
                     }
                 }
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 val pcm = ShortArray(512)
                 while (running) {
                     val current = track ?: break

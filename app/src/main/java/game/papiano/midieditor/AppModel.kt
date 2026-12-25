@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -17,6 +18,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+data class ProjectSession(val id: String)
+
 class AppModel(application: Application) : AndroidViewModel(application) {
     private val resolver = application.contentResolver
     private val store = ProjectStore(File(application.filesDir, "projects"))
@@ -25,8 +28,20 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     val engine = SoundFontEngine(application)
     var projects by mutableStateOf(emptyList<ProjectInfo>())
         private set
-    var current by mutableStateOf<OpenProject?>(null)
+    // Navigation observes only the opened project, not every note edit. The editor
+    // owns its live state; the latest immutable snapshot is kept separately for
+    // persistence/export and Activity recreation.
+    var current by mutableStateOf<ProjectSession?>(null, referentialEqualityPolicy())
         private set
+    private var working: OpenProject? = null
+    fun editorSnapshot(): MidiProject? = working?.project
+    private fun showProject(opened: OpenProject) {
+        working = opened
+        editorActive = true
+        current = ProjectSession(opened.id)
+        saved = true
+        ensureOutputForEditor()
+    }
     var busy by mutableStateOf(false)
         private set
     var soundFontStatus by mutableStateOf("Loading SoundFont")
@@ -40,7 +55,10 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     private val storageLock = Mutex()
     private val audioLock = Mutex()
     @Volatile private var foreground = false
-    private var autosaveJob: Job? = null
+    @Volatile private var editorActive = false
+    private val autosave = AutosaveQueue<OpenProject>()
+    private var autosaveWorker: Job? = null
+    private var autosaveWake: CompletableDeferred<Unit>? = null
     private var pendingExport: MidiProject? = null
 
     init {
@@ -56,7 +74,8 @@ class AppModel(application: Application) : AndroidViewModel(application) {
                 audioLock.withLock {
                     runCatching {
                         val fontLoaded = if (soundFont.exists()) engine.loadSoundFont(soundFont.absolutePath) else false
-                        (fontLoaded || engine.loadDefaultSoundFont()) && (!foreground || engine.start())
+                        (fontLoaded || engine.loadDefaultSoundFont()) &&
+                            (!foreground || !editorActive || engine.start())
                     }.getOrDefault(false)
                 }
             }
@@ -65,6 +84,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
                 if (soundFont.exists()) "SoundFont ready" else "General MIDI SoundFont ready"
             } else "SoundFont unavailable"
             if (!loaded) show("SoundFont could not start. MIDI editing and export are still available.")
+            else ensureOutputForEditor()
         }
     }
 
@@ -82,27 +102,48 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Heavy lazy MIDI analysis is completed on a worker before the editor receives
+     * its first immutable snapshot. No first-frame full-song sort/index on Compose. */
+    private fun prepareForEditor(project: MidiProject): MidiProject {
+        project.notes()
+        val notes = project.noteIndex
+        // Prime each reused per-track ID table before a selection or edit.
+        project.tracks.forEach { track ->
+            notes.notesForTrack(track.id).firstOrNull()?.let { notes.byId(it.onEventId) }
+        }
+        project.controlIndex
+        project.durationTicks
+        project.tempoEvents()
+        project.timeSignatureEvents()
+        project.bpmAt(0L)
+        return project
+    }
+
     fun create(name: String) = operation {
-        val project = MidiProject.blank(ProjectStore.normalizeName(name))
-        current = withContext(Dispatchers.IO) { storageLock.withLock { store.create(project) } }
-        saved = true
+        val project = withContext(Dispatchers.Default) {
+            prepareForEditor(MidiProject.blank(ProjectStore.normalizeName(name)))
+        }
+        showProject(withContext(Dispatchers.IO) { storageLock.withLock { store.create(project) } })
     }
 
     fun open(id: String) = operation {
-        current = withContext(Dispatchers.IO) { storageLock.withLock { store.open(id) } }
-        saved = true
+        val opened = withContext(Dispatchers.IO) { storageLock.withLock { store.open(id) } }
+        withContext(Dispatchers.Default) { prepareForEditor(opened.project) }
+        showProject(opened)
     }
 
     fun importMidi(uri: Uri) = operation {
-        current = withContext(Dispatchers.IO) {
+        val (name, bytes) = withContext(Dispatchers.IO) {
             val rawName = documentName(uri) ?: "Imported MIDI"
-            val name = rawName.replace(Regex("(?i)\\.(midi|mid)$"), "").trim().take(80).ifBlank { "Imported MIDI" }
-            val bytes = resolver.openInputStream(uri)?.use { it.readBounded(MAX_MIDI_BYTES) }
+            val cleanName = rawName.replace(Regex("(?i)\\.(midi|mid)$"), "").trim().take(80).ifBlank { "Imported MIDI" }
+            val data = resolver.openInputStream(uri)?.use { it.readBounded(MAX_MIDI_BYTES) }
                 ?: error("Could not read selected file")
-            val project = MidiCodec.read(bytes, ProjectStore.normalizeName(name))
-            storageLock.withLock { store.create(project) }
+            ProjectStore.normalizeName(cleanName) to data
         }
-        saved = true
+        val project = withContext(Dispatchers.Default) {
+            prepareForEditor(MidiCodec.read(bytes, name))
+        }
+        showProject(withContext(Dispatchers.IO) { storageLock.withLock { store.create(project) } })
         show("MIDI imported")
     }
 
@@ -117,47 +158,74 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun update(project: MidiProject) {
-        val previous = current ?: return
-        if (project == previous.project) return
+        val previous = working ?: return
+        if (project === previous.project) return
         val next = previous.copy(project = project)
-        current = next
+        working = next
         saved = false
-        autosaveJob?.cancel()
-        autosaveJob = viewModelScope.launch {
-            delay(250)
-            persist(next)
+        requestAutosave(next)
+    }
+
+    /**
+     * One writer, one pending newest snapshot. Debounce only the start of a
+     * write, not the write itself: cancelling blocking serialization would
+     * still make old encodings compete with new edits and audio.
+     */
+    private fun requestAutosave(snapshot: OpenProject, immediate: Boolean = false) {
+        autosave.offer(snapshot, immediate)
+        if (immediate) autosaveWake?.complete(Unit)
+        if (autosaveWorker?.isActive == true) return
+        autosaveWorker = viewModelScope.launch {
+            while (autosave.hasPending) {
+                if (!autosave.isUrgent) {
+                    val wake = CompletableDeferred<Unit>()
+                    autosaveWake = wake
+                    try { withTimeoutOrNull(650L) { wake.await() } }
+                    finally { autosaveWake = null }
+                }
+                val target = autosave.take() ?: continue
+                try { persist(target) }
+                finally { autosave.finish(target) }
+            }
         }
     }
 
     private suspend fun persist(snapshot: OpenProject) {
         try {
             withContext(Dispatchers.IO) { storageLock.withLock { store.save(snapshot) } }
-            if (current == snapshot) saved = true
+            if (working === snapshot) saved = true
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
-            saved = false
-            show("Auto-save failed: ${e.message ?: "storage error"}. Your changes remain open.")
+            if (working === snapshot) {
+                saved = false
+                show("Auto-save failed: ${e.message ?: "storage error"}. Your changes remain open.")
+            }
         }
     }
 
     fun flush() {
-        val snapshot = current ?: return
-        if (saved) return
-        autosaveJob?.cancel()
-        autosaveJob = viewModelScope.launch { persist(snapshot) }
+        val snapshot = working ?: return
+        if (!saved) requestAutosave(snapshot, immediate = true)
     }
 
     fun home() = operation {
-        val snapshot = current ?: return@operation
-        autosaveJob?.cancelAndJoin()
-        persist(snapshot)
+        val snapshot = working ?: return@operation
+        if (!saved) requestAutosave(snapshot, immediate = true)
+        autosaveWorker?.join()
         if (!saved) return@operation
-        projects = withContext(Dispatchers.IO) { storageLock.withLock { store.list() } }
+        val closing = working ?: return@operation
+        val nextProjects = withContext(Dispatchers.IO) { storageLock.withLock { store.list() } }
+        // Do not lose a new edit that happened while the last save/list was in flight.
+        if (working !== closing || !saved) return@operation
+        projects = nextProjects
+        working = null
+        editorActive = false
         current = null
+        pauseOutputIfInactive()
     }
 
     fun prepareExport(): String? {
-        val snapshot = current?.project ?: return null
+        val snapshot = working?.project ?: return null
         pendingExport = snapshot
         return ProjectStore.exportFileName(snapshot.name)
     }
@@ -204,7 +272,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
                             }
                         } ?: error("Cannot open SoundFont")
                         require(engine.loadSoundFont(tmp.absolutePath)) { engine.lastError ?: "Invalid or unsupported SoundFont" }
-                        if (foreground) check(engine.start()) { engine.lastError ?: "Audio device unavailable" }
+                        if (foreground && editorActive) check(engine.start()) { engine.lastError ?: "Audio device unavailable" }
                         java.nio.file.Files.move(tmp.toPath(), soundFont.toPath(),
                             java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
                     } finally { tmp.delete() }
@@ -215,29 +283,44 @@ class AppModel(application: Application) : AndroidViewModel(application) {
             catch (e: Exception) {
                 soundFontStatus = if (engine.isReady) "SoundFont ready" else "SoundFont unavailable"
                 show(e.message ?: "SoundFont loading failed")
-            } finally { soundFontLoading = false }
+            } finally {
+                soundFontLoading = false
+                ensureOutputForEditor()
+            }
         }
     }
 
-    fun resumeAudio() {
-        foreground = true
-        if (soundFontLoading) return
+    /** The project browser preloads the bank but does not run an idle audio
+     * callback. Output starts asynchronously only for the foreground workspace. */
+    private fun ensureOutputForEditor() {
+        if (!foreground || !editorActive || soundFontLoading) return
         viewModelScope.launch {
             val started = withContext(Dispatchers.IO) {
-                audioLock.withLock { !foreground || engine.isReady || engine.start() }
+                audioLock.withLock {
+                    !foreground || !editorActive || engine.isReady || engine.start()
+                }
             }
-            if (!started && foreground) {
+            if (!started && foreground && editorActive) {
                 soundFontStatus = "Audio output unavailable"
                 show(engine.lastError ?: "Audio output unavailable")
             }
         }
     }
 
+    private fun pauseOutputIfInactive() {
+        viewModelScope.launch(Dispatchers.IO) {
+            audioLock.withLock { if (!foreground || !editorActive) engine.stop() }
+        }
+    }
+
+    fun resumeAudio() {
+        foreground = true
+        ensureOutputForEditor()
+    }
+
     fun suspendAudio() {
         foreground = false
-        viewModelScope.launch(Dispatchers.IO) {
-            audioLock.withLock { if (!foreground) engine.stop() }
-        }
+        pauseOutputIfInactive()
     }
 
     private fun documentName(uri: Uri): String? =
@@ -246,7 +329,23 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         }
 
     override fun onCleared() {
-        engine.close()
+        foreground = false
+        editorActive = false
+        // ViewModelScope is cancelled when the owner finishes. A final dirty
+        // snapshot can still be committed atomically after an in-flight save;
+        // neither disk serialization nor native worker join blocks main.
+        val finalSnapshot = working?.takeIf { !saved }
+        val finalStore = store
+        val finalStorageLock = storageLock
+        val finalEngine = engine
+        val finalAudioLock = audioLock
+        if (finalSnapshot != null) CoroutineScope(Dispatchers.IO).launch {
+            try { finalStorageLock.withLock { finalStore.save(finalSnapshot) } }
+            catch (_: Exception) { android.util.Log.w("MiniDAW", "Final local project save failed") }
+        }
+        CoroutineScope(Dispatchers.IO).launch {
+            finalAudioLock.withLock { finalEngine.close() }
+        }
         super.onCleared()
     }
 }

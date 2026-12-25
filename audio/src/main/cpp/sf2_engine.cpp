@@ -140,6 +140,17 @@ bool Sf2Engine::enqueue(Message m) noexcept {
     write_.store(w+1,std::memory_order_release);
     return true;
 }
+bool Sf2Engine::enqueueBatch(const Message* messages,unsigned count) noexcept {
+    if(!count)return true;
+    if(!messages)return false;
+    const unsigned w=write_.load(std::memory_order_relaxed);
+    const unsigned r=read_.load(std::memory_order_acquire);
+    if(count>Capacity-(w-r)) { overflow_.store(true,std::memory_order_release); return false; }
+    for(unsigned i=0;i<count;++i)messages_[(w+i)&(Capacity-1)]=messages[i];
+    // A same-deadline group is published as one queue update, preserving MIDI order.
+    write_.store(w+count,std::memory_order_release);
+    return true;
+}
 void Sf2Engine::selectProgram(int ch,int program) noexcept {
     const int bank=bankMsb_[ch]*128+bankLsb_[ch];
     // GM channel 10 uses percussion bank 128, and an explicit bank may request

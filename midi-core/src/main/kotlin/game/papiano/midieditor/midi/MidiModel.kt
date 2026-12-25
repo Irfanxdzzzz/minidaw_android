@@ -1,13 +1,14 @@
 package game.papiano.midieditor.midi
 
 import java.math.BigInteger
+import java.util.PriorityQueue
 
 /** Tick-domain SMF data. Channels are zero-based (0..15), status bytes are unsigned. */
 sealed interface MidiMessage {
     data class Channel(val status: Int, val data1: Int, val data2: Int = 0) : MidiMessage {
         init {
             require(status in 0x80..0xef && data1 in 0..127 && data2 in 0..127)
-            require((status and 0xf0) !in listOf(0xc0, 0xd0) || data2 == 0)
+            require(((status and 0xf0) != 0xc0 && (status and 0xf0) != 0xd0) || data2 == 0)
         }
         val command: Int get() = status and 0xf0
         val channel: Int get() = status and 15
@@ -27,7 +28,73 @@ data class MidiEvent(val tick: Long, val id: Long, val message: MidiMessage) {
 }
 data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>) {
     init { require(id >= 0) }
+    /** Reuse immutable source ordering/ID lookup when another track is edited. */
+    internal val orderedEvents: List<MidiEvent> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        if ((1 until events.size).any { events[it].tick < events[it - 1].tick }) events.sortedBy { it.tick } else events
+    }
+    internal val summary: TrackSummary by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        val ids = LongArray(events.size)
+        var end = 0L
+        var sorted = true
+        for ((i, e) in events.withIndex()) {
+            ids[i] = e.id
+            if (i > 0 && ids[i - 1] > e.id) sorted = false
+            end = maxOf(end, e.tick)
+        }
+        if (!sorted) ids.sort()
+        for (i in 1 until ids.size) require(ids[i] != ids[i - 1]) { "Duplicate MIDI event ID" }
+        TrackSummary(ids, ids.firstOrNull() ?: Long.MAX_VALUE, ids.lastOrNull() ?: -1L, end)
+    }
+    private val byId by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { events.associateBy { it.id } }
+    internal fun eventById(eventId: Long): MidiEvent? = byId[eventId]
+
+    internal val controlEvents: List<MidiEvent> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        orderedEvents.filter { e ->
+            val m = e.message as? MidiMessage.Channel
+            m != null && (m.command == 0xb0 || m.command == 0xc0 || m.command == 0xe0)
+        }
+    }
+    internal val metaEvents: List<MidiEvent> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        orderedEvents.filter { it.message is MidiMessage.Meta }
+    }
+    internal val noteBuckets: List<MidiNoteIndex.Bucket> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        MidiNoteIndex.buildBuckets(localNotes.notes)
+    }
+    private val localNotesById by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        localNotes.notes.associateBy { it.onEventId }
+    }
+    internal fun localNoteById(id: Long): MidiNote? = localNotesById[id]
+
+    /** Common conforming tracks can be paired independently and cached across project revisions. */
+    internal val localNotes: NoteAnalysis by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        val pending = arrayOfNulls<ArrayDeque<MidiEvent>>(16 * 128)
+        val result = ArrayList<MidiNote>()
+        val unmatched = ArrayList<TrackEvent>()
+        for (e in orderedEvents) {
+            val msg = e.message as? MidiMessage.Channel ?: continue
+            if (!msg.isNoteOn && !msg.isNoteOff) continue
+            val slot = msg.channel * 128 + msg.data1
+            if (msg.isNoteOn) {
+                val queue = pending[slot] ?: ArrayDeque<MidiEvent>().also { pending[slot] = it }
+                queue.addLast(e)
+            } else {
+                val queue = pending[slot]
+                val on = if (queue != null && queue.isNotEmpty()) queue.removeFirst() else null
+                if (on == null) unmatched.add(TrackEvent(id, e))
+                else {
+                    val m = on.message as MidiMessage.Channel
+                    result.add(MidiNote(id, on.id, e.id, m.channel, m.data1, on.tick, e.tick, m.data2))
+                }
+            }
+        }
+        pending.forEach { q -> q?.forEach { unmatched.add(TrackEvent(id, it)) } }
+        val order = compareBy<MidiNote> { it.startTick }.thenBy { it.onEventId }
+        val ordered = if ((1 until result.size).any { order.compare(result[it-1], result[it]) > 0 })
+            result.sortedWith(order) else result
+        NoteAnalysis(ordered, unmatched.sortedWith(compareBy<TrackEvent> { it.event.tick }.thenBy { it.event.id }))
+    }
 }
+internal data class TrackSummary(val ids: LongArray, val minId: Long, val maxId: Long, val endTick: Long)
 data class TrackEvent(val trackId: Long, val event: MidiEvent)
 
 data class MidiNote(
@@ -75,19 +142,86 @@ data class MidiProject(
         require(tracks.isNotEmpty() && tracks.size <= 65535)
         require(headerExtra.all { it in 0..255 })
         require(tracks.map { it.id }.toSet().size == tracks.size)
-        val ids = HashSet<Long>()
-        tracks.forEach { t -> t.events.forEach { require(ids.add(it.id)) { "Duplicate MIDI event ID" } } }
+        // Track summaries are cached on immutable tracks. Most imported tracks have disjoint
+        // event-ID ranges; check overlaps only, and fall back to a linear global set for dense
+        // interleaving. This retains public uniqueness validation without scanning all tracks on
+        // every single-track edit.
+        val ranges = tracks.map { it.summary }.filter { it.ids.isNotEmpty() }.sortedBy { it.minId }
+        val active = ArrayList<TrackSummary>()
+        var work = 0L
+        val total = ranges.sumOf { it.ids.size.toLong() }
+        var fallback = false
+        outer@ for (next in ranges) {
+            active.removeAll { it.maxId < next.minId }
+            for (prior in active) {
+                work += minOf(prior.ids.size, next.ids.size)
+                if (work > total * 2) { fallback = true; break@outer }
+                val smaller = if (prior.ids.size <= next.ids.size) prior.ids else next.ids
+                val larger = if (prior.ids.size <= next.ids.size) next.ids else prior.ids
+                require(smaller.none { larger.binarySearch(it) >= 0 }) { "Duplicate MIDI event ID" }
+            }
+            active.add(next)
+        }
+        if (fallback) {
+            val ids = HashSet<Long>()
+            ranges.forEach { r -> r.ids.forEach { require(ids.add(it)) { "Duplicate MIDI event ID" } } }
+        }
     }
-    val durationTicks: Long by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        tracks.maxOf { t -> t.events.maxOfOrNull { it.tick } ?: 0L }
+    private val tracksById by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { tracks.associateBy { it.id } }
+    internal fun eventById(trackId: Long, eventId: Long): MidiEvent? = tracksById[trackId]?.eventById(eventId)
+    internal val maxEventId: Long get() = tracks.maxOf { it.summary.maxId }
+    val durationTicks: Long by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { tracks.maxOf { it.summary.endTick } }
+    private fun mergedTimeline(selector: (MidiTrack)->List<MidiEvent>): List<TrackEvent> {
+        // K-way merge filtered or complete sorted immutable source tracks. Tie-breaking by
+        // track and in-track order preserves the original global source order exactly.
+        if (tracks.size == 1) return selector(tracks[0]).map { TrackEvent(tracks[0].id, it) }
+        data class Cursor(val trackIndex: Int, val events: List<MidiEvent>, var i: Int = 0)
+        val queue = PriorityQueue<Cursor> { a, b ->
+            val tick = a.events[a.i].tick.compareTo(b.events[b.i].tick)
+            if (tick != 0) tick else a.trackIndex.compareTo(b.trackIndex)
+        }
+        var count = 0
+        tracks.forEachIndexed { index, track ->
+            val selected = selector(track)
+            count += selected.size
+            if (selected.isNotEmpty()) queue.add(Cursor(index, selected))
+        }
+        val out = ArrayList<TrackEvent>(count)
+        while (queue.isNotEmpty()) {
+            val c = queue.remove()
+            out.add(TrackEvent(tracks[c.trackIndex].id, c.events[c.i++]))
+            if (c.i < c.events.size) queue.add(c)
+        }
+        return out
     }
-    private val sortedTimeline: List<TrackEvent> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        // Kotlin's stable sort preserves track order and same-tick in-track ordering.
-        tracks.flatMap { t -> t.events.map { TrackEvent(t.id, it) } }.sortedBy { it.event.tick }
+    private val sortedTimeline: List<TrackEvent> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        mergedTimeline { it.orderedEvents }
     }
+    private val metaTimeline by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { mergedTimeline { it.metaEvents } }
     fun timeline(): List<TrackEvent> = sortedTimeline
+    private val locallyPaired by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { tracks.all { it.localNotes.unmatched.isEmpty() } }
 
-    private val analysis: NoteAnalysis by lazy(LazyThreadSafetyMode.PUBLICATION) {
+    private val analysis: NoteAnalysis by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        // If every track is locally paired, global fallback never steals a note-off. Reuse
+        // unchanged track pairings on edits. Genuine cross-track/unpaired sources use the
+        // original source-ordered global algorithm below.
+        if (locallyPaired) {
+            if (tracks.size == 1) return@lazy tracks[0].localNotes
+            data class Cursor(val notes: List<MidiNote>, var i: Int = 0)
+            val order = compareBy<MidiNote> { it.startTick }.thenBy { it.onEventId }
+            val queue = PriorityQueue<Cursor> { a,b -> order.compare(a.notes[a.i],b.notes[b.i]) }
+            var count = 0
+            for(t in tracks){
+                val local=t.localNotes.notes
+                count+=local.size
+                if(local.isNotEmpty())queue.add(Cursor(local))
+            }
+            val notes=ArrayList<MidiNote>(count)
+            while(queue.isNotEmpty()){
+                val c=queue.remove();notes.add(c.notes[c.i++]);if(c.i<c.notes.size)queue.add(c)
+            }
+            return@lazy NoteAnalysis(notes, emptyList())
+        }
         // Dual queues preserve same-source pairing as well as legal cross-track note-offs,
         // and avoid quadratic removal for files with many repeated same-pitch onsets.
         val pendingSlot = HashMap<Int, ArrayDeque<TrackEvent>>()
@@ -133,11 +267,25 @@ data class MidiProject(
             unmatched.sortedWith(compareBy<TrackEvent> { it.event.tick }.thenBy { it.event.id }))
     }
     fun notes(): List<MidiNote> = analysis.notes
+    val noteIndex: MidiNoteIndex by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        if (!locallyPaired) MidiNoteIndex(notes())
+        else MidiNoteIndex(notes(), tracks.associate { it.id to it.localNotes.notes },
+            tracks.associate { it.id to it.noteBuckets }) { onsetId ->
+            val track = tracks.firstOrNull { t ->
+                val summary = t.summary
+                onsetId in summary.minId..summary.maxId && summary.ids.binarySearch(onsetId) >= 0
+            }
+            track?.localNoteById(onsetId)
+        }
+    }
+    val controlIndex: MidiControlIndex by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        MidiControlIndex(mergedTimeline { it.controlEvents })
+    }
     /** Unpaired events remain in the file; present them as warnings, never fabricate note ends. */
     fun unmatchedNoteEvents(): List<TrackEvent> = analysis.unmatched
 
     private val tempos by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        timeline().mapNotNull { e ->
+        metaTimeline.mapNotNull { e ->
             val m = e.event.message as? MidiMessage.Meta ?: return@mapNotNull null
             if (m.type != 0x51 || m.data.size != 3) return@mapNotNull null
             val v = (m.data[0] shl 16) or (m.data[1] shl 8) or m.data[2]
@@ -145,47 +293,21 @@ data class MidiProject(
         }
     }
     fun tempoEvents(): List<TempoEvent> = tempos
-    fun timeSignatureEvents(): List<TimeSignatureEvent> = timeline().mapNotNull { e ->
+    private val timeSignatures by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { metaTimeline.mapNotNull { e ->
         val m = e.event.message as? MidiMessage.Meta ?: return@mapNotNull null
         if (m.type != 0x58 || m.data.size != 4 || m.data[0] == 0) return@mapNotNull null
         TimeSignatureEvent(e.event.tick, m.data[0], m.data[1], m.data[2], m.data[3], e.trackId, e.event.id)
-    }
+    } }
+    fun timeSignatureEvents(): List<TimeSignatureEvent> = timeSignatures
     private val tempoMap by lazy(LazyThreadSafetyMode.PUBLICATION) { TempoMap(ppq, tempos) }
     fun bpmAt(tick: Long): Double = 60_000_000.0 / tempoMap.tempoAt(tick)
     fun microsAtTick(tick: Long): Long = tempoMap.microsAt(tick)
     fun tickAtMicros(micros: Long): Long = tempoMap.tickAt(micros)
 
+    fun channelStateAt(channel: Int, tick: Long): ChannelState = controlIndex.stateAt(channel, tick)
     fun channelStateAt(tick: Long): List<ChannelState> {
         require(tick >= 0)
-        val states = Array(16) { ChannelState(it) }
-        val controls = Array(16) { mutableMapOf<Int, Int>() }
-        for (e in timeline()) {
-            if (e.event.tick > tick) break
-            val m = e.event.message as? MidiMessage.Channel ?: continue
-            val s = states[m.channel]
-            states[m.channel] = when (m.command) {
-                0xb0 -> {
-                    if (m.data1 == 121) {
-                        controls[m.channel].keys.retainAll(setOf(0, 7, 10, 32))
-                        s.copy(sustain = 0, pitchBend = 8192)
-                    } else {
-                        controls[m.channel][m.data1] = m.data2
-                        when (m.data1) {
-                            0 -> s.copy(bankMsb = m.data2)
-                            32 -> s.copy(bankLsb = m.data2)
-                            7 -> s.copy(volume = m.data2)
-                            10 -> s.copy(pan = m.data2)
-                            64 -> s.copy(sustain = m.data2)
-                            else -> s
-                        }
-                    }
-                }
-                0xc0 -> s.copy(program = m.data1)
-                0xe0 -> s.copy(pitchBend = m.data1 or (m.data2 shl 7))
-                else -> s
-            }
-        }
-        return states.mapIndexed { i, s -> s.copy(controls = controls[i].toMap()) }
+        return List(16) { channelStateAt(it, tick) }
     }
 
     /**
@@ -314,8 +436,11 @@ internal fun midiText(s: String): List<Int> = s.toByteArray(Charsets.UTF_8).map 
 
 /** Exact fractional carry across tempo changes; no cumulative floating-point drift. */
 private class TempoMap(ppq: Int, events: List<TempoEvent>) {
-    private val division = BigInteger.valueOf(ppq.toLong())
-    private data class Segment(val tick: Long, val numerator: BigInteger, val tempo: Int)
+    private val divisionLong = ppq.toLong()
+    private val division = BigInteger.valueOf(divisionLong)
+    private data class Segment(val tick: Long, val numerator: BigInteger, val tempo: Int) {
+        val numeratorLong = if (numerator.bitLength() <= 63) numerator.toLong() else -1L
+    }
     private val segments = buildList {
         var s = Segment(0, BigInteger.ZERO, 500_000)
         add(s)
@@ -339,13 +464,32 @@ private class TempoMap(ppq: Int, events: List<TempoEvent>) {
     fun tempoAt(tick: Long): Int = segments[indexAtTick(tick)].tempo
     fun microsAt(tick: Long): Long {
         val s = segments[indexAtTick(tick)]
-        val result = (s.numerator + BigInteger.valueOf(tick - s.tick) *
+        val delta = tick - s.tick
+        if (s.numeratorLong >= 0 && delta <= (Long.MAX_VALUE - s.numeratorLong) / s.tempo) {
+            return (s.numeratorLong + delta * s.tempo) / divisionLong
+        }
+        val result = (s.numerator + BigInteger.valueOf(delta) *
             BigInteger.valueOf(s.tempo.toLong())) / division
         return result.min(BigInteger.valueOf(Long.MAX_VALUE)).toLong()
     }
     fun tickAt(micros: Long): Long {
         require(micros >= 0)
         // Greatest tick with its (floor-rounded) microsecond timestamp <= micros.
+        // Ordinary projects avoid BigInteger allocations at transport's frame cadence.
+        if (micros < Long.MAX_VALUE / divisionLong) {
+            val target = (micros + 1) * divisionLong - 1
+            var lo = 0
+            var hi = segments.lastIndex
+            while (lo < hi) {
+                val mid = lo + (hi - lo + 1) / 2
+                val n = segments[mid].numeratorLong
+                if (n >= 0 && n <= target) lo = mid else hi = mid - 1
+            }
+            val s = segments[lo]
+            val delta = (target - s.numeratorLong) / s.tempo
+            val next = segments.getOrNull(lo + 1)?.tick?.minus(1) ?: Long.MAX_VALUE
+            return s.tick + minOf(delta, next - s.tick)
+        }
         val target = (BigInteger.valueOf(micros) + BigInteger.ONE) * division - BigInteger.ONE
         var lo = 0
         var hi = segments.lastIndex

@@ -118,7 +118,7 @@ object MidiCodec {
             var previous = 0L
             var end = 0L
             var endMarkers = 0
-            for (e in track.events.sortedBy { it.tick }) {
+            for (e in track.orderedEvents) {
                 val m = e.message
                 if (m is MidiMessage.Meta && m.type == 0x2f) {
                     checkFormat(m.data.isEmpty(), "Illegal End of Track length")
@@ -186,7 +186,7 @@ object MidiCodec {
         }
     }
 
-    private fun oneData(status: Int): Boolean = (status and 0xf0) in listOf(0xc0, 0xd0)
+    private fun oneData(status: Int): Boolean = (status and 0xf0) == 0xc0 || (status and 0xf0) == 0xd0
     private fun checkFormat(condition: Boolean, reason: String) { if (!condition) fail(reason) }
     private fun fail(reason: String): Nothing = throw MidiFormatException(reason)
 
@@ -248,14 +248,11 @@ object MidiCodec {
         }
         fun delta(v: Long) {
             checkFormat(v in 0..MAX_DELTA, "MIDI delta too large; cannot export without changing source")
-            val groups = IntArray(4)
-            var x = v.toInt()
-            var n = 0
-            do {
-                groups[n++] = x and 127
-                x = x ushr 7
-            } while (x != 0)
-            for (i in n - 1 downTo 0) byte(groups[i] or (if (i == 0) 0 else 128))
+            val x = v.toInt()
+            if (x >= 0x200000) byte(((x ushr 21) and 127) or 128)
+            if (x >= 0x4000) byte(((x ushr 14) and 127) or 128)
+            if (x >= 0x80) byte(((x ushr 7) and 127) or 128)
+            byte(x and 127)
         }
         fun bytes(): ByteArray = out.toByteArray()
     }

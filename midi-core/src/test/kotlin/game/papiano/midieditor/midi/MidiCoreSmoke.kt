@@ -28,7 +28,11 @@ object MidiCoreSmoke {
             "Detached multi-track frame paste + undo/redo" to ::frameClipboard,
             "Frame snap preserves duration and automation" to ::frameSnap,
             "Invalid frame edits reject atomically" to ::frameInvalid,
-            "Cross-track release frame paste" to ::frameCrossTrack
+            "Cross-track release frame paste" to ::frameCrossTrack,
+            "Indexed exact viewport and bounded previews" to MidiIndexSmoke::viewport,
+            "Indexed source-order controls and exact tempo" to MidiIndexSmoke::controlAndTempo,
+            "True sustain-hold and point editing" to MidiIndexSmoke::sustainEdits,
+            "Atomic batched recording and event-ID validation" to MidiIndexSmoke::recordingBatch
         )
         checks.forEach { (name, test) -> test(); println("PASS: $name") }
         println("${checks.size} MIDI core smoke groups passed")

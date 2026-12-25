@@ -15,6 +15,7 @@ public:
     Sf2Engine(const Sf2Engine&) = delete;
     Sf2Engine& operator=(const Sf2Engine&) = delete;
     bool enqueue(Message message) noexcept;
+    bool enqueueBatch(const Message* messages,unsigned count) noexcept;
     void render(int16_t* interleaved, int frames) noexcept;
     // Only when output is completely stopped.
     void resetStopped() noexcept;

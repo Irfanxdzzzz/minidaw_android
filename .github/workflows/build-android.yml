@@ -43,7 +43,7 @@ jobs:
           g++ -std=c++17 -O2 -Wall -Wextra -pedantic -Iaudio/src/main/cpp audio/src/main/cpp/sf2_engine.cpp audio/src/test/cpp/sf2_engine_test.cpp -o "$RUNNER_TEMP/minidaw-sf2-test"
           "$RUNNER_TEMP/minidaw-sf2-test" audio/src/main/assets/soundfonts/TimGM6mb.sf2
 
-      - name: Unit tests and Android debug APK
+      - name: Unit tests and Android debug / performance APKs
         run: >
           bash ./gradlew --no-daemon --console=plain --max-workers=3
           :midi-core:check
@@ -53,11 +53,12 @@ jobs:
           :app:assembleDebugAndroidTest
           :editor:assembleDebugAndroidTest
           :app:assembleDebug
+          :app:assemblePerformance
 
-      - name: Calculate APK checksum
+      - name: Calculate APK checksums
         run: |
-          cd app/build/outputs/apk/debug
-          sha256sum app-debug.apk > app-debug.apk.sha256
+          (cd app/build/outputs/apk/debug && sha256sum app-debug.apk > app-debug.apk.sha256)
+          (cd app/build/outputs/apk/performance && sha256sum app-performance.apk > app-performance.apk.sha256)
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v6
@@ -66,6 +67,16 @@ jobs:
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             app/build/outputs/apk/debug/app-debug.apk.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload release-like performance test APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: MiniDAW-performance-${{ github.run_number }}
+          path: |
+            app/build/outputs/apk/performance/app-performance.apk
+            app/build/outputs/apk/performance/app-performance.apk.sha256
           if-no-files-found: error
           retention-days: 7
 

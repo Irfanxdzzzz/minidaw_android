@@ -185,8 +185,11 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
             )
         } else {
             key(current.id) {
+                // Activity recreation retrieves the last working snapshot, while
+                // ordinary note edits never republish this screen/navigation state.
+                val initialProject = checkNotNull(model.editorSnapshot())
                 EditorScreen(
-                    project = current.project,
+                    project = initialProject,
                     onProjectChange = model::update,
                     onHome = model::home,
                     onExport = { model.prepareExport()?.let(exportMidi::launch) },

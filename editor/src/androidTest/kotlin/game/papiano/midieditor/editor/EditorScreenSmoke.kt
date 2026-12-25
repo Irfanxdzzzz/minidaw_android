@@ -62,6 +62,7 @@ class EditorScreenSmoke {
             tools("Edit notes")
             rule.onNodeWithText("Notes • exact values").assertExists()
             rule.onNodeWithText("Add note").performClick()
+            rule.waitUntil(10_000){state.notes().size==1}
             rule.runOnIdle{
                 val note=state.notes().single()
                 assertEquals(60,note.key)
@@ -71,6 +72,7 @@ class EditorScreenSmoke {
             rule.onNodeWithContentDescription("Back to arrangement").performClick()
             rule.onNodeWithContentDescription("MIDI arrangement.",substring=true).assertExists()
             project("Export MIDI")
+            rule.waitUntil(10_000){exported}
             rule.runOnIdle{assertTrue(exported)}
         } finally { engine.close() }
     }
@@ -96,7 +98,7 @@ class EditorScreenSmoke {
             val roll=rule.onNodeWithContentDescription(rollDescription)
             roll.assertExists()
             val x=with(rule.density){39.dp.toPx()}+safeLeft
-            val y=with(rule.density){26.dp.toPx()}+safeTop
+            val y=with(rule.density){26.dp.toPx()}
             roll.performTouchInput {
                 down(Offset(x,y))
                 advanceEventTime(650)
@@ -104,10 +106,13 @@ class EditorScreenSmoke {
                 up()
             }
             rule.onNodeWithContentDescription("Copy").performClick()
+            rule.waitUntil(10_000){rule.onAllNodesWithText("notes copied",substring=true).fetchSemanticsNodes().isNotEmpty()}
             tools("Delete selection")
+            rule.waitUntil(10_000){state.notes().isEmpty()}
             rule.runOnIdle { assertTrue(state.notes().isEmpty()) }
             roll.performTouchInput { longClick(center) }
             rule.onNodeWithContentDescription("Paste").performClick()
+            rule.waitUntil(10_000){state.notes().size==1}
             rule.runOnIdle {
                 val note=state.notes().single()
                 assertEquals(87,note.velocity)
@@ -115,9 +120,9 @@ class EditorScreenSmoke {
                 assertEquals(240L,note.endTick-note.startTick)
             }
             project("Undo")
-            rule.runOnIdle { assertTrue(state.notes().isEmpty()) }
+            rule.waitUntil(10_000){state.notes().isEmpty()}
             project("Redo")
-            rule.runOnIdle { assertEquals(1,state.notes().size) }
+            rule.waitUntil(10_000){state.notes().size==1}
         } finally {engine.close()}
     }
 
@@ -141,6 +146,7 @@ class EditorScreenSmoke {
             tools("Sustain")
             rule.onNodeWithContentDescription("Sustain options").performClick()
             rule.onNodeWithText("Pedal on at cursor").performClick()
+            rule.waitUntil(10_000){state.channelStateAt(0)[0].sustain==127}
             rule.runOnIdle {
                 assertEquals(127,state.channelStateAt(0)[0].sustain)
                 assertTrue(state.timeline().any {
@@ -150,7 +156,29 @@ class EditorScreenSmoke {
             }
             rule.onNodeWithContentDescription("Sustain options").performClick()
             rule.onNodeWithText("Pedal off at cursor").performClick()
+            rule.waitUntil(10_000){state.channelStateAt(0)[0].sustain==0}
             rule.runOnIdle { assertEquals(0,state.channelStateAt(0)[0].sustain) }
         } finally {engine.close()}
+    }
+
+    @Test fun independentDrawerSwipesAndTopClose(){
+        val engine=SoundFontEngine(InstrumentationRegistry.getInstrumentation().targetContext)
+        try{
+            rule.setContent{MaterialTheme(colorScheme=palette){EditorScreen(MidiProject.blank("Gestures"),{},{},{},engine,{})}}
+            openRollFromContext()
+            rule.onNodeWithContentDescription("Swipe up to show velocity lane").performTouchInput{
+                down(center);moveTo(center+Offset(0f,-80f));up()
+            }
+            rule.onNodeWithContentDescription("Velocity lane.",substring=true).assertExists()
+            rule.onNodeWithContentDescription("Swipe up to show piano keyboard").performTouchInput{
+                down(center);moveTo(center+Offset(0f,-95f));up()
+            }
+            rule.onNodeWithContentDescription("Live piano keyboard.",substring=true).assertExists()
+            rule.onNodeWithContentDescription("Velocity lane.",substring=true).assertExists()
+            rule.onNodeWithContentDescription("Swipe down to close piano roll").performTouchInput{
+                down(center);moveTo(center+Offset(0f,95f));up()
+            }
+            rule.onNodeWithContentDescription("MIDI arrangement.",substring=true).assertExists()
+        }finally{engine.close()}
     }
 }

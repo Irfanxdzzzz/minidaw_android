@@ -2,6 +2,11 @@ package game.papiano.midieditor.midi
 
 import kotlin.math.roundToInt
 
+data class NewMidiNote(val trackId: Long, val channel: Int, val key: Int,
+    val startTick: Long, val endTick: Long, val velocity: Int)
+data class RecordedControl(val trackId: Long, val channel: Int, val tick: Long,
+    val controller: Int, val value: Int)
+
 /**
  * Local project editing. Each gesture commits one immutable snapshot, so undo/redo is atomic.
  * Keep a single editor on the UI thread; consumers can safely read committed snapshots.
@@ -12,7 +17,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         private set
     private val past = ArrayDeque<MidiProject>()
     private val future = ArrayDeque<MidiProject>()
-    private var nextEventId = initial.tracks.flatMap { it.events }.maxOfOrNull { it.id }?.let(::nextId) ?: 0L
+    private var nextEventId = nextId(initial.maxEventId)
     private var nextTrackId = nextId(initial.tracks.maxOf { it.id })
     val canUndo: Boolean get() = past.isNotEmpty()
     val canRedo: Boolean get() = future.isNotEmpty()
@@ -31,7 +36,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         val next = transform(previous)
         if (next == previous) return
         // Honor fresh IDs supplied by explicit public transactions; never reuse an ID after undo.
-        val maxEvent = next.tracks.maxOf { t -> t.events.maxOfOrNull { it.id } ?: -1 }
+        val maxEvent = next.maxEventId
         if (maxEvent >= nextEventId) nextEventId = nextId(maxEvent)
         val maxTrack = next.tracks.maxOf { it.id }
         if (maxTrack >= nextTrackId) nextTrackId = nextId(maxTrack)
@@ -88,11 +93,73 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         return result
     }
 
+    /** Batch a live take in one immutable edit. Timing and velocity are never quantized. */
+    fun insertNoteBatch(notes: List<NewMidiNote>): List<MidiNote> = commitRecording(notes, emptyList())
+
+    /**
+     * Record note pairs and channel-wide CC changes in one transaction. A newly recorded
+     * controller replaces only the same channel/controller/tick (latest value at that tick);
+     * all distinct timestamps, other controllers, tracks and source meta remain untouched.
+     */
+    fun commitRecording(notes: List<NewMidiNote>, controls: List<RecordedControl>): List<MidiNote> {
+        if (notes.isEmpty() && controls.isEmpty()) return emptyList()
+        val trackOrder = project.tracks.mapIndexed { i, t -> t.id to i }.toMap()
+        notes.forEach { n ->
+            require(n.trackId in trackOrder && n.endTick > n.startTick)
+            checkNote(n.channel, n.key, n.startTick, n.endTick, n.velocity)
+        }
+        data class Key(val channel: Int, val controller: Int, val tick: Long)
+        data class At(val channel: Int, val tick: Long)
+        val controlByKey = LinkedHashMap<Key, RecordedControl>()
+        controls.forEach { c ->
+            require(c.trackId in trackOrder && c.channel in 0..15 && c.tick >= 0 &&
+                c.controller in 0..127 && c.value in 0..127)
+            controlByKey[Key(c.channel, c.controller, c.tick)] = c
+        }
+        require(project.tracks.sumOf { it.events.size.toLong() } + notes.size.toLong() * 2 + controlByKey.size <= MidiCodec.MAX_EVENTS) {
+            "Recording exceeds the MIDI event limit"
+        }
+        val requestedAt = controlByKey.keys.mapTo(HashSet()) { At(it.channel, it.tick) }
+        val firstAt = HashMap<At, Int>()
+        // One pass through source events for all controller boundaries.
+        project.tracks.forEachIndexed { index, t ->
+            for (e in t.events) {
+                val m = e.message as? MidiMessage.Channel ?: continue
+                val at = At(m.channel, e.tick)
+                if (at in requestedAt) firstAt.putIfAbsent(at, index)
+            }
+        }
+        for (n in notes) for (tick in listOf(n.startTick, n.endTick)) {
+            val at = At(n.channel, tick)
+            if (at in requestedAt) firstAt.merge(at, trackOrder.getValue(n.trackId)) { a, b -> minOf(a, b) }
+        }
+        val additions = HashMap<Long, MutableList<MidiEvent>>()
+        controlByKey.forEach { (k, c) ->
+            val row = minOf(trackOrder.getValue(c.trackId), firstAt[At(k.channel, k.tick)] ?: Int.MAX_VALUE)
+            additions.getOrPut(project.tracks[row].id) { ArrayList() }
+                .add(channelEvent(c.tick, 0xb0, c.channel, c.controller, c.value))
+        }
+        val copies = notes.map { n ->
+            val pair = noteEvents(n.channel, n.key, n.startTick, n.endTick, n.velocity)
+            additions.getOrPut(n.trackId) { ArrayList() }.addAll(pair)
+            MidiNote(n.trackId, pair[0].id, pair[1].id, n.channel, n.key, n.startTick, n.endTick, n.velocity)
+        }
+        transact { p -> p.copy(tracks = p.tracks.map { t ->
+            val merged = additions[t.id]
+            val base = if (controlByKey.isEmpty()) t.events else t.events.filterNot { e ->
+                val m = e.message as? MidiMessage.Channel
+                m != null && m.command == 0xb0 && Key(m.channel, m.data1, e.tick) in controlByKey
+            }
+            if (merged == null && base.size == t.events.size) t
+            else t.copy(events = mergeNewNotes(base, merged.orEmpty()))
+        }) }
+        return copies
+    }
+
     /** Validate stale/foreign selections before touching the project. */
     private fun currentNotes(selection: List<MidiNote>): List<MidiNote> {
-        val current = project.notes().associateBy { it.onEventId }
         return selection.distinctBy { it.onEventId }.map { note ->
-            require(current[note.onEventId] == note) { "MIDI note changed; reselect it before editing" }
+            require(project.noteIndex.byId(note.onEventId) == note) { "MIDI note changed; reselect it before editing" }
             note
         }
     }
@@ -108,8 +175,8 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
     private fun editNotesInternal(notes: List<MidiNote>, verifyPairs: Boolean, transform: (MidiNote) -> MidiNote) {
         val selection = currentNotes(notes)
         if (selection.isEmpty()) return
-        val events = project.tracks.flatMap { it.events }.associateBy { it.id }
         val replacements = HashMap<Long, MidiEvent>()
+        val affectedTracks = HashSet<Long>()
         val intended = HashMap<Long, MidiNote>()
         for (old in selection) {
             val n = transform(old)
@@ -120,7 +187,8 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
             checkNote(n.channel, n.key, n.startTick, n.endTick, n.velocity)
             if (n == old) continue
             intended[n.onEventId] = n
-            val originalOff = events.getValue(old.offEventId).message as MidiMessage.Channel
+            affectedTracks.add(n.trackId); affectedTracks.add(n.offTrackId)
+            val originalOff = requireNotNull(project.eventById(old.offTrackId,old.offEventId)).message as MidiMessage.Channel
             replacements[n.onEventId] = MidiEvent(n.startTick, n.onEventId,
                 MidiMessage.Channel(0x90 or n.channel, n.key, n.velocity))
             replacements[n.offEventId] = MidiEvent(n.endTick, n.offEventId,
@@ -129,8 +197,8 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         if (replacements.isEmpty()) return
         transact { p ->
             val candidate = p.copy(tracks = p.tracks.map { t ->
-                val changed = t.events.filter { it.id in replacements }
-                if (changed.isEmpty()) t else {
+                if (t.id !in affectedTracks) t else {
+                    val changed = t.events.filter { it.id in replacements }
                     // Retain exact source ordering for velocity-only changes or same-tick edits.
                     val stationary = t.events.mapNotNull { e ->
                         val r = replacements[e.id] ?: return@mapNotNull e
@@ -146,9 +214,9 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
     }
 
     private fun selectedNotes(selectedIds: Set<Long>): List<MidiNote> {
-        val notes = project.notes().filter { it.onEventId in selectedIds }
-        require(notes.size == selectedIds.size) { "Selection changed; select notes again" }
-        return notes
+        return selectedIds.map { id ->
+            requireNotNull(project.noteIndex.byId(id)) { "Selection changed; select notes again" }
+        }.sortedWith(compareBy<MidiNote> { it.startTick }.thenBy { it.onEventId })
     }
 
     /** Quantize selected note onsets only; durations, channels, release encoding and CC stay intact. */
@@ -174,10 +242,16 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
 
     fun deleteNote(note: MidiNote) = deleteNotes(listOf(note))
     fun deleteNotes(notes: List<MidiNote>) {
-        val ids = currentNotes(notes).flatMap { listOf(it.onEventId, it.offEventId) }.toSet()
-        if (ids.isEmpty()) return
+        val selected = currentNotes(notes)
+        if (selected.isEmpty()) return
+        val ids = HashMap<Long, MutableSet<Long>>()
+        for (n in selected) {
+            ids.getOrPut(n.trackId) { HashSet() }.add(n.onEventId)
+            ids.getOrPut(n.offTrackId) { HashSet() }.add(n.offEventId)
+        }
         transact { p -> p.copy(tracks = p.tracks.map { t ->
-            if (t.events.none { it.id in ids }) t else t.copy(events = t.events.filterNot { it.id in ids })
+            val events = ids[t.id]
+            if (events == null) t else t.copy(events = t.events.filterNot { it.id in events })
         }) }
     }
     fun deleteEvents(trackId: Long, ids: Set<Long>) {
@@ -268,30 +342,46 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
      */
     private fun mergeNewNotes(existing: List<MidiEvent>, additions: List<MidiEvent>): List<MidiEvent> {
         if (additions.isEmpty()) return existing
-        val oldGroups = existing.groupBy { it.tick }
-        val newGroups = additions.groupBy { it.tick }
+        val old = if ((1 until existing.size).any { existing[it].tick < existing[it - 1].tick })
+            existing.sortedBy { it.tick } else existing
+        val incoming = additions.sortedBy { it.tick }
         val result = ArrayList<MidiEvent>(existing.size + additions.size)
-        val ticks = (oldGroups.keys + newGroups.keys).sorted()
-        for (tick in ticks) {
-            val old = oldGroups[tick].orEmpty().toMutableList()
-            val incoming = newGroups[tick].orEmpty()
+        var i = 0
+        var j = 0
+        while (i < old.size || j < incoming.size) {
+            val nextOld = old.getOrNull(i)
+            val nextNew = incoming.getOrNull(j)
+            // Fast linear append of untouched events; only allocate groups on edited ticks.
+            if (nextNew == null || (nextOld != null && nextOld.tick < nextNew.tick)) {
+                result.add(old[i++]); continue
+            }
+            val tick = nextNew.tick
+            val same = ArrayList<MidiEvent>()
+            while (i < old.size && old[i].tick == tick) same.add(old[i++])
             val freshOns = mutableSetOf<Int>()
-            for (e in incoming) {
+            while (j < incoming.size && incoming[j].tick == tick) {
+                val e = incoming[j++]
                 val m = e.message as? MidiMessage.Channel
-                if (m == null) { old.add(e); continue }
+                if (m == null) { same.add(e); continue }
                 val key = m.channel * 128 + m.data1
-                if (m.isNoteOff && key !in freshOns) {
-                    val index = old.indexOfFirst { prior ->
+                if (m.command == 0xb0) {
+                    val index = same.indexOfFirst { prior ->
+                        val q = prior.message as? MidiMessage.Channel
+                        q != null && q.channel == m.channel && (q.isNoteOn || q.isNoteOff)
+                    }
+                    if (index >= 0) same.add(index, e) else same.add(e)
+                } else if (m.isNoteOff && key !in freshOns) {
+                    val index = same.indexOfFirst { prior ->
                         val q = prior.message as? MidiMessage.Channel
                         q != null && q.isNoteOn && q.channel == m.channel && q.data1 == m.data1
                     }
-                    if (index >= 0) old.add(index, e) else old.add(e)
+                    if (index >= 0) same.add(index, e) else same.add(e)
                 } else {
-                    old.add(e)
+                    same.add(e)
                     if (m.isNoteOn) freshOns.add(key)
                 }
             }
-            result.addAll(old)
+            result.addAll(same)
         }
         return result
     }
@@ -316,6 +406,117 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
             if (i >= 0) events.add(i, event) else events.add(event)
         }
         replaceTrack(t.copy(events = events))
+    }
+
+    /** Move one exact raw controller point. A different occupied tick is never overwritten. */
+    fun moveControlPoint(trackId: Long, eventId: Long, newTick: Long, value: Int) {
+        require(newTick >= 0 && value in 0..127)
+        val t = track(trackId)
+        val event = requireNotNull(t.eventById(eventId)) { "Controller point disappeared" }
+        val m = event.message as? MidiMessage.Channel ?: throw IllegalArgumentException("Not a controller point")
+        require(m.command == 0xb0) { "Not a controller point" }
+        if (newTick != event.tick) require(project.controlIndex.query(m.channel, m.data1, newTick, newTick).isEmpty()) {
+            "Another controller point occupies that tick"
+        }
+        val replacement = event.copy(tick = newTick, message = m.copy(data2 = value))
+        val events = if (newTick == event.tick) t.events.map { if (it.id == eventId) replacement else it }
+            else mergeNewNotes(t.events.filterNot { it.id == eventId }, listOf(replacement))
+        replaceTrack(t.copy(events = events))
+    }
+
+    fun deleteControlPoint(trackId: Long, eventId: Long) {
+        val e = requireNotNull(track(trackId).eventById(eventId)) { "Controller point disappeared" }
+        require((e.message as? MidiMessage.Channel)?.command == 0xb0) { "Not a controller point" }
+        deleteEvents(trackId, setOf(eventId))
+    }
+
+    /** Create a fresh, explicit pedal-down/up pair without rewriting adjacent half-pedal data. */
+    fun insertSustainSpan(trackId: Long, channel: Int, startTick: Long, endTick: Long,
+        onValue: Int = 127, offValue: Int = 0) {
+        require(channel in 0..15 && startTick >= 0 && endTick > startTick)
+        require(onValue in 64..127 && offValue in 0..63)
+        track(trackId)
+        val index = project.controlIndex
+        require(index.valueAt(channel, 64, startTick) < 64 &&
+            index.query(channel, 64, startTick, endTick).isEmpty() &&
+            index.query(channel, 121, startTick, endTick).isEmpty()) {
+            "Sustain span overlaps existing pedal points; edit those points instead"
+        }
+        commitRecording(emptyList(), listOf(RecordedControl(trackId, channel, startTick, 64, onValue),
+            RecordedControl(trackId, channel, endTick, 64, offValue)))
+    }
+
+    private fun verifiedHold(hold: SustainHold): SustainHold {
+        val actualEnd = hold.actualEndTick
+        val queryEnd = actualEnd ?: maxOf(project.durationTicks, checkedAdd(hold.actualStartTick, 1))
+        val current = project.controlIndex.sustainHolds(hold.channel, hold.actualStartTick, queryEnd)
+            .firstOrNull { it.startEvent == hold.startEvent }
+        require(current != null && current.endEvent == hold.endEvent && current.points == hold.points) {
+            "Sustain span changed; select it again"
+        }
+        return current
+    }
+
+    /**
+     * Move a whole closed hold (including its held-value variations) or resize its boundaries.
+     * A reset-controller release cannot be moved, and neighboring CC64/reset points are protected.
+     */
+    fun moveSustainHold(hold: SustainHold, newStartTick: Long, newEndTick: Long) {
+        require(newStartTick >= 0 && newEndTick > newStartTick)
+        val h = verifiedHold(hold)
+        val end = requireNotNull(h.endEvent) { "Add a release point before moving an open sustain span" }
+        val release = end.event.message as MidiMessage.Channel
+        require(release.data1 == 64) { "This hold ends at Reset All Controllers; edit only its exact pedal points" }
+        val oldStart = h.actualStartTick
+        val oldEnd = end.event.tick
+        val sameLength = newEndTick - newStartTick == oldEnd - oldStart
+        val selected = (h.points + end).associateBy { it.event.id }
+        val changes = HashMap<Long, Long>()
+        h.points.forEachIndexed { i, point ->
+            val tick = when {
+                i == 0 -> newStartTick
+                sameLength -> checkedAdd(newStartTick, point.event.tick - oldStart)
+                else -> point.event.tick
+            }
+            require(tick in newStartTick until newEndTick) { "Resize would cross a held-value change" }
+            changes[point.event.id] = tick
+        }
+        changes[end.event.id] = newEndTick
+        val from = minOf(newStartTick, oldStart)
+        val to = maxOf(newEndTick, oldEnd)
+        val index = project.controlIndex
+        val neighbors = index.query(h.channel, 64, from, to) + index.query(h.channel, 121, from, to)
+        require(neighbors.none { it.event.id !in selected && it.event.tick in newStartTick..newEndTick }) {
+            "Sustain span overlaps another pedal point"
+        }
+        // Preserve carry-in semantics when shifting the block into an existing held interval.
+        require(index.sustainHolds(h.channel, newStartTick, newEndTick).none { it.startEvent.event.id != h.startEvent.event.id }) {
+            "Sustain span overlaps another hold"
+        }
+        transact { p -> p.copy(tracks = p.tracks.map { t ->
+            if (selected.values.none { it.trackId == t.id }) t else {
+                val moved = t.events.mapNotNull { e -> changes[e.id]?.takeIf { it != e.tick }?.let { e.copy(tick = it) } }
+                val movedIds = moved.mapTo(HashSet()) { it.id }
+                t.copy(events = mergeNewNotes(t.events.filterNot { it.id in movedIds }, moved))
+            }
+        }) }
+    }
+
+    /** Remove held CC64 points; remove release only if it is redundant with preceding level. */
+    fun deleteSustainHold(hold: SustainHold) {
+        val h = verifiedHold(hold)
+        val ids = h.points.mapTo(HashSet()) { it.event.id }
+        val end = h.endEvent
+        if (end != null) {
+            val m = end.event.message as MidiMessage.Channel
+            val prior = if (h.actualStartTick == 0L) 0 else project.controlIndex.valueAt(h.channel, 64, h.actualStartTick - 1)
+            val sameTickNeighbors = project.controlIndex.query(h.channel, 64, h.actualStartTick, h.actualStartTick)
+                .any { it.event.id !in ids }
+            if (m.data1 == 64 && m.data2 == prior && !sameTickNeighbors) ids.add(end.event.id)
+        }
+        transact { p -> p.copy(tracks = p.tracks.map { t ->
+            if (t.events.none { it.id in ids }) t else t.copy(events = t.events.filterNot { it.id in ids })
+        }) }
     }
 
     /**

@@ -28,8 +28,9 @@ internal data class RollGeometry(
 }
 internal fun snapTo(tick: Long, grid: Long): Long =
     if (grid <= 0L) tick.coerceAtLeast(0L) else ((tick.coerceAtLeast(0L).toDouble()/grid).roundToLong()*grid)
-internal fun midiKeyName(key: Int) = listOf("C","C♯","D","D♯","E","F","F♯","G","G♯","A","A♯","B")[key.coerceIn(0,127)%12] + (key/12-1)
-internal fun isBlack(key: Int) = key.mod(12) in setOf(1,3,6,8,10)
+private val keyNames=Array(128){key->arrayOf("C","C♯","D","D♯","E","F","F♯","G","G♯","A","A♯","B")[key%12]+(key/12-1)}
+internal fun midiKeyName(key:Int)=keyNames[key.coerceIn(0,127)]
+internal fun isBlack(key:Int)=when(key.mod(12)){1,3,6,8,10->true;else->false}
 
 internal val gmInstruments = listOf(
     "Acoustic Grand Piano","Bright Acoustic Piano","Electric Grand Piano","Honky-tonk Piano","Electric Piano 1","Electric Piano 2","Harpsichord","Clavinet",
@@ -49,3 +50,45 @@ internal val gmInstruments = listOf(
     "Tinkle Bell","Agogo","Steel Drums","Woodblock","Taiko Drum","Melodic Tom","Synth Drum","Reverse Cymbal",
     "Guitar Fret Noise","Breath Noise","Seashore","Bird Tweet","Telephone Ring","Helicopter","Applause","Gunshot"
 )
+
+/** Fractional viewport lives in draw state, so pan and pinch are continuous, not quarter jumps. */
+internal data class RollViewport(
+    val left:Double,val span:Double,val top:Double,val pitches:Double
+){
+    fun clamped(ppq:Int,duration:Long):RollViewport{
+        val extent=maxOf(ppq*4096.0,duration.toDouble()+ppq*16.0)
+        val time=span.coerceIn((ppq/2.0).coerceAtLeast(1.0),extent)
+        val pitch=pitches.coerceIn(8.0,128.0)
+        return RollViewport(left.coerceIn(0.0,(extent-time).coerceAtLeast(0.0)),
+            time,top.coerceIn(pitch-1.0,127.0),pitch)
+    }
+    fun transform(previousX:Double,previousY:Double,currentX:Double,currentY:Double,
+                  zoomX:Double,zoomY:Double,ppq:Int,duration:Long):RollViewport {
+        val extent=maxOf(ppq*4096.0,duration.toDouble()+ppq*16.0)
+        val newSpan=(span/zoomX.coerceIn(.25,4.0)).coerceIn((ppq/2.0).coerceAtLeast(1.0),extent)
+        val newPitches=(pitches/zoomY.coerceIn(.25,4.0)).coerceIn(8.0,128.0)
+        // Time increases right. Pitch decreases downward. Preserve both coordinates beneath
+        // the centroid, including centroid translation (two-finger pan).
+        val tick=left+previousX*span
+        val pitch=top-previousY*pitches
+        return RollViewport(tick-currentX*newSpan,newSpan,pitch+currentY*newPitches,newPitches)
+            .clamped(ppq,duration)
+    }
+    val startTick:Long get()=kotlin.math.floor(left).toLong().coerceAtLeast(0)
+    val endTick:Long get()=kotlin.math.ceil(left+span).toLong().coerceAtLeast(startTick)
+    val lowKey:Int get()=(kotlin.math.floor(top-pitches).toInt()+1).coerceIn(0,127)
+    val highKey:Int get()=kotlin.math.ceil(top).toInt().coerceIn(0,127)
+}
+
+/** Never draw sub-pixel grids/labels at very distant zoom. The step remains beat/subdivision aligned. */
+internal fun adaptiveGridStep(ppq:Int,grid:Long,span:Double,width:Float,minSpacing:Float):Long {
+    val needed=kotlin.math.ceil(span*minSpacing.coerceAtLeast(1f)/width.coerceAtLeast(1f)).toLong().coerceAtLeast(1)
+    val quarter=ppq.toLong().coerceAtLeast(1)
+    var step=(if(grid>0)grid else quarter/4).coerceAtLeast(1)
+    while(step<needed&&step<quarter)step=(step*2).coerceAtMost(quarter)
+    if(step<needed){
+        step=quarter
+        while(step<needed&&step<Long.MAX_VALUE/2)step*=2
+    }
+    return step
+}

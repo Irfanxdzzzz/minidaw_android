@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Shell profiling is useful only on an explicitly ADB-authorized test device. -->
+        <profileable android:shell="true" />
+    </application>
+</manifest>
