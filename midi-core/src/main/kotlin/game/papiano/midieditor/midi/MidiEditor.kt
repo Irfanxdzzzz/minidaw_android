@@ -102,11 +102,15 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         editNotes(listOf(note)) { it.copy(startTick = startTick, endTick = endTick,
             key = key, velocity = velocity, channel = channel) }
     }
-    fun editNotes(notes: List<MidiNote>, transform: (MidiNote) -> MidiNote) {
+    fun editNotes(notes: List<MidiNote>, transform: (MidiNote) -> MidiNote) =
+        editNotesInternal(notes, verifyPairs = false, transform)
+
+    private fun editNotesInternal(notes: List<MidiNote>, verifyPairs: Boolean, transform: (MidiNote) -> MidiNote) {
         val selection = currentNotes(notes)
         if (selection.isEmpty()) return
         val events = project.tracks.flatMap { it.events }.associateBy { it.id }
         val replacements = HashMap<Long, MidiEvent>()
+        val intended = HashMap<Long, MidiNote>()
         for (old in selection) {
             val n = transform(old)
             require(n.trackId == old.trackId && n.offTrackId == old.offTrackId &&
@@ -115,6 +119,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
             }
             checkNote(n.channel, n.key, n.startTick, n.endTick, n.velocity)
             if (n == old) continue
+            intended[n.onEventId] = n
             val originalOff = events.getValue(old.offEventId).message as MidiMessage.Channel
             replacements[n.onEventId] = MidiEvent(n.startTick, n.onEventId,
                 MidiMessage.Channel(0x90 or n.channel, n.key, n.velocity))
@@ -123,7 +128,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         }
         if (replacements.isEmpty()) return
         transact { p ->
-            p.copy(tracks = p.tracks.map { t ->
+            val candidate = p.copy(tracks = p.tracks.map { t ->
                 val changed = t.events.filter { it.id in replacements }
                 if (changed.isEmpty()) t else {
                     // Retain exact source ordering for velocity-only changes or same-tick edits.
@@ -135,6 +140,35 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
                     t.copy(events = mergeNewNotes(stationary, moved))
                 }
             })
+            if (verifyPairs) verifyNotePairs(candidate, p.notes().map { intended[it.onEventId] ?: it })
+            candidate
+        }
+    }
+
+    private fun selectedNotes(selectedIds: Set<Long>): List<MidiNote> {
+        val notes = project.notes().filter { it.onEventId in selectedIds }
+        require(notes.size == selectedIds.size) { "Selection changed; select notes again" }
+        return notes
+    }
+
+    /** Quantize selected note onsets only; durations, channels, release encoding and CC stay intact. */
+    fun snapFrame(selectedIds: Set<Long>, grid: Long): List<MidiNote> {
+        require(grid > 0) { "Enable a positive snap grid" }
+        val notes = selectedNotes(selectedIds)
+        editNotesInternal(notes, verifyPairs = true) { old ->
+            val start = MidiFrame.snapTick(old.startTick, grid)
+            old.copy(startTick = start, endTick = checkedAdd(start, old.endTick - old.startTick))
+        }
+        return selectedNotes(selectedIds)
+    }
+
+    /** Delete complete note pairs in one transaction, including genuine cross-track endpoints. */
+    fun deleteFrame(selectedIds: Set<Long>) = deleteNotes(selectedNotes(selectedIds))
+
+    private fun verifyNotePairs(candidate: MidiProject, expected: List<MidiNote>) {
+        val actual = candidate.notes().associateBy { it.onEventId }
+        require(actual.size == expected.size && expected.all { actual[it.onEventId] == it }) {
+            "This edit would create ambiguous same-pitch MIDI note pairing; choose another position"
         }
     }
 
@@ -175,6 +209,55 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
             MidiNote(targetTrackId, pair[0].id, pair[1].id, channel, key, start, end, n.velocity)
         }
         replaceTrack(t.copy(events = mergeNewNotes(t.events, newEvents)))
+        return copies
+    }
+
+    /**
+     * Paste a detached frame into matching destination rows as one undo step. The earliest
+     * selected note is anchored to targetTick; targetKey, if given, anchors the lowest pitch.
+     * Track row spacing and source MIDI channels are preserved, including cross-track note-offs.
+     * Invalid rows/ranges or ambiguous note pairing fail before the project is committed.
+     */
+    fun pasteFrame(clipboard: MidiClipboard, targetTrackId: Long, targetTick: Long,
+        targetKey: Int? = null): List<MidiNote> {
+        require(targetTick >= 0) { "Invalid paste tick" }
+        val row = project.tracks.indexOfFirst { it.id == targetTrackId }
+        require(row >= 0) { "Unknown paste track" }
+        if (clipboard.isEmpty) return emptyList()
+        val key = targetKey ?: clipboard.originKey
+        require(key in 0..127 && key + (clipboard.maxKey - clipboard.originKey) <= 127) {
+            "Copied pitches do not fit at this destination"
+        }
+        require(row + clipboard.minTrackOffset >= 0 && row + clipboard.maxTrackOffset < project.tracks.size) {
+            "Copied track rows do not fit at this destination"
+        }
+        // Validate all ticks before allocating any note events.
+        clipboard.entries.forEach { checkedAdd(targetTick, it.endOffset) }
+        val existingCount = project.tracks.sumOf { it.events.size.toLong() }
+        require(existingCount + clipboard.size.toLong() * 2 <= MidiCodec.MAX_EVENTS) {
+            "Copied notes exceed the MIDI event limit"
+        }
+        val additions = HashMap<Long, MutableList<MidiEvent>>()
+        val copies = clipboard.entries.map { e ->
+            val start = checkedAdd(targetTick, e.startOffset)
+            val end = checkedAdd(targetTick, e.endOffset)
+            val pitch = key + e.pitchOffset
+            val onTrack = project.tracks[row + e.onTrackOffset].id
+            val offTrack = project.tracks[row + e.offTrackOffset].id
+            val on = channelEvent(start, 0x90, e.channel, pitch, e.velocity)
+            val off = channelEvent(end, e.offCommand, e.channel, pitch, e.releaseVelocity)
+            additions.getOrPut(onTrack) { mutableListOf() }.add(on)
+            additions.getOrPut(offTrack) { mutableListOf() }.add(off)
+            MidiNote(onTrack, on.id, off.id, e.channel, pitch, start, end, e.velocity, offTrack)
+        }
+        transact { p ->
+            val candidate = p.copy(tracks = p.tracks.map { t ->
+                val events = additions[t.id]
+                if (events == null) t else t.copy(events = mergeNewNotes(t.events, events))
+            })
+            verifyNotePairs(candidate, p.notes() + copies)
+            candidate
+        }
         return copies
     }
 

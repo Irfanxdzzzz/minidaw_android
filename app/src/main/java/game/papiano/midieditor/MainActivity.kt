@@ -1,7 +1,10 @@
 package game.papiano.midieditor
 
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.os.Bundle
+import android.os.Build
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -21,58 +24,113 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import game.papiano.midieditor.editor.EditorScreen
 import java.text.DateFormat
 import java.util.Date
 
-private val SurfaceBlack = Color(0xFF101010)
-private val SurfacePanel = Color(0xFF1A1A1A)
-private val SurfaceLine = Color(0xFF303030)
-private val Accent = Color(0xFFFFAB40)
-private val TextMuted = Color(0xFFB5B5B5)
+private val SurfaceBlack = Color(0xFF000000)
+private val SurfacePanel = Color(0xFF101010)
+private val SurfaceLine = Color(0xFF2A2A2A)
+private val White = Color(0xFFF5F5F5)
+private val TextMuted = Color(0xFFAAAAAA)
 private val AppColors = darkColorScheme(
-    primary = Accent,
-    onPrimary = Color(0xFF18110A),
+    primary = White,
+    onPrimary = SurfaceBlack,
+    secondary = Color(0xFFC4C4C4),
+    onSecondary = SurfaceBlack,
     background = SurfaceBlack,
-    onBackground = Color(0xFFF5F5F5),
+    onBackground = White,
     surface = SurfacePanel,
-    onSurface = Color(0xFFF5F5F5),
-    surfaceVariant = Color(0xFF262626),
+    onSurface = White,
+    surfaceVariant = Color(0xFF1B1B1B),
     onSurfaceVariant = TextMuted,
-    outline = Color(0xFF5A5A5A)
+    outline = Color(0xFF484848)
 )
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<AppModel>()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         enableEdgeToEdge()
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.isNavigationBarContrastEnforced = false
+        applyBars(false)
         setContent {
             MaterialTheme(colorScheme = AppColors) {
-                MiniDawApp(model) { editor ->
-                    val orientation = if (editor) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                        else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                    if (requestedOrientation != orientation) requestedOrientation = orientation
-                }
+                MiniDawApp(model, ::presentEditor)
             }
         }
     }
+
+    /** Portrait project browser keeps normal Android chrome. The landscape
+     * workspace deliberately uses immersive bars, revealable with a system swipe. */
+    private fun presentEditor(editor: Boolean) {
+        val orientation = if (editor) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        if (requestedOrientation != orientation) requestedOrientation = orientation
+        applyBars(editor)
+    }
+
+    private fun applyBars(editor: Boolean) {
+        // Let the workspace draw underneath rounded corners and the display cutout.
+        // Only actual controls (not the whole editor canvas) use safe local insets.
+        val cutoutMode = if (editor) {
+            if (Build.VERSION.SDK_INT >= 30) WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        } else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+        val attributes = window.attributes
+        if (attributes.layoutInDisplayCutoutMode != cutoutMode) {
+            attributes.layoutInDisplayCutoutMode = cutoutMode
+            window.attributes = attributes
+        }
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.isAppearanceLightStatusBars = false
+        controller.isAppearanceLightNavigationBars = false
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (editor) controller.hide(WindowInsetsCompat.Type.systemBars())
+        else controller.show(WindowInsetsCompat.Type.systemBars())
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyBars(model.current != null)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyBars(model.current != null)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyBars(model.current != null)
+    }
+
     override fun onStart() {
         super.onStart()
         model.resumeAudio()
     }
+
     override fun onStop() {
         model.flush()
         model.suspendAudio()
@@ -81,8 +139,9 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun MiniDawApp(model: AppModel, setEditorOrientation: (Boolean) -> Unit) {
+private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
     val current = model.current
+    val inEditor = current != null
     val importMidi = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(model::importMidi)
     }
@@ -93,15 +152,22 @@ private fun MiniDawApp(model: AppModel, setEditorOrientation: (Boolean) -> Unit)
         uri?.let(model::pickSoundFont)
     }
     val snack = remember { SnackbarHostState() }
-    LaunchedEffect(current != null) { setEditorOrientation(current != null) }
+    LaunchedEffect(inEditor) { presentEditor(inEditor) }
     LaunchedEffect(model.message) {
         val message = model.message ?: return@LaunchedEffect
         snack.showSnackbar(message, duration = SnackbarDuration.Short)
         model.clearMessage(message)
     }
-    BackHandler(enabled = current != null) { model.home() }
+    // The editor's inner back handler gets first refusal (roll → arrangement).
+    BackHandler(enabled = inEditor) { model.home() }
 
-    Box(Modifier.fillMaxSize().background(SurfaceBlack).windowInsetsPadding(WindowInsets.safeDrawing)) {
+    val editorControlInsets = WindowInsets.displayCutout.union(WindowInsets.safeGestures)
+    // Portrait library stays safe around visible bars. Landscape canvas is truly
+    // edge-to-edge; the transport, keyboard, rail and menus handle their own safe zones.
+    val screenModifier = Modifier.fillMaxSize().background(SurfaceBlack).then(
+        if (inEditor) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
+    )
+    Box(screenModifier) {
         if (current == null) {
             ProjectHome(
                 projects = model.projects,
@@ -123,9 +189,7 @@ private fun MiniDawApp(model: AppModel, setEditorOrientation: (Boolean) -> Unit)
                     project = current.project,
                     onProjectChange = model::update,
                     onHome = model::home,
-                    onExport = {
-                        model.prepareExport()?.let(exportMidi::launch)
-                    },
+                    onExport = { model.prepareExport()?.let(exportMidi::launch) },
                     engine = model.engine,
                     onPickSoundFont = {
                         if (model.soundFontLoading) model.show("SoundFont is loading")
@@ -134,14 +198,20 @@ private fun MiniDawApp(model: AppModel, setEditorOrientation: (Boolean) -> Unit)
                 )
             }
         }
-        if (model.busy) {
+        if (model.busy && inEditor) {
             CircularProgressIndicator(
-                modifier = Modifier.align(Alignment.TopEnd).padding(12.dp).size(24.dp),
-                color = Accent,
-                strokeWidth = 2.dp
+                modifier = Modifier.align(Alignment.TopEnd)
+                    .windowInsetsPadding(editorControlInsets.only(WindowInsetsSides.Top + WindowInsetsSides.End))
+                    .padding(12.dp).size(22.dp)
+                    .semantics { contentDescription = "Saving project" },
+                color = White, strokeWidth = 2.dp
             )
         }
-        SnackbarHost(snack, Modifier.align(Alignment.BottomCenter))
+        SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).then(
+            if (inEditor) Modifier.windowInsetsPadding(
+                editorControlInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+            ) else Modifier
+        ))
     }
 }
 
@@ -164,72 +234,80 @@ private fun ProjectHome(
     onPickSoundFont: () -> Unit
 ) {
     var dialog by remember { mutableStateOf<HomeDialog?>(null) }
-    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp)) {
-        Spacer(Modifier.height(22.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            MiniDawMark()
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text("MiniDAW", fontSize = 25.sp, fontWeight = FontWeight.Bold)
-                Text("MIDI workstation", fontSize = 13.sp, color = TextMuted)
+    var homeMenu by remember { mutableStateOf(false) }
+
+    Column(Modifier.fillMaxSize().background(SurfaceBlack)) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 62.dp).padding(start = 18.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Projects", fontSize = 24.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f).semantics { heading() })
+            Button(
+                onClick = { dialog = HomeDialog.New },
+                enabled = !busy,
+                modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "New project" },
+                shape = RoundedCornerShape(28.dp),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
+            ) { Text("+ New", fontWeight = FontWeight.SemiBold) }
+            Box {
+                IconButton(
+                    onClick = { homeMenu = true },
+                    enabled = !busy,
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = "Project actions" }
+                ) { MenuDots() }
+                DropdownMenu(expanded = homeMenu, onDismissRequest = { homeMenu = false }) {
+                    DropdownMenuItem(text = { Text("Import MIDI") }, onClick = {
+                        homeMenu = false
+                        onImport()
+                    })
+                    DropdownMenuItem(text = {
+                        Column {
+                            Text("SoundFont")
+                            Text(soundFontStatus, style = MaterialTheme.typography.bodySmall,
+                                color = TextMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }, onClick = {
+                        homeMenu = false
+                        onPickSoundFont()
+                    })
+                }
             }
         }
-        Spacer(Modifier.height(28.dp))
-        Text("Projects", fontSize = 32.sp, fontWeight = FontWeight.SemiBold)
-        Text("Create, record or edit MIDI.", color = TextMuted, style = MaterialTheme.typography.bodyMedium)
-        Spacer(Modifier.height(20.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(
-                onClick = { dialog = HomeDialog.New }, enabled = !busy,
-                modifier = Modifier.weight(1f).heightIn(min = 54.dp),
-                shape = RoundedCornerShape(8.dp)
-            ) { Text("+ New project", fontWeight = FontWeight.SemiBold) }
-            OutlinedButton(
-                onClick = onImport, enabled = !busy,
-                modifier = Modifier.weight(1f).heightIn(min = 54.dp),
-                shape = RoundedCornerShape(8.dp)
-            ) { Text("Import MIDI") }
-        }
-        Spacer(Modifier.height(26.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Recent", fontWeight = FontWeight.Medium, fontSize = 16.sp)
-            Spacer(Modifier.weight(1f))
-            Text("${projects.size} local", color = TextMuted, fontSize = 12.sp)
-        }
-        HorizontalDivider(Modifier.padding(top = 12.dp), color = SurfaceLine)
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = White,
+            trackColor = SurfaceLine)
+        else HorizontalDivider(color = SurfaceLine)
+
         if (projects.isEmpty()) {
-            Column(Modifier.weight(1f).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center) {
-                Canvas(Modifier.size(72.dp)) {
-                    val line = Color(0xFF666666)
-                    drawLine(line, Offset(size.width * .15f, size.height * .22f), Offset(size.width *.85f, size.height *.22f), strokeWidth = 2.dp.toPx())
-                    repeat(4) { row ->
-                        val y = size.height * (.3f + .12f * row)
-                        drawLine(line, Offset(size.width * .15f, y), Offset(size.width*.85f, y), 1.dp.toPx())
-                    }
-                    drawRect(Accent, Offset(size.width*.25f, size.height*.39f), Size(size.width*.26f, size.height*.10f))
-                    drawRect(Accent, Offset(size.width*.52f, size.height*.51f), Size(size.width*.22f, size.height*.10f))
-                }
-                Text("No projects yet", fontWeight = FontWeight.Medium)
-                Text("Start with an empty piano roll or import a MIDI file.", color = TextMuted,
-                    style = MaterialTheme.typography.bodySmall)
+            Column(
+                Modifier.weight(1f).fillMaxWidth().padding(horizontal = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                ProjectGlyph(Modifier.size(44.dp), TextMuted)
+                Spacer(Modifier.height(18.dp))
+                Text("No projects yet", fontSize = 17.sp, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(6.dp))
+                Text("Create a project or import a MIDI file.", color = TextMuted,
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                Spacer(Modifier.height(10.dp))
+                TextButton(onClick = onImport, enabled = !busy) { Text("Import MIDI") }
             }
         } else {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Recent", fontSize = 13.sp, color = TextMuted, fontWeight = FontWeight.Medium)
+                Spacer(Modifier.weight(1f))
+                Text("${projects.size} local", color = TextMuted, fontSize = 12.sp)
+            }
             LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                 items(projects, key = { it.id }) { project ->
                     ProjectRow(project, busy, { onOpen(project.id) },
                         { dialog = HomeDialog.Rename(project) }, { dialog = HomeDialog.Delete(project) })
                 }
-            }
-        }
-        HorizontalDivider(color = SurfaceLine)
-        Row(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Playback", fontWeight = FontWeight.Medium, fontSize = 13.sp)
-                Text(soundFontStatus, color = TextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            TextButton(onClick = onPickSoundFont, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
-                Text("SoundFont")
             }
         }
     }
@@ -248,10 +326,9 @@ private fun ProjectHome(
             title = { Text("Delete project?") },
             text = { Text("${modal.project.name} will be removed from this device. Exported MIDI files will not be affected.") },
             confirmButton = {
-                TextButton(onClick = {
-                    dialog = null
-                    onDelete(modal.project.id)
-                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                TextButton(onClick = { dialog = null; onDelete(modal.project.id) }) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
             },
             dismissButton = { TextButton(onClick = { dialog = null }) { Text("Cancel") } }
         )
@@ -259,14 +336,30 @@ private fun ProjectHome(
     }
 }
 
+/** Quiet vector glyphs; no reference screenshot or image asset is shipped. */
 @Composable
-private fun MiniDawMark() {
-    Canvas(Modifier.size(44.dp).background(Accent, RoundedCornerShape(8.dp))) {
-        val w = size.width; val h = size.height
-        val offsets = listOf(.26f, .44f, .62f)
-        offsets.forEachIndexed { index, x ->
-            val height = if (index == 1) .48f else .29f
-            drawRect(Color(0xFF101010), Offset(w * x, h * (.75f - height)), Size(w * .12f, h * height))
+private fun ProjectGlyph(modifier: Modifier, tint: Color = White) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = 1.7.dp.toPx()
+        drawRoundRect(tint, Offset(w * .12f, h * .08f), Size(w * .76f, h * .84f),
+            CornerRadius(w * .08f, w * .08f), style = Stroke(stroke))
+        val left = w * .28f
+        val right = w * .72f
+        repeat(3) { index ->
+            val y = h * (.32f + index * .16f)
+            drawLine(tint, Offset(left, y), Offset(right, y), stroke)
+        }
+    }
+}
+
+@Composable
+private fun MenuDots() {
+    Canvas(Modifier.size(24.dp)) {
+        repeat(3) { index ->
+            drawCircle(White, radius = 1.7.dp.toPx(),
+                center = Offset(size.width * .5f, size.height * (.27f + .23f * index)))
         }
     }
 }
@@ -274,38 +367,34 @@ private fun MiniDawMark() {
 @Composable
 private fun ProjectRow(info: ProjectInfo, busy: Boolean, open: () -> Unit, rename: () -> Unit, delete: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().heightIn(min = 76.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 72.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(
-            Modifier.weight(1f).heightIn(min = 76.dp)
-                .clickable(enabled = !busy, role = Role.Button, onClick = open),
+            Modifier.weight(1f).heightIn(min = 72.dp)
+                .clickable(enabled = !busy, role = Role.Button, onClick = open)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Canvas(Modifier.size(42.dp).background(SurfacePanel, RoundedCornerShape(6.dp))) {
-                repeat(3) { i ->
-                    val y = size.height * (.25f + i * .22f)
-                    val x = size.width * (.19f + i * .11f)
-                    drawRect(Accent, Offset(x, y), Size(size.width * .40f, size.height * .10f))
-                }
-            }
-            Spacer(Modifier.width(12.dp))
+            ProjectGlyph(Modifier.size(30.dp), White)
+            Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
-                Text(info.name, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(info.name, fontWeight = FontWeight.Medium, fontSize = 16.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(2.dp))
                 Text(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(info.modified)),
                     color = TextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         Box {
-            TextButton(
-                onClick = { menu = true }, enabled = !busy, modifier = Modifier.size(48.dp)
-                    .semantics { contentDescription = "Options for ${info.name}" }
-            ) { Text("⋮", fontSize = 26.sp, color = TextMuted) }
+            IconButton(onClick = { menu = true }, enabled = !busy,
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "Options for ${info.name}" }
+            ) { MenuDots() }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; rename() })
                 DropdownMenuItem(text = { Text("Delete") }, onClick = { menu = false; delete() })
             }
         }
     }
-    HorizontalDivider(color = SurfaceLine)
+    HorizontalDivider(Modifier.padding(start = 64.dp, end = 20.dp), color = SurfaceLine)
 }
 
 @Composable

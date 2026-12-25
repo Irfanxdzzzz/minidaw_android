@@ -26,7 +26,8 @@ internal fun KeyboardPad(
     baseKey:Int,
     fixedVelocity:Int?,
     onDown:(Int,Int)->Unit,
-    onUp:(Int)->Unit
+    onUp:(Int)->Unit,
+    activeColor:Color=trackColor(0)
 ) {
     val down by rememberUpdatedState(onDown)
     val up by rememberUpdatedState(onUp)
@@ -81,7 +82,7 @@ internal fun KeyboardPad(
     ){
         val w=size.width/white.size
         white.forEachIndexed{i,key->
-            val col=if(key in pressed.values)Accent else Color(0xFFE4E6E8)
+            val col=if(key in pressed.values)activeColor else Color(0xFFE4E6E8)
             drawRect(col,Offset(i*w,0f),Size(w-1,size.height))
             drawRect(Color(0xFF1F2021),Offset(i*w,0f),Size(w,size.height),style=Stroke(1f))
             if(key.mod(12)==0) {
@@ -91,7 +92,7 @@ internal fun KeyboardPad(
         }
         black.forEach{(i,key)->
             val x=(i+1)*w-w*.28f
-            drawRect(if(key in pressed.values)Accent else Color(0xFF17191C),Offset(x,0f),Size(w*.56f,size.height*.6f))
+            drawRect(if(key in pressed.values)activeColor else Color(0xFF17191C),Offset(x,0f),Size(w*.56f,size.height*.6f))
             drawRect(Color(0xFF0A0B0C),Offset(x,0f),Size(w*.56f,size.height*.6f),style=Stroke(2f))
         }
     }

@@ -2,9 +2,17 @@
 
 Standalone local-first MIDI editor prototype for Android. Separate application ID: `game.papiano.midieditor`. No sign-in, server, Internet permission, audio/video encoder, or production credentials.
 
+## Workspace navigation (0.1.1)
+
+- Portrait projects: create/open a local project, or use the top menu to import MIDI or choose a SoundFont. Rename and delete are in each project’s menu.
+- Opening a project requests a fullscreen landscape arrangement. Tap track/clip for contextual actions; double-tap to open that track’s piano roll. Back returns to the arrangement before leaving the project.
+- Hold and drag over the timeline or piano roll to mark an area; contextual copy, paste, snap and delete operate on selected notes, not unrelated channel automation. Accessible selection controls provide a non-gesture route.
+- Playback/record transport stays visible. Project export, instrument/channel, volume, sustain, velocity and other editing controls appear when relevant through menus or panels rather than filling the workspace.
+- Android system bars return on the portrait project screen. The landscape canvas is edge-to-edge, including the cutout area; interactive controls use local safe touch insets. The editor’s system bars can be revealed temporarily by swiping from the edge.
+
 ## Design and modules
 
-- `app`: project home (portrait on phones), app-private storage, atomic save, Android SAF import/export and SoundFont selection; opens editor in landscape.
+- `app`: project home (portrait on phones), app-private storage, atomic save, Android SAF import/export and SoundFont selection; opens an immersive landscape arrangement.
 - `editor`: reusable Kotlin/Compose piano-roll and interaction layer.
 - `midi-core`: Kotlin/JVM MIDI model, SMF codec and editing logic, independent of Android UI.
 - `audio`: Kotlin/JNI and native C++ realtime sample playback. MIDI files carry program, bank and control events—not audio samples. External MIDI playback needs a compatible instrument bank.

@@ -23,7 +23,12 @@ object MidiCoreSmoke {
             "Empty project and embedded header" to ::empty,
             "Channel-wide setup and detached paste" to ::channelWide,
             "Type1 conductor normalization" to ::conductor,
-            "Dense seek compaction" to ::denseSeek
+            "Dense seek compaction" to ::denseSeek,
+            "Frame boundaries, rows and reverse drag" to ::frameSelection,
+            "Detached multi-track frame paste + undo/redo" to ::frameClipboard,
+            "Frame snap preserves duration and automation" to ::frameSnap,
+            "Invalid frame edits reject atomically" to ::frameInvalid,
+            "Cross-track release frame paste" to ::frameCrossTrack
         )
         checks.forEach { (name, test) -> test(); println("PASS: $name") }
         println("${checks.size} MIDI core smoke groups passed")
@@ -313,6 +318,141 @@ object MidiCoreSmoke {
         check(relevant.map { it.command to (if (it.command == 0xc0) it.data1 else it.data2) } ==
             listOf(0xb0 to 4, 0xb0 to 5, 0xc0 to 41, 0xb0 to 6))
         check(setup.last { it.command == 0xb0 && it.data1 == 7 }.data2 == 20_000 % 128)
+    }
+
+    private fun frameSelection() {
+        fun note(id: Long, track: Long, key: Int, start: Long, end: Long) =
+            MidiNote(track, id, id + 100, 0, key, start, end, 76)
+        val notes = listOf(
+            note(1, 0, 60, 10, 20),
+            note(2, 0, 61, 20, 30),   // touches right edge only
+            note(3, 0, 61, 0, 10),    // touches left edge only
+            note(4, 0, 61, 5, 15),    // onset outside, duration intersects
+            note(5, 0, 62, 12, 18),   // pitch outside
+            note(6, 1, 60, 15, 25),   // other track
+            note(7, 0, 60, 10, 10),   // imported zero-length point
+            note(8, 0, 60, 20, 20)
+        )
+        val selected = MidiFrame.select(notes, 10, 20, 60, 61, setOf(0L))
+        check(selected == setOf(1L, 4L, 7L))
+        check(MidiFrame.select(notes, 20, 10, 61, 60, setOf(0L)) == selected)
+        check(MidiFrame.select(notes, 10, 20, 60, 61, setOf(0L, 1L)) == selected + 6L)
+        check(MidiFrame.select(notes, 20, 20, 60, 61) == setOf(2L, 6L, 8L))
+        check(MidiFrame.select(notes, 10, 20, trackIds = emptySet()).isEmpty())
+        // Selection is expressed in ticks and keys; a viewport's size or zoom cannot alter IDs.
+        check(MidiFrame.select(notes.reversed(), 10, 20, 60, 61, setOf(0L)) == selected)
+    }
+
+    private fun rawNonNotes(project: MidiProject): List<TrackEvent> = project.timeline()
+        .filter { e -> (e.event.message as? MidiMessage.Channel)?.let { !it.isNoteOn && !it.isNoteOff } ?: true }
+
+    private fun frameClipboard() {
+        val ed = MidiEditor(MidiProject.blank("Frame"))
+        val sourceA = ed.project.tracks[0].id
+        val row1 = ed.addTrack("Gap", 1, 33)
+        val sourceB = ed.addTrack("Other", 2, 41)
+        val row3 = ed.addTrack("Destination B", 3, 40)
+        val a = ed.insertNote(sourceA, 0, 59, 15, 30, 90)
+        val b = ed.insertNote(sourceB, 2, 63, 35, 70, 18)
+        ed.setChannelControl(sourceA, 0, 20, 64, 91)
+        ed.setChannelControl(sourceB, 2, 65, 7, 67)
+        // Preserve a nonzero release-velocity encoding when copying.
+        ed.transact { p -> p.copy(tracks = p.tracks.map { t ->
+            if (t.id != sourceA) t else t.copy(events = t.events.map { e ->
+                if (e.id == a.offEventId) e.copy(message = MidiMessage.Channel(0x80, 59, 23)) else e
+            })
+        }) }
+        val selected = setOf(a.onEventId, b.onEventId)
+        val before = ed.project
+        val clipboard = MidiClipboard.capture(before, selected)
+        check(clipboard.size == 2 && clipboard.originTick == 15L && clipboard.originKey == 59)
+        check(clipboard.minTrackOffset == 0 && clipboard.maxTrackOffset == 2 && clipboard.maxKey == 63)
+        ed.deleteFrame(selected)
+        check(ed.project.notes().isEmpty())
+        check(ed.undo() && ed.project == before)
+        check(ed.redo() && ed.project.notes().isEmpty())
+        val noNotes = ed.project
+        val added = ed.pasteFrame(clipboard, row1, 200, 70)
+        check(added.map { it.trackId } == listOf(row1, row3))
+        check(added.map { it.channel } == listOf(0, 2))
+        check(added.map { it.startTick to it.endTick } == listOf(200L to 215L, 220L to 255L))
+        check(added.map { it.key to it.velocity } == listOf(70 to 90, 74 to 18))
+        check(rawNonNotes(ed.project) == rawNonNotes(noNotes))
+        val firstRelease = ed.project.timeline().first { it.event.id == added[0].offEventId }.event.message
+        check(firstRelease == MidiMessage.Channel(0x80, 70, 23))
+        val round = MidiCodec.read(MidiCodec.write(ed.project))
+        // Independent file parser sees the source channel and custom note-off data, not pitch or length hacks.
+        check(round.notes().map { Triple(it.channel, it.startTick, it.endTick) } ==
+            listOf(Triple(0, 200L, 215L), Triple(2, 220L, 255L)))
+        val copiedProject = ed.project
+        check(ed.undo() && ed.project == noNotes)
+        check(ed.redo() && ed.project == copiedProject)
+        // Clipboard survives source deletion and undo/redo without referencing stale event IDs.
+        check(ed.pasteFrame(clipboard, row1, 400).map { it.startTick } == listOf(400L, 420L))
+    }
+
+    private fun frameSnap() {
+        val ed = MidiEditor(MidiProject.blank("Snap"))
+        val row = ed.project.tracks[0].id
+        val a = ed.insertNote(row, 0, 60, 60, 73, 71)
+        val b = ed.insertNote(row, 0, 64, 181, 250, 45)
+        // An imported zero-length point retains zero duration instead of being padded.
+        val zero = ed.pasteNotes(listOf(MidiNote(row, 555, 556, 0, 67, 301, 301, 39)), row, 0).single()
+        ed.setChannelControl(row, 0, 61, 64, 97)
+        ed.setChannelControl(row, 0, 280, 64, 0)
+        val original = ed.project
+        val selection = setOf(a.onEventId, b.onEventId, zero.onEventId)
+        val snapped = ed.snapFrame(selection, 120)
+        check(snapped.map { it.startTick to it.endTick } ==
+            listOf(120L to 133L, 240L to 309L, 360L to 360L))
+        check(rawNonNotes(ed.project) == rawNonNotes(original))
+        check(snapped.map { it.velocity } == listOf(71, 45, 39))
+        check(ed.undo() && ed.project == original)
+        check(ed.redo() && ed.project.notes().map { it.startTick } == listOf(120L, 240L, 360L))
+        check(MidiFrame.snapTick(59, 120) == 0L && MidiFrame.snapTick(60, 120) == 120L)
+        check(MidiFrame.snapTick(12, 5) == 10L && MidiFrame.snapTick(13, 5) == 15L)
+        expectFailure { MidiFrame.snapTick(Long.MAX_VALUE, 2) }
+    }
+
+    private fun frameInvalid() {
+        val ed = MidiEditor(MidiProject.blank("Invalid frame"))
+        val a = ed.project.tracks[0].id
+        val b = ed.addTrack("B", 1, 41)
+        val n = ed.insertNote(a, 0, 60, 15, 65, 75)
+        val other = ed.insertNote(b, 1, 67, 20, 100, 76)
+        // This longer same-pitch note would steal the pasted note's earlier release via FIFO.
+        ed.insertNote(a, 0, 60, 100, 400, 77)
+        val original = ed.project
+        val clipboard = MidiClipboard.capture(original, setOf(n.onEventId, other.onEventId))
+        val one = MidiClipboard.capture(original, setOf(n.onEventId))
+        expectFailure { ed.pasteFrame(clipboard, b, 200) } // runs out of rows
+        expectFailure { ed.pasteFrame(clipboard, a, 200, 125) } // pitch overflow
+        expectFailure { ed.pasteFrame(one, a, Long.MAX_VALUE) }
+        expectFailure { ed.pasteFrame(one, a, 150) } // ambiguous note pairing
+        expectFailure { ed.snapFrame(setOf(n.onEventId), 0) }
+        expectFailure { ed.deleteFrame(setOf(Long.MAX_VALUE)) }
+        expectFailure { MidiClipboard.capture(ed.project, setOf(Long.MAX_VALUE)) }
+        check(ed.project == original)
+        check(ed.undo() && ed.project.notes().size == 2) // rejected gestures did not add an undo step
+        check(ed.redo() && ed.project == original)
+        check(MidiClipboard.empty().isEmpty)
+    }
+
+    private fun frameCrossTrack() {
+        val first = bytes(0, 0x90, 58, 83, 0, 0xff, 0x2f, 0)
+        val other = bytes(10, 0x80, 58, 24, 0, 0xff, 0x2f, 0)
+        val ed = MidiEditor(MidiCodec.read(smf(1, 480, first, other)))
+        val n = ed.project.notes().single()
+        val clip = MidiClipboard.capture(ed.project, setOf(n.onEventId))
+        check(clip.minTrackOffset == 0 && clip.maxTrackOffset == 1)
+        val added = ed.pasteFrame(clip, ed.project.tracks[0].id, 30).single()
+        check(added.trackId == n.trackId && added.offTrackId == n.offTrackId)
+        check(added.startTick == 30L && added.endTick == 40L)
+        check(ed.project.timeline().first { it.event.id == added.offEventId }.event.message ==
+            MidiMessage.Channel(0x80, 58, 24))
+        ed.deleteFrame(setOf(added.onEventId))
+        check(ed.project.notes() == listOf(n))
+        check(ed.undo() && ed.project.notes().size == 2)
     }
 
 }
