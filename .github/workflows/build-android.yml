@@ -1,4 +1,4 @@
-# 0.1.5 verification: clip-owned automation, arrangement gestures and SoundFont selection.
+# 0.1.5 verification: real-display timeline ruler capture, geometry and marker pixels.
 name: Verify Android editor and build APKs
 
 on:

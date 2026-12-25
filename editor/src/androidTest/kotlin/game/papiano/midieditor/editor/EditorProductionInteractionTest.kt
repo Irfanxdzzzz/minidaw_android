@@ -67,14 +67,23 @@ class EditorProductionInteractionTest {
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val outer = LocalDensity.current
                 val density = with(outer) { minOf(maxWidth.toPx() / 640f, maxHeight.toPx() / 365f) }
-                SideEffect { pxPerDp = density }
-                CompositionLocalProvider(LocalDensity provides Density(density, fontScale)) {
-                    Box(Modifier.size(640.dp, height.intValue.dp).testTag("evidence-stage")) {
-                        MaterialTheme(colorScheme = darkColorScheme(primary = Color.White)) {
-                            EditorScreen(initial, changed::set, {}, {}, engine, {})
+                // Activity startup can report zero constraints before the real window
+                // attaches. Never create a test-only Density(0) (NaN dp conversions).
+                if(density.isFinite() && density>0f){
+                    SideEffect { pxPerDp = density }
+                    CompositionLocalProvider(LocalDensity provides Density(density, fontScale)) {
+                        Box(Modifier.size(640.dp, height.intValue.dp).testTag("evidence-stage")) {
+                            MaterialTheme(colorScheme = darkColorScheme(primary = Color.White)) {
+                                EditorScreen(initial, changed::set, {}, {}, engine, {})
+                            }
                         }
                     }
                 }
+            }
+        }
+        rule.waitUntil(10_000){
+            rule.onAllNodesWithContentDescription("Timeline ruler.",substring=true).fetchSemanticsNodes().any {
+                it.boundsInRoot.width>8 && it.boundsInRoot.height>8
             }
         }
         if (initialFixture == null && !arrangementFixture && !emptyFixture) {
@@ -496,24 +505,64 @@ class EditorProductionInteractionTest {
         val r=desc("Timeline ruler. Tap or drag to seek.")
         val timeline=desc("MIDI arrangement.")
         val snapshot=changed.get()
-        val initial=r.captureToImage().toPixelMap()
+        // Use the real compositor screenshot: Compose WindowCapture can transiently
+        // crop a graphics-layer node to 0x0 during window/inset initialization.
+        // Never accept an invisible or clipped ruler, or manufacture a pixel sample.
+        fun rulerImage(): Bitmap? {
+            val node=r.fetchSemanticsNode()
+            val bounds=node.boundsInWindow
+            val root=node.boundsInRoot
+            val offset=IntArray(2)
+            val focused=rule.runOnIdle {
+                val decor=rule.activity.window.decorView
+                val screen=IntArray(2);val window=IntArray(2)
+                decor.getLocationOnScreen(screen);decor.getLocationInWindow(window)
+                offset[0]=screen[0]-window[0];offset[1]=screen[1]-window[1]
+                decor.hasWindowFocus()
+            }
+            if(!focused)return null
+            val screen=InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()?:return null
+            val l=kotlin.math.ceil(bounds.left+offset[0]).toInt()
+            val t=kotlin.math.ceil(bounds.top+offset[1]).toInt()
+            val rr=kotlin.math.floor(bounds.right+offset[0]).toInt()
+            val b=kotlin.math.floor(bounds.bottom+offset[1]).toInt()
+            if(rr-l<8||b-t<8||l<0||t<0||rr>screen.width||b>screen.height||
+                root.width<8||root.height<8||kotlin.math.abs(root.width-bounds.width)>2f||
+                kotlin.math.abs(root.height-bounds.height)>2f){
+                android.util.Log.w("MiniDawFrame","Ruler capture not yet fully visible: root=$root window=$bounds display=${screen.width}x${screen.height} crop=$l,$t,$rr,$b")
+                screen.recycle();return null
+            }
+            val crop=Bitmap.createBitmap(screen,l,t,rr-l,b-t)
+            val result=if(crop.config==Bitmap.Config.HARDWARE)crop.copy(Bitmap.Config.ARGB_8888,false)else crop
+            if(crop!==screen&&crop!==result)crop.recycle()
+            if(screen!==result)screen.recycle()
+            return result
+        }
+        var initial:Bitmap?=null
+        rule.waitUntil(10_000){initial=rulerImage();initial!=null}
+        r.assertIsDisplayed()
+        val old=checkNotNull(initial)
         // The short needle is at the bottom of the ruler. Text can change color/scale
         // without changing this test; only newly painted marker ink counts.
         r.performTouchInput { click(Offset(width*.502f,height-2f)) }
         rule.waitUntil(10_000){
-            val next=r.captureToImage().toPixelMap()
+            val next=rulerImage()?:return@waitUntil false
             val target=next.width/2
             val pad=(7f*pxPerDp).toInt().coerceAtLeast(2)
             var newInk=0
-            if(initial.width==next.width && initial.height==next.height) {
+            if(old.width==next.width && old.height==next.height) {
                 for(y in (next.height-pad*2).coerceAtLeast(0) until next.height)
                     for(x in (target-pad).coerceAtLeast(0)..(target+pad).coerceAtMost(next.width-1)) {
-                        val n=next[x,y];val o=initial[x,y]
-                        if(n.red>.8f && n.green>.8f && n.blue>.8f && n.red-o.red>.18f)newInk++
+                        val n=next.getPixel(x,y);val o=old.getPixel(x,y)
+                        if(android.graphics.Color.red(n)>204 && android.graphics.Color.green(n)>204 &&
+                            android.graphics.Color.blue(n)>204 && android.graphics.Color.red(n)-android.graphics.Color.red(o)>46)newInk++
                     }
             }
+            next.recycle()
             newInk>=2
         }
+        old.recycle()
+        assertEquals("Grid tick 7680",r.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription])
         visualEvidence("ruler-single-tap")
         assertEquals("seeking must not edit the project",snapshot,changed.get())
         timeline.performTouchInput { click(Offset(width*.20f,35f*pxPerDp)) }
