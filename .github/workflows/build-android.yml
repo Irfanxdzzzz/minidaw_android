@@ -1,4 +1,4 @@
-# 0.1.5 verification: direct clip retargeting, pedal values and adjacent gesture grips.
+# 0.1.5 verification: clip-owned automation, arrangement gestures and SoundFont selection.
 name: Verify Android editor and build APKs
 
 on:
