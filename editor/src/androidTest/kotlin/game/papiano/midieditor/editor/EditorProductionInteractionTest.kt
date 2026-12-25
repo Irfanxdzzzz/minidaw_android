@@ -89,8 +89,15 @@ class EditorProductionInteractionTest {
     // Opt-in on the ephemeral Actions emulator only: do not leave test screenshots on a developer's device.
     private fun visualEvidence(label: String) {
         if (InstrumentationRegistry.getArguments().getString("minidawEvidence") != "true") return
+        saveEvidence(label,rule.onNodeWithTag("evidence-stage").captureToImage().asAndroidBitmap())
+    }
+    private fun dialogEvidence(label:String){
+        if (InstrumentationRegistry.getArguments().getString("minidawEvidence") != "true") return
+        val image=checkNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
+        saveEvidence(label,image)
+    }
+    private fun saveEvidence(label:String,image:Bitmap) {
         val resolver = InstrumentationRegistry.getInstrumentation().targetContext.contentResolver
-        val image = rule.onNodeWithTag("evidence-stage").captureToImage().asAndroidBitmap()
         val uri = checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "$label.png"); put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
             put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/minidaw-ui-evidence/")
@@ -621,16 +628,57 @@ class EditorProductionInteractionTest {
         }
         rule.onNode(hasText("Create MIDI channel") and hasAnyAncestor(isDialog())).assertIsDisplayed()
         rule.onNodeWithText("Create channel").assertIsNotEnabled() // search is not a selection
-        val viola=rule.onNode(hasText("Viola") and SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.Role,androidx.compose.ui.semantics.Role.RadioButton))
-        viola.performScrollTo()
-        viola.performTouchInput{click(center)}
+        val viola=rule.onNode(hasText("Viola") and hasAnyAncestor(isDialog()) and
+            SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.Role,androidx.compose.ui.semantics.Role.RadioButton))
         try{
+            viola.performScrollTo()
+            // Screen-space input is essential for a separate centered Dialog window.
+            // Obtain the bounds from Android's *active-window* radio accessibility node,
+            // then inject actual touchscreen events at those coordinates. No semantic click.
+            val automation=InstrumentationRegistry.getInstrumentation().uiAutomation
+            val expectedPackage=rule.activity.packageName
+            var radioBounds:android.graphics.Rect?=null
+            rule.waitUntil(10_000){
+                val root=automation.rootInActiveWindow
+                val candidates=root?.findAccessibilityNodeInfosByText("Viola").orEmpty().filter{
+                    it.packageName?.toString()==expectedPackage && it.text?.toString()=="Viola" &&
+                        it.className?.toString()=="android.widget.RadioButton" && it.isClickable && it.isVisibleToUser
+                }
+                val radio=candidates.singleOrNull()
+                radioBounds=radio?.let{node->android.graphics.Rect().also{node.getBoundsInScreen(it)}}?.takeIf{!it.isEmpty}
+                radioBounds!=null
+            }
+            val target=checkNotNull(radioBounds)
+            assertTrue("Focused instrument dialog lost window focus",rule.runOnIdle{dialogWindow.hasWindowFocus()})
+            runCatching{dialogEvidence("instrument-selection-before-tap")}
+            android.util.Log.i("MiniDawFrame","Viola physical radio screen bounds=$target")
+            val down=android.os.SystemClock.uptimeMillis()
+            fun touch(action:Int,time:Long){
+                val event=android.view.MotionEvent.obtain(down,time,action,target.exactCenterX(),target.exactCenterY(),0)
+                event.source=android.view.InputDevice.SOURCE_TOUCHSCREEN
+                try{ assertTrue("Android rejected physical dialog radio touch action=$action",automation.injectInputEvent(event,true)) }
+                finally{event.recycle()}
+            }
+            touch(android.view.MotionEvent.ACTION_DOWN,down)
+            android.os.SystemClock.sleep(70)
+            touch(android.view.MotionEvent.ACTION_UP,android.os.SystemClock.uptimeMillis())
+            rule.waitUntil(10_000) {
+                viola.fetchSemanticsNode().config.let{c-> val key=androidx.compose.ui.semantics.SemanticsProperties.Selected; c.contains(key)&&c[key] }
+            }
             viola.assertIsSelected()
             rule.onNodeWithText("Selected instrument: Viola").assertExists()
             rule.onNodeWithText("Create channel").assertIsEnabled()
+            runCatching{dialogEvidence("instrument-selection-after-tap")}
         }catch(e:Throwable){
-            runCatching{visualEvidence("instrument-selection-failure")}
-            android.util.Log.i("MiniDawFrame","Viola not selected before channel creation; "+rule.onRoot().printToString())
+            // Preserve the actual assertion/timeout rather than masking it with a
+            // diagnostic that assumes a single Compose root under a Dialog.
+            android.util.Log.e("MiniDawFrame","Viola selection failure",e)
+            runCatching{dialogEvidence("instrument-selection-failure")}
+            runCatching{
+                val roots=rule.onAllNodes(isRoot())
+                val count=roots.fetchSemanticsNodes().size
+                for(i in 0 until count)android.util.Log.i("MiniDawFrame","Compose root $i: "+roots[i].printToString())
+            }
             throw e
         }
         rule.onNodeWithText("Create channel").performClick()
