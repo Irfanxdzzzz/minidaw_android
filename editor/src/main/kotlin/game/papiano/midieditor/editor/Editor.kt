@@ -14,16 +14,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -56,7 +55,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.isActive
 import kotlin.math.roundToLong
 import kotlin.math.max
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private enum class Lane { VELOCITY, SUSTAIN }
@@ -1337,20 +1335,21 @@ private fun ContextStrip(x:Float,y:Float,items:List<MenuAction>,modifier:Modifie
 /** Directional grip is separate from timeline gestures and icon hit boxes. Tap is an accessible
  * equivalent; swiping in the intended direction activates once at release. */
 private fun Modifier.liftGesture(direction:Int,description:String,onActivate:()->Unit):Modifier =
-    semantics{contentDescription=description;role=Role.Button;onClick(label=description){onActivate();true}}
-        .pointerInput(direction,description){
-            awaitEachGesture{
-                val down=awaitFirstDown(requireUnconsumed=false)
-                var current=down;var dy=0f;var accepted=false
-                while(current.pressed){
-                    current=awaitPointerEvent().changes.firstOrNull{it.id==down.id}?:break
-                    dy=current.position.y-down.position.y
-                    if(dy*direction>viewConfiguration.touchSlop){accepted=true;current.consume()}
-                }
-                if(accepted&&dy*direction>viewConfiguration.touchSlop*1.25f ||
-                    !accepted&&abs(dy)<=viewConfiguration.touchSlop)onActivate()
+    composed {
+        // The normal click modifier owns taps, cancellation, Enter and accessibility. A
+        // vertical drag consumes only after axis slop, canceling the click and firing once.
+        val activate by rememberUpdatedState(onActivate)
+        this.semantics{contentDescription=description}
+            .clickable(role=Role.Button,onClickLabel=description){activate()}
+            .pointerInput(direction,description){
+                var distance=0f
+                detectVerticalDragGestures(
+                    onDragStart={distance=0f},
+                    onDragCancel={distance=0f},
+                    onDragEnd={if(direction*distance>0f)activate();distance=0f}
+                ){change,amount->distance+=amount;change.consume()}
             }
-        }
+    }
 
 @Composable
 private fun DirectionGrip(modifier:Modifier,description:String,direction:Int,label:String?,onActivate:()->Unit){

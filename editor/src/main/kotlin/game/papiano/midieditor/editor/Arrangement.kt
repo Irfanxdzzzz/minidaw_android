@@ -617,7 +617,7 @@ internal fun ArrangementScreen(
                             Box(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=!interactionLocked && recordingChannel==null,role=Role.Button){addSibling(chosenChannel)}
                                 .semantics{contentDescription="Add track to channel "+(chosenChannel+1)},contentAlignment=Alignment.CenterStart){Text("+ Track",color=Color.White,fontSize=12.sp)}
                             Box(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=!interactionLocked && recordingChannel==null,role=Role.Button){openPedal(chosenChannel)}
-                                .semantics{contentDescription="Sustain Pedal for channel "+(chosenChannel+1)},contentAlignment=Alignment.CenterStart){Text("Sustain Pedal",color=Color.White,fontSize=12.sp)}
+                                .semantics{contentDescription="Sustain Pedal for channel "+(chosenChannel+1)},contentAlignment=Alignment.CenterStart){Text(if(model.sustainTrackForChannel(chosenChannel)==null)"Add pedal" else "Edit pedal",color=Color.White,fontSize=12.sp)}
                         }
                     }
                     item(key="add-track"){

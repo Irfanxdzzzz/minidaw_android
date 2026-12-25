@@ -77,7 +77,7 @@ class ProjectFlowTest {
         awaitWorkspace()
         // The first project screen is arrangement, not the note editor.
         fun timeline() = compose.onNodeWithContentDescription("MIDI arrangement.", substring = true)
-        timeline().performTouchInput { click(Offset(width*0.13f, with(compose.density){35.dp.toPx()})) }
+        timeline().performTouchInput { click(Offset(width*0.30f, with(compose.density){35.dp.toPx()})) }
         compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("+ New clip").fetchSemanticsNodes().isNotEmpty()}
         compose.onNodeWithContentDescription("+ New clip").performClick()
         fun input(label:String, value:String) {

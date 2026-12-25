@@ -12,7 +12,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import game.papiano.midieditor.audio.SoundFontEngine
@@ -25,12 +25,12 @@ import org.junit.Assert.*
 
 /** Real full-screen workspace entry. Run on a phone/tablet/emulator in landscape. */
 class EditorScreenSmoke {
-    @get:Rule val rule=createComposeRule()
+    @get:Rule val rule=createAndroidComposeRule<EditorTestActivity>()
     private val palette=darkColorScheme(primary=Color.White,background=Color.Black,surface=Color(0xFF101010))
     private val rollDescription="Piano roll. Hold and drag to select an area; Editing tools has accessible controls."
     private fun openRollFromContext(){
         val timeline=rule.onNodeWithContentDescription("MIDI arrangement.",substring=true)
-        timeline.performTouchInput { click(Offset(width*.13f,with(rule.density){35.dp.toPx()})) }
+        timeline.performTouchInput { click(Offset(width*.30f,with(rule.density){35.dp.toPx()})) }
         rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("+ New clip").fetchSemanticsNodes().isNotEmpty()}
         rule.onNodeWithContentDescription("+ New clip").performClick()
         val start=rule.onNode(hasSetTextAction() and hasText("Start tick"))
@@ -114,12 +114,14 @@ class EditorScreenSmoke {
                 moveTo(Offset(width*.7f,height*.85f))
                 up()
             }
+            rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("Copy").fetchSemanticsNodes().isNotEmpty()}
             rule.onNodeWithContentDescription("Copy").performClick()
             rule.waitUntil(10_000){rule.onAllNodesWithText("notes copied",substring=true).fetchSemanticsNodes().isNotEmpty()}
             tools("Delete selection")
             rule.waitUntil(10_000){state.notes().isEmpty()}
             rule.runOnIdle { assertTrue(state.notes().isEmpty()) }
             roll.performTouchInput { longClick(center) }
+            rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("Paste").fetchSemanticsNodes().isNotEmpty()}
             rule.onNodeWithContentDescription("Paste").performClick()
             rule.waitUntil(10_000){state.notes().size==1}
             rule.runOnIdle {
@@ -147,6 +149,7 @@ class EditorScreenSmoke {
                 }
             }
             rule.onNodeWithContentDescription("Track 1: Piano").performClick()
+            rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("More").fetchSemanticsNodes().isNotEmpty()}
             rule.onNodeWithContentDescription("More").performClick()
             rule.onNodeWithText("MIDI channel").assertExists()
             rule.onNodeWithText("Instrument").assertExists()

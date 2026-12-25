@@ -22,7 +22,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
@@ -40,14 +40,14 @@ import org.junit.Test
 /** Exercise gesture arbitration and *rendered* feedback through the real editor, not a mock.
  * Deterministic short, synthetic one-note fixtures; nothing depends on an installed piano or audio route. */
 class EditorProductionInteractionTest {
-    @get:Rule val rule = createComposeRule()
+    @get:Rule val rule = createAndroidComposeRule<EditorTestActivity>()
     private val engine by lazy { SoundFontEngine(InstrumentationRegistry.getInstrumentation().targetContext) }
     private val changed = AtomicReference<MidiProject>()
     private var pxPerDp = 1f
     private val roll get() = desc("Piano roll.")
     private fun desc(prefix: String) = rule.onNodeWithContentDescription(prefix, substring = true)
-    private fun awaitDesc(label: String) {
-        rule.waitUntil(10_000) { rule.onAllNodesWithContentDescription(label, substring = true).fetchSemanticsNodes().isNotEmpty() }
+    private fun awaitDesc(label: String, prefix: Boolean = label.endsWith(".")) {
+        rule.waitUntil(10_000) { rule.onAllNodesWithContentDescription(label, substring = prefix).fetchSemanticsNodes().isNotEmpty() }
     }
 
 
@@ -78,9 +78,9 @@ class EditorProductionInteractionTest {
             }
         }
         if (!arrangementFixture && !emptyFixture) {
-            desc("MIDI arrangement.").performTouchInput{click(Offset(width*.07f,35f*pxPerDp))}
-            awaitDesc("Edit")
-            rule.onNodeWithContentDescription("Edit").performClick()
+            // Open this known populated clip through the actual documented double-tap.
+            // The separate arrangement split test exercises single-tap context actions.
+            desc("MIDI arrangement.").performTouchInput{doubleClick(Offset(width*.07f,35f*pxPerDp))}
             awaitDesc("Piano roll.")
             roll.assertIsDisplayed()
         }
@@ -480,7 +480,7 @@ class EditorProductionInteractionTest {
         enter(arrangementFixture = true)
         fun tools(label: String) {
             desc("Editing tools").performClick()
-            rule.onNodeWithText(label).performScrollTo().performClick()
+            rule.onNode(hasText(label) and hasAnyAncestor(isDialog())).performScrollTo().performClick()
         }
         tools("Add track to channel 1")
         rule.onNode(hasSetTextAction()).performTextClearance()
@@ -553,7 +553,7 @@ class EditorProductionInteractionTest {
         val beforeNewChannel=changed.get()
         rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasContentDescription("Add channel"))
         desc("Add channel").assertHasClickAction().performClick()
-        rule.onNodeWithText("Add channel").assertIsDisplayed()
+        rule.onNode(hasText("Create MIDI channel") and hasAnyAncestor(isDialog())).assertIsDisplayed()
         rule.onNodeWithText("1").assertIsNotEnabled()
         rule.onNodeWithText("2").performScrollTo().performClick()
         val search=rule.onNode(hasSetTextAction() and hasText("Find instrument"))
@@ -629,7 +629,7 @@ class EditorProductionInteractionTest {
         assertTrue(changed.get().clipsForTrack(original.tracks.first().id).isEmpty())
         // If double tap opened a range dialog, cancel it instead of silently opening an editor.
         if(rule.onAllNodesWithText("Cancel").fetchSemanticsNodes().isNotEmpty())rule.onNodeWithText("Cancel").performClick()
-        desc("MIDI arrangement.").performTouchInput{click(Offset(width*.13f,35f*pxPerDp))}
+        desc("MIDI arrangement.").performTouchInput{click(Offset(width*.30f,35f*pxPerDp))}
         awaitDesc("+ New clip")
         desc("+ New clip").performClick()
         fun fill(label:String,value:String){

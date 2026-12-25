@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Debug-only instrumentation host. Match production's landscape workspace,
+             not the generic Compose test Activity's ActionBar and portrait system chrome. -->
+        <activity
+            android:name="game.papiano.midieditor.editor.EditorTestActivity"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
+            android:screenOrientation="landscape"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize" />
+    </application>
+</manifest>

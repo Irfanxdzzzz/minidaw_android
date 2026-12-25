@@ -24,7 +24,24 @@ def node(label, prefix=False, wait=25):
             command('shell', 'uiautomator', 'dump', device_xml, timeout=9)
             xml = command('shell', 'cat', device_xml)
             root = ET.fromstring(xml)
-            for item in root.iter('node'):
+            # A fresh Android image may still display its system immersive tutorial.
+            # Acknowledge only this exact OS-owned prompt, never an app dialog.
+            nodes = list(root.iter('node'))
+            fullscreen_tip = any(n.get('package') == 'android' and
+                                 n.get('text') == 'Viewing full screen' for n in nodes)
+            if fullscreen_tip:
+                button = next((n for n in nodes if n.get('package') == 'android' and
+                               n.get('text') == 'Got it' and n.get('clickable') == 'true'), None)
+                if button is not None:
+                    bounds = re.fullmatch(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', button.get('bounds', ''))
+                    if bounds is not None:
+                        l,t,r,b = map(int,bounds.groups())
+                        if l<r and t<b:
+                            command('shell','input','tap',str((l+r)//2),str((t+b)//2))
+                            print('Acknowledged OS fullscreen tutorial')
+                            time.sleep(.35)
+                            continue
+            for item in nodes:
                 if item.get('package') != package:
                     continue
                 for attr in ('content-desc', 'text'):

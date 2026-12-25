@@ -10,6 +10,10 @@ import android.util.Log
 import android.view.FrameMetrics
 import android.view.Window
 import androidx.compose.ui.test.*
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.test.platform.app.InstrumentationRegistry
+import android.graphics.Bitmap
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -136,7 +140,14 @@ class DenseProjectInteractionTest {
             }
             repeat(3) { i ->
                 timed("velocity-open", i) {
-                    ui.onNodeWithContentDescription("Swipe up to show velocity lane").performClick()
+                    val grip = ui.onNodeWithContentDescription("Swipe up to show velocity lane")
+                    // Real touch motion on a small grip must escape the grip's bounds to
+                    // cross touch slop. Also exercise the actual accessibility action.
+                    when(i){
+                        0->grip.performClick()
+                        1->grip.performTouchInput{down(center);moveTo(center-Offset(0f,120f),150L);up()}
+                        else->grip.performSemanticsAction(SemanticsActions.OnClick){it()}
+                    }
                     waitFor("Velocity lane.")
                 }
                 timed("velocity-expand", i) {
@@ -177,6 +188,26 @@ class DenseProjectInteractionTest {
             // note timing, track layout, velocity, CC7, CC64 and programs must survive byte-for-byte.
             val exported = checkNotNull(resolver.openInputStream(out)).use { it.readBytes() }
             assertArrayEquals(bytes, exported)
+        } catch(failure:Throwable) {
+            // Capture the entire device including Android overlays, before home cleanup.
+            // Evidence is opt-in for the disposable runner, synthetic project only.
+            if(InstrumentationRegistry.getArguments().getString("minidawEvidence")=="true"){
+                runCatching{
+                    Log.e("MiniDawFrame","Dense test UI just before cleanup: "+
+                            ui.onRoot(useUnmergedTree=true).printToString().take(8000))
+                    val image=InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+                    if(image!=null){
+                        val uri=checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,ContentValues().apply{
+                            put(MediaStore.MediaColumns.DISPLAY_NAME,"dense-failure.png")
+                            put(MediaStore.MediaColumns.MIME_TYPE,"image/png")
+                            put(MediaStore.MediaColumns.RELATIVE_PATH,"Download/minidaw-ui-evidence/")
+                        }))
+                        checkNotNull(resolver.openOutputStream(uri)).use{check(image.compress(Bitmap.CompressFormat.PNG,100,it))}
+                        image.recycle()
+                    }
+                }
+            }
+            throw failure
         } finally {
             val id = ui.runOnIdle { model.current?.id }
             if (id != null) {

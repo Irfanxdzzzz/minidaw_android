@@ -132,6 +132,11 @@ jobs:
           "$adb" shell wm density 420
           "$adb" shell settings put system accelerometer_rotation 0
           "$adb" shell settings put system user_rotation 1
+          # API35's first-use fullscreen tutorial covers the app and consumes taps.
+          # Mark the OS education as seen on this disposable emulator only.
+          "$adb" shell settings put secure immersive_mode_confirmations confirmed
+          "$adb" shell settings get secure immersive_mode_confirmations | tr -d '\r' | grep -Fx confirmed
+          { "$adb" shell wm size; "$adb" shell wm density; "$adb" shell dumpsys input | grep -E 'SurfaceOrientation|DisplayViewport' || :; } > "$out/display.txt"
           for scale in window_animation_scale transition_animation_scale animator_duration_scale; do
             "$adb" shell settings put global "$scale" 0
           done

@@ -366,7 +366,7 @@ internal data class RecordingTarget(val channel:Int,val instrument:String)
     var search by remember{mutableStateOf("")}
     var name by remember{mutableStateOf("")}
     val instruments=remember(search){gmInstruments.withIndex().filter{it.value.contains(search,ignoreCase=true)}}
-    Modal("Add channel",onDismiss,"Create channel",channel in available,{
+    Modal("Create MIDI channel",onDismiss,"Create channel",channel in available,{
         onAdd(name.trim().ifBlank{if(channel==9)"Drums" else gmInstruments[program]},channel,if(channel==9)0 else program)
     }){
         Text("Create a new instrument on an unused MIDI channel.",color=TextMuted,fontSize=12.sp)
