@@ -89,6 +89,8 @@ fun EditorScreen(
     onExport:()->Unit,
     engine:SoundFontEngine,
     onPickSoundFont:()->Unit,
+    onRestoreSoundFont:(()->Unit)?=null,
+    soundFontStatus:String?=null,
     onTakeCheckpoint:(PendingChannelTake?)->Unit={},
     recoveredTake:PendingChannelTake?=null
 ) {
@@ -174,6 +176,7 @@ fun EditorScreen(
     var clipTarget by remember{mutableStateOf<EditorContext?>(null)}
     var message by remember{mutableStateOf("")}
     val held=remember{mutableMapOf<VoiceKey,LiveNote>()}
+    val auditionTickets=remember{mutableMapOf<VoiceKey,Long>()}
     var recordTrackId by remember{mutableStateOf<Long?>(recoveredTake?.notes?.firstOrNull()?.trackId)}
     var recordChannel by remember{mutableStateOf<Int?>(recoveredTake?.channel)}
     var takeId by remember{mutableStateOf<String?>(recoveredTake?.id)}
@@ -350,7 +353,7 @@ fun EditorScreen(
         val overrideValue=livePedalOverride
         if(overrideValue!=null){
             // Restore the backing track's actual authored pedal during live navigation.
-            val restore=if(silenceBacking)0 else model.channelStateAt(channel,cursorTick()).sustain
+            val restore=if(silenceBacking)0 else model.playbackView().channelStateAt(channel,cursorTick()).sustain
             engine.controlChange(channel,64,restore)
             if(recording && commit && overrideValue>=64){takeControls.add(RecordedControl(recordTrackId?:trackId,recordChannel?:channel,clockTick(),64,0));takeDirty[0]=true}
             livePedalOverride=null
@@ -445,20 +448,22 @@ fun EditorScreen(
         if(id==trackId||recording||transportPending||takeCommitPending||takeFailure)return
         releaseHeld(silenceBacking=!playing)
         if(!songView)savedRolls[trackId]=rollViewport.value
-        val newTrack=model.tracks.firstOrNull{it.id==id}?:return
-        trackId=id
+        val resolved=model.pedalLaneForTrack(id)?:id
+        val newTrack=model.tracks.firstOrNull{it.id==resolved}?:return
+        trackId=newTrack.id
         val channels=newTrack.channels()
         if(channel !in channels&&channels.isNotEmpty())channel=channels.first()
         selection=emptySet();ccSelected=null;sustainSelected=null
     }
     fun createAt(id:Long,tick:Long,onGridLine:Boolean=false){
         if(recording||editBusy||transportPending||takeCommitPending||takeFailure)return
-        selectTrack(id);contextTarget=null;clipTarget=null;dialog=null
+        val resolved=model.pedalLaneForTrack(id)?:id
+        selectTrack(resolved);contextTarget=null;clipTarget=null;dialog=null
         val step=if(onGridLine)1L else grid
         var placed=0L
         update(after={ok->if(ok){selection=emptySet();setCursor(placed)}}){
-            val created=editor.createDefaultClip(id,tick,step)
-            placed=editor.project.clipsForTrack(id).first{it.id==created}.startTick
+            val created=editor.createDefaultClip(resolved,tick,step)
+            placed=editor.project.clipsForTrack(resolved).first{it.id==created}.startTick
         }
     }
     fun openAutomation(id:Long,ch:Int,clip:MidiClip){
@@ -483,10 +488,12 @@ fun EditorScreen(
     fun openRoll(id:Long,atTick:Long?=null,preserveSelection:Boolean=false,clip:MidiClip?=null){
         if(recording||transportPending||takeCommitPending||takeFailure)return
         if(clip==null){
+            val resolved=model.pedalLaneForTrack(id)?:id
             val tick=atTick?:cursorTick()
-            val existing=model.clipsForTrack(id).firstOrNull{tick>=it.startTick&&tick<it.endTick}
-            if(existing!=null){openRoll(id,existing.sourceAt(tick),preserveSelection,existing);return}
-            createAt(id,tick);return
+            val existing=model.clipsForTrack(resolved).firstOrNull{tick>=it.startTick&&tick<it.endTick}
+            if(existing!=null){openRoll(resolved,existing.sourceAt(tick),preserveSelection,existing);return}
+            // Opening a track in a gap only focuses the row; creation is an explicit action.
+            selectTrack(id);contextTarget=null;return
         }
         if(songView||automationView)velocityOpen=false
         model.sustainChannelForTrack(id)?.let{ch->openAutomation(id,ch,clip);return}
@@ -600,7 +607,7 @@ fun EditorScreen(
         stop()
         if(takeNotes.isNotEmpty()||takeControls.isNotEmpty()){message="Save the previous recording first.";return}
         val ch=target.channel
-        val representative=model.tracks.firstOrNull{model.sustainChannelForTrack(it.id)==null&&ch in it.channelNumbers}
+        val representative=model.tracks.firstOrNull{model.pedalLaneForTrack(it.id)==null&&ch in it.channelNumbers}
         if(representative==null){message="Choose an existing MIDI channel.";return}
         selectTrack(representative.id);channel=ch
         selectedClipId=null;automationView=false;velocityOpen=false;songView=true;selection=emptySet()
@@ -627,9 +634,20 @@ fun EditorScreen(
         if(!ready){message="Load a SoundFont to hear notes.";return}
         val actualChannel=if(recording)recordChannel?:ch else ch
         val voice=VoiceKey(actualChannel,key)
+        // Retrigger an audition-only voice. A physical key still held by touch or hardware
+        // must never be cut off by the audition timer.
+        val prior=held[voice]
+        if(prior?.owners==setOf(InputSource.AUDITION)){
+            if(!recording)finishVoice(voice,false)else finishVoice(voice,true)
+        }
         noteDownChannel(key,vel,ch,InputSource.AUDITION)
         val audition=held[voice]
-        scope.launch{delay(240);if(audition!=null&&held[voice]===audition)releaseOwner(voice,InputSource.AUDITION)}
+        val ticket=(auditionTickets[voice]?:0L)+1L
+        auditionTickets[voice]=ticket
+        scope.launch{delay(240);if(auditionTickets[voice]==ticket){
+            auditionTickets.remove(voice)
+            if(audition!=null&&held[voice]===audition)releaseOwner(voice,InputSource.AUDITION)
+        }}
     }
     fun addNote(key:Int,tick:Long){
         val id=track.id;val ch=channel;val velocity=defaultVelocity
@@ -637,30 +655,38 @@ fun EditorScreen(
         val end=clipBounds()?.let{rawEnd.coerceAtMost(it.last)}?:rawEnd
         if(!withinClip(tick,end))return
         val pending=NewMidiNote(id,ch,key,tick,end,velocity)
-        recordedPreview.add(pending)
-        update(after={recordedPreview.remove(pending)}){editor.insertNote(id,ch,key,tick,end,velocity)}
+        val optimistic=OptimisticInsert(pending)
+        val owner=interaction
+        owner.insertions.add(optimistic)
+        update(after={ok->
+            if(ok)optimistic.committed=model.noteIndex else owner.insertions.remove(optimistic)
+        }){editor.insertNote(id,ch,key,tick,end,velocity)}
         preview(key)
     }
     fun copySelected(){
         if(selection.isEmpty()){message="Select notes to copy.";return}
-        val snapshot=model;val ids=selection;val bounds=clipBounds()
+        val snapshot=model;val ids=selection;val bounds=clipBounds();val arrangementCopy=songView
         contextTarget=null
         scope.launch{
-            val result=withContext(Dispatchers.Default){runCatching{checkClipNotes(snapshot,ids,bounds);MidiClipboard.capture(snapshot,ids)}}
+            val result=withContext(Dispatchers.Default){runCatching{
+                checkClipNotes(snapshot,ids,bounds)
+                MidiClipboard.capture(snapshot,ids,timeline=arrangementCopy)
+            }}
             result.onSuccess{clip->clipboard=clip;if(!clip.isEmpty)message="${clip.size} notes copied. Hold a destination to paste."}
-                .onFailure{message=it.message?:"Copy failed."}
+                .onFailure{message="Copy failed: ${it.message?:"Invalid selection"}. Previous clipboard kept."}
         }
     }
     fun pasteAt(id:Long,tick:Long,key:Int?=null){
         val clip=clipboard
         if(clip.isEmpty)return
-        val bounds=if(!songView)clipBounds()else null
+        val arrangementPaste=songView
+        val bounds=if(arrangementPaste)null else clipBounds()
         if(bounds!=null&&(tick<bounds.first||tick>=bounds.last)){message="Choose a position inside the clip.";return}
         val safeKey=key?.coerceIn(clip.originKey-clip.minKey,127-(clip.maxKey-clip.originKey))
         var inserted=emptyList<MidiNote>()
         update(after={ok->if(ok){selection=inserted.map{it.onEventId}.toSet();message="Pasted ${inserted.size} notes."}}){
             if(bounds!=null)require(clip.minTrackOffset==0&&clip.maxTrackOffset==0&&clip.durationTicks<=bounds.last-tick){"Pasted notes would exceed the clip boundary"}
-            inserted=editor.pasteFrame(clip,id,tick,safeKey)
+            inserted=editor.pasteFrame(clip,id,tick,safeKey,timeline=arrangementPaste)
         }
         contextTarget=null
     }
@@ -764,7 +790,7 @@ fun EditorScreen(
             if(playheadState.longValue!=tick)playheadState.longValue=tick
             if(now-lastText>=250_000_000L){slowTick.longValue=tick;lastText=now}
             // Following is opt-in; never jump the viewport during ordinary pan/zoom/edit.
-            val displayTick=if(automationView)sourceCursor(tick)else if(songView)tick else model.sourceTickForTimeline(track.id,tick)
+            val displayTick=if(songView)tick else activeClip()?.sourceAt(tick)?:tick
             if(latestFollow&&displayTick>=viewLeft()+viewSpan()*9/10){
                 if(songView)changeArrangement((displayTick-viewSpan()/6).coerceAtLeast(0),arrangementSpan)
                 else if(automationView)changeAutomation(automationViewport.value.copy(left=(displayTick-viewSpan()/6).coerceAtLeast(0).toDouble()))
@@ -783,7 +809,7 @@ fun EditorScreen(
     val workspaceWidth=maxWidth
     val density=LocalDensity.current
     val bottomCutout=with(density){WindowInsets.displayCutout.getBottom(density).toDp()}
-    val showTransport=transportExpanded||recording||transportPending
+    val showTransport=showTransportChrome(transportExpanded,recording)
     val transportHeight=if(showTransport)48.dp else 18.dp
     val keyboardRange=(maxHeight-bottomCutout-transportHeight).value.coerceAtLeast(1f)
     val keyboardHeight=allocatePanes(keyboardRange,if(recording)pianoShare else 0f,0f,0f).piano
@@ -812,6 +838,7 @@ fun EditorScreen(
                             onContext={target->
                                 if(!recording&&!transportPending&&!takeCommitPending&&!takeFailure){
                                     if(trackId!=target.trackId)selectTrack(target.trackId)
+                                    if(playing)seek(target.tick)else setCursor(target.tick)
                                     selection=target.selection;contextTarget=EditorContext(target.trackId,target.tick,null,target.targetX,target.targetY,target.clip)
                                 }
                             },
@@ -820,7 +847,7 @@ fun EditorScreen(
                             onZoom={follow=false;zoomTime(it)},onAddTrack={dialog=EditorDialog.NEW_TRACK},
                             onAddChannelTrack={ch->if(!recording&&!transportPending&&!takeFailure){channel=ch;dialog=EditorDialog.NEW_CHANNEL_TRACK}},
                             onOpenSustain={ch->if(!recording&&!transportPending&&!takeFailure){channel=ch;openSustainChannel()}},
-                            selectedChannel=channel,
+                            selectedChannel=channel,onDismissContext={contextTarget=null},accessibleMarker={slowTick.longValue},
                             onClipChange=::editClip,
                             onCreateClip={id,tick->
                                 createAt(id,tick,true)
@@ -828,7 +855,7 @@ fun EditorScreen(
                             onOpenClip={clip->openRoll(clip.trackId,clip.sourceAt(clip.startTick),clip=clip)},
                             recordingPreview={recordedPreview},recordingTrack=recordTrackId,recordingChannel=recordChannel,
                             recordingStartTick=recordOriginTick,
-                            interactionLocked=recording||transportPending||takeCommitPending||takeFailure,
+                            interactionLocked=recording||transportPending||editBusy||takeCommitPending||takeFailure,
                             canPaste=!clipboard.isEmpty,modifier=Modifier.fillMaxSize(),
                             onViewportChange={l,v->contextTarget=null;follow=false;changeArrangement(l,v)},
                             playheadProvider={playheadState.longValue}
@@ -847,8 +874,8 @@ fun EditorScreen(
                             modifier=Modifier.fillMaxSize(),index=noteIndex,trackId=track.id,ghost=ghost,selected=selection,color=color,
                             viewport=rollViewport,ppq=model.ppq,duration=model.durationTicks,grid=grid,
                             timeBounds=clipBounds(),
-                            playheadProvider={model.sourceTickForTimeline(track.id,playheadState.longValue)},selectTool=selectTool,editable=!recording&&!editBusy&&!transportPending,interaction=interaction,
-                            onSeek={tick->contextTarget=null;if(!recording)seek(model.timelineTickForSource(track.id,tick))},
+                            playheadProvider={activeClip()?.sourceAt(playheadState.longValue)?:playheadState.longValue},selectTool=selectTool,editable=!recording&&!editBusy&&!transportPending,interaction=interaction,
+                            onSeek={tick->contextTarget=null;if(!recording)seek(activeClip()?.timelineAt(tick)?:tick)},
                             onAdd={k,t->contextTarget=null;selection=emptySet();if(!recording)addNote(k,t)},
                             onSelect={selection=it;contextTarget=null},
                             onTransform={ids,dt,dk,resize,done->contextTarget=null
@@ -869,7 +896,7 @@ fun EditorScreen(
                             onPreview={contextTarget=null;preview(it)},
                             onViewportChanged={contextTarget=null;follow=false;savedRolls[track.id]=rollViewport.value},
                             meters=remember(noteIndex){buildMeters(model)},
-                            recordedPreview={recordedPreview}
+                            recordedPreview={recordedPreview},timelineOffset=activeClip()?.offset?:0L,velocityVisible=velocityOpen
                         )
                     }
                     contextTarget?.let{target->
@@ -880,7 +907,7 @@ fun EditorScreen(
                                 add(MenuAction("Delete",enabled=!recording){deleteSelected()})
                                 add(MenuAction("Snap",enabled=!recording){snapSelected()})
                             }
-                            if(!clipboard.isEmpty && model.sustainChannelForTrack(target.trackId)==null)add(MenuAction("Paste",enabled=!recording){pasteAt(target.trackId,if(songView)model.sourceTickForTimeline(target.trackId,target.tick)else target.tick,target.key)})
+                            if(!clipboard.isEmpty && model.pedalLaneForTrack(target.trackId)==null)add(MenuAction("Paste",enabled=!recording){pasteAt(target.trackId,target.tick,target.key)})
                             if(songView){
                                 val clip=target.clip
                                 if(clip!=null)
@@ -923,7 +950,7 @@ fun EditorScreen(
                 if(!songView&&!automationView&&velocityOpen){
                     Box(Modifier.fillMaxWidth().height(heights.velocity.dp)){
                         VelocityCanvas(Modifier.fillMaxSize(),noteIndex,track.id,selection,color,rollViewport,
-                            model.ppq,{interaction.scrub.value?:model.sourceTickForTimeline(track.id,playheadState.longValue)},interaction,!recording&&!editBusy&&!transportPending,onEdit={ids,v,done->if(!recording){val bounds=clipBounds();changed(done){
+                            model.ppq,{interaction.scrub.value?:activeClip()?.sourceAt(playheadState.longValue)?:playheadState.longValue},interaction,!recording&&!editBusy&&!transportPending,onEdit={ids,v,done->if(!recording){val bounds=clipBounds();changed(done){
                                 checkClipNotes(editor.project,ids,bounds)
                                 editor.editNotes(ids.mapNotNull(editor.project.noteIndex::byId)){it.copy(velocity=v)}
                             }}else done(false)},onSelect={selection=it})
@@ -936,11 +963,18 @@ fun EditorScreen(
             if(!songView){
                 DirectionGrip(Modifier.align(AbsoluteAlignment.TopLeft)
                     .windowInsetsPadding(controlInsets.only(WindowInsetsSides.Left)).windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top))
-                    .size(48.dp),description=if(automationView)"Swipe down to close sustain editor" else "Swipe down to close piano roll",
+                    .width(48.dp).height(25.dp),description=if(automationView)"Swipe down to close sustain editor" else "Swipe down to close piano roll",
                     direction=1,label=null,onActivate=::backWorkspace)
+                // A closed velocity grip belongs to the note rail, never to the inline
+                // sustain lane. With velocity open, its entire target fits the actual lane.
+                // Padding keeps the pointer node stable while the lane opens or closes.
+                val velocityGripBottom=if(velocityOpen)0.dp else heights.sustain.dp
+                val velocityGripHeight=if(velocityOpen)heights.velocity.dp
+                    else minOf(48.dp,(paneRange-heights.sustain).coerceAtLeast(0f).dp)
                 if(!automationView)VelocityRailGrip(Modifier.align(AbsoluteAlignment.BottomLeft)
+                    .padding(bottom=velocityGripBottom)
                     .windowInsetsPadding(controlInsets.only(WindowInsetsSides.Left)).width(48.dp)
-                    .height(maxOf(48.dp,heights.velocity.dp)), velocityOpen,heights.velocity/paneRange,paneRange,
+                    .height(velocityGripHeight), velocityOpen,heights.velocity/paneRange,paneRange,
                     onChange={share->contextTarget=null;velocityOpen=share>0f;if(velocityOpen)veloShare=share.coerceIn(.10f,.95f)},
                     onTap={if(velocityOpen)dialog=EditorDialog.VELOCITY_MENU else {contextTarget=null;veloShare=.27f;velocityOpen=true}})
             }
@@ -956,9 +990,9 @@ fun EditorScreen(
             if(drawerExpanded){
                 val drawerWidth=minOf((workspaceWidth*.43f).coerceIn(120.dp,280.dp),(workspaceWidth-144.dp).coerceAtLeast(48.dp))
                 ChannelSettingsDrawer(Modifier.width(drawerWidth).fillMaxHeight().windowInsetsPadding(controlInsets.only(WindowInsetsSides.End)),
-                    controlIndex,channel,slowTick,ready,engine.soundFontName?:"Choose SF2",recording||transportPending||takeCommitPending||takeFailure,
+                    controlIndex,channel,slowTick,ready,soundFontStatus?:engine.soundFontName?:"Choose SF2",recording||transportPending||takeCommitPending||takeFailure,
                     onProgram={dialog=EditorDialog.PROGRAM},onVolume={dialog=EditorDialog.VOLUME},onPan={dialog=EditorDialog.PAN},
-                    onSoundFont={stop();onPickSoundFont()},onChannel={dialog=EditorDialog.CHANNEL},
+                    onSoundFont={stop();onPickSoundFont()},onRestoreSoundFont=onRestoreSoundFont?.let{restore->{stop();restore()}},onChannel={dialog=EditorDialog.CHANNEL},
                     onSustain={drawerExpanded=false;openSustainChannel()},onInput={dialog=EditorDialog.MIDI_INPUT},
                     onGrid={dialog=EditorDialog.SNAP},onProject={dialog=EditorDialog.PROJECT_MENU})
             }
@@ -1042,7 +1076,7 @@ fun EditorScreen(
                 add(MenuAction("Snap selection",enabled=!recording){snapSelected();if(dialog!=EditorDialog.SNAP)dialog=null})
                 add(MenuAction("Delete selection",enabled=!recording){deleteSelected();dialog=null})
             }
-            if(!clipboard.isEmpty && model.sustainChannelForTrack(track.id)==null)add(MenuAction("Paste at cursor",enabled=!recording){pasteAt(track.id,if(songView)cursorTick()else model.sourceTickForTimeline(track.id,cursorTick()));dialog=null})
+            if(!clipboard.isEmpty && model.pedalLaneForTrack(track.id)==null)add(MenuAction("Paste at cursor",enabled=!recording){pasteAt(track.id,if(songView)cursorTick()else sourceCursor());dialog=null})
             if(songView) {
                 add(MenuAction("Tracks","Open or configure a track"){dialog=EditorDialog.TRACK_LIST})
                 add(MenuAction("Add channel",enabled=!recording){dialog=EditorDialog.NEW_TRACK})
@@ -1082,7 +1116,7 @@ fun EditorScreen(
                 add(MenuAction("Smaller keys"){changeRoll(rollViewport.value.transform(.5,.5,.5,.5,1.0,1/1.45,model.ppq,model.durationTicks));dialog=null})
                 add(MenuAction(if(ghost)"Hide other tracks" else "Show other tracks"){ghost=!ghost;dialog=null})
             }
-            add(MenuAction("Go to playhead"){val t=((if(automationView)sourceCursor()else if(songView)cursorTick() else model.sourceTickForTimeline(track.id,cursorTick()))-viewSpan()/3).coerceAtLeast(0);if(songView)changeArrangement(t,arrangementSpan)else if(automationView)changeAutomation(automationViewport.value.copy(left=t.toDouble()))else changeRoll(rollViewport.value.copy(left=t.toDouble()));dialog=null})
+            add(MenuAction("Go to playhead"){val t=((if(automationView)sourceCursor()else if(songView)cursorTick() else sourceCursor())-viewSpan()/3).coerceAtLeast(0);if(songView)changeArrangement(t,arrangementSpan)else if(automationView)changeAutomation(automationViewport.value.copy(left=t.toDouble()))else changeRoll(rollViewport.value.copy(left=t.toDouble()));dialog=null})
             add(MenuAction(if(follow)"Stop following playhead" else "Follow playhead"){follow=!follow;dialog=null})
             add(MenuAction("Seek to tick",enabled=!recording){dialog=EditorDialog.SEEK})
         },{dialog=null})
@@ -1153,7 +1187,7 @@ fun EditorScreen(
         }
         EditorDialog.PROGRAM -> ProgramDialog(channel,channelState!!.program,channelState!!.bankMsb,channelState!!.bankLsb,dialogTick,{dialog=null}) {program,msb,lsb,tick->
             if(playing)stop()
-            val id=track.id;val ch=channel
+            val ch=channel;val id=model.tracks.firstOrNull{model.pedalLaneForTrack(it.id)==null&&ch in it.channelNumbers}?.id?:track.id
             update(after={ok->if(ok){
                 if(!engine.setInstrument(ch,msb*128+lsb,program))message="Instrument saved; check SoundFont availability."
                 else if(ready&&ch!=9&&!engine.hasPreset(msb*128+lsb,program))message="This SoundFont may not contain that preset."
@@ -1165,7 +1199,7 @@ fun EditorScreen(
             val cc=if(volume)7 else 10
             ChannelValueDialog(if(volume)"Channel ${channel+1} volume • CC7" else "Channel ${channel+1} pan • CC10",
                 if(volume)channelState!!.volume else channelState!!.pan,dialogTick,{dialog=null}) {value,tick->
-                val id=track.id;val ch=channel
+                val ch=channel;val id=model.tracks.firstOrNull{model.pedalLaneForTrack(it.id)==null&&ch in it.channelNumbers}?.id?:track.id
                 update(after={ok->if(ok)engine.controlChange(ch,cc,value)}){editor.setChannelControl(id,ch,tick,cc,value)}
                 dialog=null
             }
@@ -1212,7 +1246,7 @@ fun EditorScreen(
             if(available==null)ActionMenu("Loading notes",emptyList(),{dialog=null})
             else SelectNotesDialog(available.orEmpty(),selection,{dialog=null}){ids->selection=ids;dialog=null}
         }
-        EditorDialog.SEEK -> SeekDialog(dialogTick,{dialog=null}){tick->seek(tick);val l=((if(automationView)sourceCursor(tick)else if(songView)tick else model.sourceTickForTimeline(track.id,tick))-viewSpan()/3).coerceAtLeast(0);if(songView)changeArrangement(l,arrangementSpan)else if(automationView)changeAutomation(automationViewport.value.copy(left=l.toDouble()))else changeRoll(rollViewport.value.copy(left=l.toDouble()));dialog=null}
+        EditorDialog.SEEK -> SeekDialog(dialogTick,{dialog=null}){tick->seek(tick);val l=((if(automationView)sourceCursor(tick)else if(songView)tick else sourceCursor(tick))-viewSpan()/3).coerceAtLeast(0);if(songView)changeArrangement(l,arrangementSpan)else if(automationView)changeAutomation(automationViewport.value.copy(left=l.toDouble()))else changeRoll(rollViewport.value.copy(left=l.toDouble()));dialog=null}
         EditorDialog.NOTES -> {
             val bounds=clipBounds()
             val notes by produceState<List<MidiNote>?>(null,noteIndex,track.id,bounds){
@@ -1220,7 +1254,7 @@ fun EditorScreen(
                     else noteIndex.query(track.id,bounds.first,bounds.last)}
             }
             if(notes==null)ActionMenu("Loading notes",emptyList(),{dialog=null})
-            else NotesDialog(notes.orEmpty(),selection.asSequence().mapNotNull(noteIndex::byId).firstOrNull{it.trackId==track.id},channel,(if(songView)dialogTick else model.sourceTickForTimeline(track.id,dialogTick)).let{t->bounds?.let{t.coerceIn(it.first,(it.last-1).coerceAtLeast(it.first))}?:t},defaultVelocity,model.ppq,{dialog=null},
+            else NotesDialog(notes.orEmpty(),selection.asSequence().mapNotNull(noteIndex::byId).firstOrNull{it.trackId==track.id},channel,(if(songView)dialogTick else sourceCursor(dialogTick)).let{t->bounds?.let{t.coerceIn(it.first,(it.last-1).coerceAtLeast(it.first))}?:t},defaultVelocity,model.ppq,{dialog=null},
             onSelect={n->selection=setOf(n.onEventId);val v=rollViewport.value;changeRoll(v.copy(left=(n.startTick-v.span/4).coerceAtLeast(0.0),top=n.key+v.pitches/2))},
             onSave={n,key,start,end,velocity,ch->
                 if(!recording){
@@ -1238,7 +1272,7 @@ fun EditorScreen(
         EditorDialog.CC_LIST -> {
             val c=if(automationView)activeClip() else null
             val bounds=c?.let{it.sourceAt(it.startTick)..it.sourceAt(it.endTick)}
-            val points by produceState<List<CcPoint>?>(null,controlIndex,channel,c){value=null;value=withContext(Dispatchers.Default){controlIndex.query(channel,64,bounds?.first?:0,bounds?.let{it.last-1}?:model.durationTicks).filter{c==null||!model.isRecordedTake(it.trackId)}.map{entry->
+            val points by produceState<List<CcPoint>?>(null,controlIndex,channel,c){value=null;value=withContext(Dispatchers.Default){controlIndex.query(channel,64,bounds?.first?:0,bounds?.let{it.last-1}?:model.durationTicks).filter{!model.isRecordedTake(it.trackId)}.map{entry->
                 val m=entry.event.message as MidiMessage.Channel
                 CcPoint(entry.trackId,entry.event.id,c?.timelineAt(entry.event.tick)?:entry.event.tick,m.data2)
             }}}
@@ -1248,7 +1282,7 @@ fun EditorScreen(
                         if(c!=null && t !in c.startTick until c.endTick)message="Pedal point is outside this clip"
                         else ccEdit(p?.let{it.copy(tick=c?.sourceAt(it.tick)?:it.tick)},c?.sourceAt(t)?:t,v)
                     }
-                },onDelete={p->if(!recording)deleteCc(p)},loaded=points!=null)
+                },onDelete={p->if(!recording)deleteCc(p)},loaded=points!=null,tickRange=c?.let{it.startTick until it.endTick})
         }
         EditorDialog.PLAY_NOTE -> ValueDialog("Play MIDI key",60,0,127,"The note plays with the selected channel instrument. In record mode it is recorded.", {dialog=null}){key->preview(key);dialog=null}
         EditorDialog.MIDI_INPUT -> MidiInputDialog(hardware,hardwareStatus,channel,{dialog=null},onDisconnect={
@@ -1273,9 +1307,9 @@ fun EditorScreen(
         )
         EditorDialog.RECORD_TARGET -> {
             val targets=remember(model.noteIndex,dialogTick){
-                model.tracks.asSequence().filter{model.sustainChannelForTrack(it.id)==null}
+                model.tracks.asSequence().filter{model.pedalLaneForTrack(it.id)==null}
                     .flatMap{it.channelNumbers.asSequence()}.distinct().sorted().map{ch->
-                        val state=model.channelStateAt(ch,dialogTick)
+                        val state=model.playbackView().channelStateAt(ch,dialogTick)
                         RecordingTarget(ch,if(ch==9)"Drums" else gmInstruments[state.program])
                     }.toList()
             }
@@ -1478,13 +1512,17 @@ private fun TempoChip(model:MidiProject,slowTick:LongState,enabled:Boolean,onCli
     val bpm=model.bpmAt(tick).roundToInt()
     Box(Modifier.width(60.dp).height(48.dp).semantics{contentDescription="Edit tempo";stateDescription="$bpm BPM"}
         .clickable(enabled=enabled,role=Role.Button,onClick=onClick),contentAlignment=Alignment.Center){
-        Text("$bpm BPM",fontSize=11.sp,color=if(enabled)Color.White else TextMuted)
+        val ink=if(enabled)Color.White else TextMuted
+        if(LocalDensity.current.fontScale>1.25f)Column(horizontalAlignment=Alignment.CenterHorizontally){
+            Text(bpm.toString(),fontSize=10.sp,lineHeight=11.sp,color=ink,maxLines=1,softWrap=false)
+            Text("BPM",fontSize=8.sp,lineHeight=9.sp,color=ink,maxLines=1,softWrap=false)
+        }else Text("$bpm BPM",fontSize=11.sp,color=ink,maxLines=1,softWrap=false)
     }
 }
 
 @Composable private fun ChannelSettingsDrawer(modifier:Modifier,index:MidiControlIndex,channel:Int,cursor:LongState,
     ready:Boolean,font:String,locked:Boolean,onProgram:()->Unit,onVolume:()->Unit,onPan:()->Unit,
-    onSoundFont:()->Unit,onChannel:()->Unit,onSustain:()->Unit,onInput:()->Unit,onGrid:()->Unit,onProject:()->Unit){
+    onSoundFont:()->Unit,onRestoreSoundFont:(()->Unit)?=null,onChannel:()->Unit,onSustain:()->Unit,onInput:()->Unit,onGrid:()->Unit,onProject:()->Unit){
     val state=index.stateAt(channel,cursor.longValue)
     Column(modifier.background(Panel).verticalScroll(rememberScrollState())){
         Text("Channel ${channel+1}",Modifier.padding(12.dp).semantics{heading()},fontSize=14.sp,fontWeight=FontWeight.Medium)
@@ -1493,12 +1531,13 @@ private fun TempoChip(model:MidiProject,slowTick:LongState,enabled:Boolean,onCli
             MenuAction("Volume","CC7 · ${state.volume}",enabled=!locked,action=onVolume),
             MenuAction("Pan","CC10 · ${state.pan}",enabled=!locked,action=onPan),
             MenuAction("SoundFont",if(ready)font else "Choose SF2",enabled=!locked,action=onSoundFont),
+            onRestoreSoundFont?.let{MenuAction("Use included SoundFont",enabled=!locked,action=it)},
             MenuAction("MIDI channel","Channel ${channel+1}",enabled=!locked,action=onChannel),
             MenuAction("Sustain Pedal","CC64",enabled=!locked,action=onSustain),
             MenuAction("MIDI input",enabled=!locked,action=onInput),
             MenuAction("Grid & snap",enabled=!locked,action=onGrid),
             MenuAction("Project settings",enabled=!locked,action=onProject)
-        )
+        ).filterNotNull()
         actions.forEach{item->
             Column(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=item.enabled,role=Role.Button,onClick=item.action)
                 .padding(horizontal=12.dp,vertical=8.dp)){

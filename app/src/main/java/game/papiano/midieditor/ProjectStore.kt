@@ -147,12 +147,14 @@ class ProjectStore(private val directory: File) {
     // Public .mid files never contain this private metadata. Track ordinals survive SMF reparse.
     private fun writeClips(out:DataOutputStream, clips:List<MidiClip>) {
         require(clips.size in 1..65536){"Too many arrangement clips"}
-        val extended=clips.any{it.automationOrigin!=it.sourceStart||it.deleted}
-        out.writeInt(if(extended)CLIP_MAGIC_2 else CLIP_MAGIC);out.writeInt(clips.size)
+        val owners=clips.any{it.pedalOwner}
+        val extended=owners || clips.any{it.automationOrigin!=it.sourceStart||it.deleted}
+        out.writeInt(if(owners)CLIP_MAGIC_3 else if(extended)CLIP_MAGIC_2 else CLIP_MAGIC);out.writeInt(clips.size)
         for(c in clips) {
             out.writeLong(c.id);out.writeLong(c.trackId);out.writeLong(c.sourceStart);out.writeLong(c.sourceEnd)
             out.writeLong(c.startTick);out.writeLong(c.endTick);out.writeLong(c.offset)
             if(extended){out.writeLong(c.automationOrigin);out.writeBoolean(c.deleted)}
+            if(owners)out.writeBoolean(c.pedalOwner)
         }
     }
     private fun trailer(input:DataInputStream):Int? {
@@ -162,10 +164,11 @@ class ProjectStore(private val directory: File) {
     }
     private fun readMetadata(input:DataInputStream):Pair<List<MidiClip>,String?> {
         var magic=trailer(input)
-        val clips=if(magic==CLIP_MAGIC || magic==CLIP_MAGIC_2){
-            val extended=magic==CLIP_MAGIC_2
+        val clips=if(magic==CLIP_MAGIC || magic==CLIP_MAGIC_2 || magic==CLIP_MAGIC_3){
+            val owners=magic==CLIP_MAGIC_3
+            val extended=magic!=CLIP_MAGIC
             val n=input.readInt();require(n in 1..65536){"Invalid arrangement size"}
-            List(n){ val c=MidiClip(input.readLong(),input.readLong(),input.readLong(),input.readLong(),input.readLong(),input.readLong(),input.readLong());if(extended)c.copy(automationOrigin=input.readLong(),deleted=input.readBoolean()) else c }.also{magic=trailer(input)}
+            List(n){ val c=MidiClip(input.readLong(),input.readLong(),input.readLong(),input.readLong(),input.readLong(),input.readLong(),input.readLong());if(extended)c.copy(automationOrigin=input.readLong(),deleted=input.readBoolean(),pedalOwner=owners && input.readBoolean()) else c }.also{magic=trailer(input)}
         }else emptyList()
         val take=if(magic==TAKE_MAGIC)input.readUTF().also{require(UUID.fromString(it).toString()==it);magic=trailer(input)}else null
         require(magic==null){"Invalid project metadata"}
@@ -225,6 +228,7 @@ class ProjectStore(private val directory: File) {
 
     companion object {
         private const val TAKE_MAGIC = 0x54414b31 // TAK1
+        private const val CLIP_MAGIC_3 = 0x434c5033 // CLP3: durable canonical pedal ownership
         private const val CLIP_MAGIC_2 = 0x434c5032 // CLP2: retain pedal inheritance across split
         private const val CLIP_MAGIC = 0x434c5031 // CLP1
         private const val MAGIC = 0x4d445731 // MDW1

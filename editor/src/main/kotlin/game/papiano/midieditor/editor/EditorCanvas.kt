@@ -69,7 +69,12 @@ internal class DragGroup(val ids:Set<Long>,val preview:List<MidiNote>,val frame:
 internal data class DragDraft(val group:DragGroup,val dt:Long,val dk:Int)
 private class VelocityDraft(val ids:Set<Long>,val notes:List<MidiNote>,val value:Int)
 /** Roll + automation lanes observe the same playhead and note manipulation until commit. */
+internal class OptimisticInsert(val note:NewMidiNote){
+    var committed by mutableStateOf<MidiNoteIndex?>(null,referentialEqualityPolicy())
+}
 internal class RollInteraction{
+    val insertions=mutableStateListOf<OptimisticInsert>()
+    val velocityRevision=mutableStateOf<MidiNoteIndex?>(null,referentialEqualityPolicy())
     // Three bounded entries (active roll, ghost, velocity). Reopening a panel can immediately
     // reuse its last exact preview at this revision and viewport rather than rebuilding it.
     internal class Sample(val index:MidiNoteIndex,val trackId:Long?,val view:RollViewport,val budget:Int,val list:List<MidiNote>)
@@ -119,23 +124,23 @@ private fun limitPreview(width:Float,height:Float):Int =
  */
 @Composable
 private fun rememberNotePreview(index:MidiNoteIndex,trackId:Long?,viewport:State<RollViewport>,
-                                budget:IntState,pitches:Boolean,store:RollInteraction,slot:Int,enabled:Boolean=true):State<List<MidiNote>?>{
-    val sample=remember(index,trackId,pitches,store,slot){mutableStateOf(
-        store.samples[slot]?.takeIf{it.index===index && it.trackId==trackId && it.view==viewport.value}?.list,
+                                budget:IntState,pitches:Boolean,store:RollInteraction,slot:Int,enabled:Boolean=true):State<RollInteraction.Sample?>{
+    val sample=remember(trackId,pitches,store,slot){mutableStateOf(
+        store.samples[slot]?.takeIf{it.trackId==trackId},
         referentialEqualityPolicy())}
     val currentIndex by rememberUpdatedState(index)
     LaunchedEffect(index,trackId,viewport,pitches,enabled){
-        if(!enabled){sample.value=emptyList();return@LaunchedEffect}
+        if(!enabled){sample.value=null;return@LaunchedEffect}
         snapshotFlow{viewport.value to budget.intValue}.conflate().collectLatest{(v,maxItems)->
             val cached=store.samples[slot]
             if(cached!=null && cached.index===index && cached.trackId==trackId && cached.view==v && cached.budget==maxItems){
-                sample.value=cached.list;return@collectLatest
+                sample.value=cached;if(slot==2)store.velocityRevision.value=index;return@collectLatest
             }
             val prepared=withContext(Dispatchers.Default){
                 index.preview(trackId,v.startTick,v.endTick,if(pitches)v.lowKey else 0,
                     if(pitches)v.highKey else 127,maxItems.coerceAtLeast(1))
             }
-            if(currentIndex===index&&viewport.value==v&&budget.intValue==maxItems){store.samples[slot]=RollInteraction.Sample(index,trackId,v,maxItems,prepared);sample.value=prepared}
+            if(currentIndex===index&&viewport.value==v&&budget.intValue==maxItems){val next=RollInteraction.Sample(index,trackId,v,maxItems,prepared);store.samples[slot]=next;sample.value=next;if(slot==2)store.velocityRevision.value=index}
         }
     }
     return sample
@@ -178,7 +183,7 @@ internal fun PianoRollCanvas(
     selectTool:Boolean,editable:Boolean,interaction:RollInteraction,
     onSeek:(Long)->Unit,onAdd:(Int,Long)->Unit,onSelect:(Set<Long>)->Unit,
     onTransform:(Set<Long>,Long,Int,Boolean,(Boolean)->Unit)->Unit,onManipulate:()->Unit,onHold:(Long,Int,Float,Float)->Unit,
-    onPreview:(Int)->Unit,onViewportChanged:()->Unit,meters:List<Meter>,recordedPreview:()->List<NewMidiNote>
+    onPreview:(Int)->Unit,onViewportChanged:()->Unit,meters:List<Meter>,recordedPreview:()->List<NewMidiNote>,timelineOffset:Long=0L,velocityVisible:Boolean=false
 ){
     val den=LocalDensity.current
     val insets=WindowInsets.displayCutout.union(WindowInsets.safeGestures)
@@ -210,6 +215,7 @@ internal fun PianoRollCanvas(
     val marked=remember(trackId){mutableStateOf<DomainFrame?>(null)}
     val moveNote=interaction.moving
     val pending=interaction.submitted
+    val currentVelocityVisible by rememberUpdatedState(velocityVisible)
     val maskedIds=remember(trackId,interaction){derivedStateOf(referentialEqualityPolicy()){(moveNote.value?:pending.value)?.group?.ids}}
     // An edit's next index replaces the last preview; do not show its source positions for a frame.
     var previousIndex by remember(trackId){mutableStateOf(index,referentialEqualityPolicy())}
@@ -217,11 +223,15 @@ internal fun PianoRollCanvas(
         if(previousIndex!==index){
             val submitted=pending.value
             if(submitted!=null){
-                snapshotFlow{noteSample.value!=null}.first{it}
+                snapshotFlow{noteSample.value?.index===index&&(!currentVelocityVisible||interaction.velocityRevision.value===index)}.first{it}
                 if(pending.value===submitted)pending.value=null
             }else marked.value=null
             previousIndex=index
         }
+    }
+    LaunchedEffect(index,trackId){
+        snapshotFlow{noteSample.value?.index===index&&(!currentVelocityVisible||interaction.velocityRevision.value===index)}.first{it}
+        interaction.insertions.removeAll{it.committed!=null}
     }
     val draftSeek=interaction.scrub
     LaunchedEffect(selected){if(marked.value?.ids!=selected)marked.value=null}
@@ -297,7 +307,7 @@ internal fun PianoRollCanvas(
             val group=if(canEdit) {
                 val ids=existingFrame?.ids?:setOf(initialNote!!.onEventId)
                 val subset=if(existingFrame!=null){
-                    val visible=noteSample.value.orEmpty().filter{it.onEventId in ids}
+                    val visible=noteSample.value?.list.orEmpty().filter{it.onEventId in ids}
                     if(visible.isEmpty())ids.asSequence().take(1).mapNotNull(index::byId).toList()else visible
                 }else listOf(initialNote!!)
                 DragGroup(ids,subset,existingFrame,existingFrame?.minStart?:initialNote!!.startTick,
@@ -459,13 +469,13 @@ internal fun PianoRollCanvas(
             // Shared meter-aware bar marks; no beat/subdivision text. Measure actual label
             // widths against available viewport and clip, so dense zoom can never pile text up.
             val gap=with(den){8.dp.toPx()};val inset=with(den){4.dp.toPx()}
-            val marks=arrangementGrid(meters,v.startTick,v.endTick,g.gridWidth,
+            val marks=arrangementGrid(meters,(v.startTick+timelineOffset).coerceAtLeast(0L),(v.endTick+timelineOffset).coerceAtLeast(0L),g.gridWidth,
                 with(den){48.dp.toPx()},labelWidth={labelPaint.measureText(it.toString())},
                 labelInset=inset,labelGap=gap,labelStart=0f,labelEnd=g.gridWidth)
             labelPaint.color=0xFFB3B3B3.toInt()
             var rightEdge=Float.NEGATIVE_INFINITY
             marks.forEach{mark->
-                val x=g.x(mark.tick)
+                val x=g.x(mark.tick-timelineOffset)
                 if(x>=gutter&&x<=size.width){
                     bodyPaint.color=if(mark.strong)0xFF414141.toInt()else 0xFF282828.toInt()
                     native.drawLine(x,if(mark.strong)ruler-with(den){4.dp.toPx()} else ruler,x,size.height,bodyPaint)
@@ -477,7 +487,7 @@ internal fun PianoRollCanvas(
                     }
                 }
             }
-            val notes=noteSample.value.orEmpty()
+            val notes=noteSample.value?.list.orEmpty()
             val masked=maskedIds.value
             val rgb=color.toArgb()
             clipRect(gutter,ruler,size.width,size.height){
@@ -495,7 +505,7 @@ internal fun PianoRollCanvas(
                         native.drawText(midiKeyName(n.key),r.left+3,r.top+r.height*.77f,labelPaint)
                     }
                 }
-                if(ghost)ghostSample.value.orEmpty().forEach{if(it.trackId!=trackId)render(it,true)}
+                if(ghost)ghostSample.value?.list.orEmpty().forEach{if(it.trackId!=trackId)render(it,true)}
                 notes.forEach{if(masked?.contains(it.onEventId)!=true)render(it,false)}
             }
         }
@@ -512,6 +522,13 @@ internal fun PianoRollCanvas(
                 for(i in (takeNotes.size-512).coerceAtLeast(0) until takeNotes.size){
                     val n=takeNotes[i]
                     if(n.trackId==trackId&&n.endTick>=v.startTick&&n.startTick<=v.endTick&&n.key in v.lowKey..v.highKey){
+                        val r=g.rect(n.startTick,n.endTick,n.key);drawRect(color,r.topLeft,r.size)
+                    }
+                }
+                for(insert in interaction.insertions){
+                    if(insert.committed!=null && noteSample.value?.index===index)continue
+                    val n=insert.note
+                    if(n.trackId==trackId && n.endTick>=v.startTick && n.startTick<=v.endTick){
                         val r=g.rect(n.startTick,n.endTick,n.key);drawRect(color,r.topLeft,r.size)
                     }
                 }
@@ -557,7 +574,7 @@ internal fun VelocityCanvas(
     }}
     var prev by remember(trackId){mutableStateOf(index,referentialEqualityPolicy())}
     LaunchedEffect(index,trackId){
-        if(prev!==index){val old=pending.value;snapshotFlow{noteSample.value!=null}.first{it}
+        if(prev!==index){val old=pending.value;snapshotFlow{noteSample.value?.index===index}.first{it}
             if(old===pending.value)pending.value=null;prev=index}
     }
     Box(modifier.background(SurfaceDark).onSizeChanged{budget.intValue=(it.width/2).coerceIn(160,1000)}.semantics{contentDescription="Velocity lane. Drag a note bar up or down; exact values in Edit notes."}
@@ -573,7 +590,7 @@ internal fun VelocityCanvas(
                 val n=selectedOne?.takeIf{it.trackId==trackId && abs(g.x(it.startTick)-down.position.x)<=radius}
                     ?:index.nearestOnset(trackId,tick,max(tick-a,b-tick))?:return@awaitEachGesture
                 val ids=if(n.onEventId in selection)selection else setOf(n.onEventId)
-                val affected=if(ids.size==1)listOf(n)else noteSample.value.orEmpty().filter{it.onEventId in ids}
+                val affected=if(ids.size==1)listOf(n)else noteSample.value?.list.orEmpty().filter{it.onEventId in ids}
                 fun value(y:Float)=((1f-y/size.height.coerceAtLeast(1))*127).roundToInt().coerceIn(1,127)
                 var last=down;var v=value(last.position.y);draft.value=VelocityDraft(ids,affected,v)
                 var cancelled=false
@@ -608,7 +625,7 @@ internal fun VelocityCanvas(
             }
             clipRect(gutter,0f,size.width,size.height){
                 val hiddenIds=hidden.value
-                noteSample.value.orEmpty().forEach{n->
+                noteSample.value?.list.orEmpty().forEach{n->
                     if(hiddenIds?.contains(n.onEventId)==true)return@forEach
                     val x=g.x(n.startTick);if(x<gutter||x>size.width)return@forEach
                     val y=size.height*(1f-n.velocity/127f)
@@ -619,6 +636,13 @@ internal fun VelocityCanvas(
         Canvas(Modifier.matchParentSize().graphicsLayer()){
             val g=Metrics(viewport.value,size.width,size.height,gutter,0f)
             val x=g.x(cursor());if(x in gutter..size.width)drawLine(Color.White,Offset(x,0f),Offset(x,size.height),1.5f)
+            for(insert in interaction.insertions){
+                if(insert.committed!=null&&noteSample.value?.index===index)continue
+                val n=insert.note
+                if(n.trackId==trackId){
+                    val x=g.x(n.startTick);if(x in gutter..size.width)drawLine(color,Offset(x,size.height*(1f-n.velocity/127f)),Offset(x,size.height),1.6.dp.toPx())
+                }
+            }
             val velocityDraft=draft.value?:pending.value
             if(velocityDraft!=null){
                 val y=size.height*(1f-velocityDraft.value/127f)

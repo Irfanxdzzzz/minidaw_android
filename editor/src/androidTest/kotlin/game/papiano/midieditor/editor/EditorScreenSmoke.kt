@@ -178,8 +178,17 @@ class EditorScreenSmoke {
             rule.onNodeWithContentDescription("Close menu").performClick()
             openRollFromContext()
             tools("Sustain")
-            rule.onNodeWithContentDescription("Sustain options").performClick()
-            rule.onNodeWithText("Pedal on at cursor").performClick()
+            val sustain=rule.onNodeWithContentDescription("Sustain options")
+            val v=rule.onNodeWithContentDescription("Swipe up to show velocity lane")
+            val pedalBounds=sustain.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val velocityBounds=v.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            assertTrue("Collapsed velocity handle overlaps the independent sustain grip: $velocityBounds / $pedalBounds",
+                velocityBounds.bottom<=pedalBounds.top+1f || pedalBounds.bottom<=velocityBounds.top+1f ||
+                velocityBounds.right<=pedalBounds.left+1f || pedalBounds.right<=velocityBounds.left+1f)
+            // Real tap, not direct SemanticsActions.OnClick: the visible pedal
+            // control must win dispatch even with the adjacent velocity grip.
+            sustain.performTouchInput{click(center)}
+            rule.onNodeWithText("Pedal on at cursor").performScrollTo().performClick()
             rule.waitUntil(10_000){state.channelStateAt(0)[0].sustain==127}
             rule.runOnIdle {
                 assertEquals(127,state.channelStateAt(0)[0].sustain)
@@ -188,8 +197,22 @@ class EditorScreenSmoke {
                     m?.channel==0 && m.command==0xb0 && m.data1==64 && m.data2==127
                 })
             }
-            rule.onNodeWithContentDescription("Sustain options").performClick()
-            rule.onNodeWithText("Pedal off at cursor").performClick()
+            // Open velocity too, without closing sustain. Their two independent
+            // hit targets must remain in their own visual lanes, rather than
+            // expanding one target across the neighboring control.
+            v.performTouchInput{click(center)}
+            val openVelocity=rule.onNodeWithContentDescription("Velocity options").assertIsDisplayed()
+                .fetchSemanticsNode().boundsInRoot
+            val openSustain=sustain.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val actualVelocity=rule.onNodeWithContentDescription("Velocity lane.",substring=true)
+                .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val actualSustain=rule.onNodeWithContentDescription("Sustain track.",substring=true)
+                .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            assertTrue("Both lanes must retain separate stacked controls: $openVelocity / $openSustain",
+                openSustain.bottom<=openVelocity.top+1f && actualSustain.bottom<=actualVelocity.top+1f &&
+                    openVelocity.top>=actualVelocity.top-1f)
+            sustain.performTouchInput{click(center)}
+            rule.onNodeWithText("Pedal off at cursor").performScrollTo().performClick()
             rule.waitUntil(10_000){state.channelStateAt(0)[0].sustain==0}
             rule.runOnIdle { assertEquals(0,state.channelStateAt(0)[0].sustain) }
         } finally {engine.close()}

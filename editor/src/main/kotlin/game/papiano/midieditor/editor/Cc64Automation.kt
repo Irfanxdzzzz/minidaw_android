@@ -213,7 +213,8 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
                 val transient=draft.value?:pending.value?.drag
                 val hidden=transient?.original?.id
                 var lastX=gutter
-                var prior=data?.takeIf{it.viewport==v&&it.revision===index}?.startValue?:0
+                // Preserve the previous coherent trace until the new sample is ready.
+                var prior=data?.startValue?:0
                 val strength=with(den){1.6.dp.toPx()}
                 fun render(tick:Long,value:Int,real:CcPoint?,preview:Boolean){
                     val xx=x(tick)

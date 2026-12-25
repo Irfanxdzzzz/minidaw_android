@@ -203,6 +203,7 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
                 onOpen = model::open,
                 onRename = model::rename,
                 onDelete = model::delete,
+                onRestoreSoundFont={if(model.soundFontLoading)model.show("SoundFont is loading")else model.restoreDefaultSoundFont()},
                 onImport = { importMidi.launch(arrayOf("audio/midi", "audio/x-midi", "audio/mid", "audio/sp-midi", "application/x-midi", "application/octet-stream")) },
                 onPickSoundFont = {
                     if (model.soundFontLoading) model.show("SoundFont is loading")
@@ -218,6 +219,8 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
                     project = initialProject,
                     onProjectChange = model::update,
                     onTakeCheckpoint=model::checkpointTake,
+                    soundFontStatus=model.soundFontStatus,
+                    onRestoreSoundFont={if(model.soundFontLoading)model.show("SoundFont is loading")else model.restoreDefaultSoundFont()},
                     recoveredTake=model.recoveredTake(),
                     onHome = model::home,
                     onExport = { model.prepareExport()?.let(exportMidi::launch) },
@@ -267,7 +270,8 @@ private fun ProjectHome(
     onOpen: (String) -> Unit,
     onRename: (String, String) -> Unit,
     onDelete: (String) -> Unit,
-    onPickSoundFont: () -> Unit
+    onPickSoundFont: () -> Unit,
+    onRestoreSoundFont: () -> Unit
 ) {
     var dialog by remember { mutableStateOf<HomeDialog?>(null) }
     var homeMenu by remember { mutableStateOf(false) }
@@ -303,6 +307,7 @@ private fun ProjectHome(
                         homeMenu = false
                         onPickSoundFont()
                     })
+                    DropdownMenuItem(text={Text("Use included SoundFont")},onClick={homeMenu=false;onRestoreSoundFont()})
                 }
             }
         }

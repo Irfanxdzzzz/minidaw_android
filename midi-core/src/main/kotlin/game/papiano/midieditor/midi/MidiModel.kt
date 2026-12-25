@@ -66,7 +66,7 @@ data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>
         for (i in 1 until ids.size) require(ids[i] != ids[i - 1]) { "Duplicate MIDI event ID" }
         val channels = if (channelMask != 0) (0 until 16).filter { channelMask and (1 shl it) != 0 } else listOfNotNull(prefix)
         TrackSummary(ids, ids.firstOrNull() ?: Long.MAX_VALUE, ids.lastOrNull() ?: -1L, end, channels, channelMask != 0,
-            channels.singleOrNull()?.takeIf{!takeMarker && pedalOnly && (channelMask!=0 || pedalMarker)})
+            channels.singleOrNull()?.takeIf{!takeMarker && (pedalMarker || (pedalOnly && channelMask!=0))})
     }
     private val byId by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { events.associateBy { it.id } }
     internal fun eventById(eventId: Long): MidiEvent? = byId[eventId]
@@ -207,18 +207,37 @@ data class MidiProject(
     private val markedPedalRows by lazy { tracks.filter{t->t.metaEvents.any{e->
         val m=e.message as? MidiMessage.Meta;m?.type==0x04 && m.data==PEDAL_INSTRUMENT
     }}.mapTo(HashSet()){it.id} }
-    /** A newly recorded/imported controller on a normal note row is not a permanent
-     * instrument change. Protect explicitly marked or edited pedal rows, not this heuristic. */
-    fun isDedicatedPedalTrack(id:Long):Boolean=sustainChannelForTrack(id)!=null &&
-        (id in markedPedalRows || id in authoredRows)
-    fun sustainChannelForTrack(id:Long):Int? = tracksById[id]?.sustainRowChannel
-    fun sustainTrackForChannel(channel:Int):Long? = tracks.firstOrNull{it.sustainRowChannel==channel}?.id
+    /** Preserve the canonical editable lane even when adding another channel controller changes
+     * a source track's inferred shape. Aliased imported rows remain in the original SMF. */
+    private val explicitPedalRows by lazy { clipLayout.asSequence().filter { it.pedalOwner }.map { it.trackId }.toSet() }
+    private fun pedalCandidate(id:Long):Int? {
+        val track=tracksById[id]?:return null
+        return if(id in explicitPedalRows)track.channelNumbers.singleOrNull() else track.sustainRowChannel
+    }
+    private val canonicalPedals by lazy {
+        val rows=HashMap<Int,Long>()
+        // Explicit authorship wins, then a marked native lane, then original track order.
+        for(t in tracks)pedalCandidate(t.id)?.let { rows.putIfAbsent(it,t.id) }
+        for(t in tracks)if(t.id in markedPedalRows)pedalCandidate(t.id)?.let { rows[it]=t.id }
+        for(t in tracks)if(t.id in explicitPedalRows)pedalCandidate(t.id)?.let { ch ->
+            require(rows[ch] !in explicitPedalRows || rows[ch]==t.id){"Multiple editable pedal lanes on a channel"}
+            rows[ch]=t.id
+        }
+        rows
+    }
+    fun pedalLaneForTrack(id:Long):Long?=pedalCandidate(id)?.let { canonicalPedals[it] }
+    fun sustainChannelForTrack(id:Long):Int?=pedalCandidate(id)?.takeIf { canonicalPedals[it]==id }
+    fun sustainTrackForChannel(channel:Int):Long?=canonicalPedals[channel]
+    fun isDedicatedPedalTrack(id:Long):Boolean=pedalLaneForTrack(id)?.let { owner ->
+        owner!=id || id in markedPedalRows || id in authoredRows
+    } ?: false
     private val arrangement by lazy { ClipArrangement(this) }
     private val audible by lazy { arrangement.render() }
     fun clipsForTrack(trackId: Long): List<MidiClip> = arrangement.clipsFor(trackId)
     fun playbackView(): MidiProject = if (clipLayout.isEmpty()) this else audible
     val playbackDurationTicks: Long get() = playbackView().durationTicks
     fun sourceTickForTimeline(trackId: Long, tick: Long): Long = arrangement.toSource(trackId,tick)
+    internal fun visibleParts(n:MidiNote):List<MidiNote> = arrangement.visibleParts(n)
     fun timelineTickForSource(trackId: Long, tick: Long): Long = arrangement.toTimeline(trackId,tick)
     private val tracksById by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { tracks.associateBy { it.id } }
     internal fun eventById(trackId: Long, eventId: Long): MidiEvent? = tracksById[trackId]?.eventById(eventId)

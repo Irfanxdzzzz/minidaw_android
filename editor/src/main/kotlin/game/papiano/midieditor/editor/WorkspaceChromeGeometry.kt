@@ -15,3 +15,6 @@ internal fun railVelocityShare(start:Float,upPixels:Float,stagePixels:Float):Flo
     val next=(start+upPixels/stagePixels.coerceAtLeast(1f)).coerceIn(0f,.95f)
     return if(next<.045f)0f else next
 }
+
+/** A seek must not resize the viewport; only explicit expansion and recording own transport height. */
+internal fun showTransportChrome(expanded:Boolean,recording:Boolean):Boolean=expanded||recording

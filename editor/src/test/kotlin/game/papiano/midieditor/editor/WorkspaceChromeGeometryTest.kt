@@ -24,4 +24,15 @@ class WorkspaceChromeGeometryTest {
             assertEquals(.95f,railVelocityShare(.25f,390*d,300*d),.0001f)
         }
     }
+
+    @Test fun seekPendingCannotExpandExplicitlyCollapsedTransportChrome() {
+        // Recording is the only forced-open state, not a transient seek.
+        for(expanded in listOf(false,true))for(recording in listOf(false,true)) {
+            val before=showTransportChrome(expanded,recording)
+            val after=showTransportChrome(expanded,recording)
+            assertEquals(expanded||recording,before)
+            assertEquals(before,after)
+        }
+    }
+
 }

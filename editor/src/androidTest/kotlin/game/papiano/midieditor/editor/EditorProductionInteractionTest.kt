@@ -54,13 +54,13 @@ class EditorProductionInteractionTest {
     @After fun release() { engine.close() }
 
     private fun enter(duration: Long = 720L, height: MutableIntState = mutableIntStateOf(320),
-                      fontScale: Float = 1f, secondNote: Boolean = false, arrangementFixture: Boolean = false, emptyFixture: Boolean = false) {
+                      fontScale: Float = 1f, secondNote: Boolean = false, arrangementFixture: Boolean = false, emptyFixture: Boolean = false, initialFixture: MidiProject? = null) {
         val seed = MidiEditor(MidiProject.blank("Touch regression"))
         if (!arrangementFixture && !emptyFixture) seed.createClip(seed.project.tracks.first().id, 0L, 7680L)
         if (!emptyFixture) seed.insertNote(seed.project.tracks.first().id, 0, 60, 960L, if (arrangementFixture) 2880L else 960L + duration, 100)
         if (secondNote) seed.insertNote(seed.project.tracks.first().id, 0, 69, 2160L, 2400L, 81)
         if (arrangementFixture && !emptyFixture) seed.insertNote(seed.project.tracks.first().id, 0, 69, 3360L, 4800L, 81)
-        val initial = seed.project
+        val initial = initialFixture ?: seed.project
         changed.set(initial)
         rule.setContent {
             // Keep the same dp constraints whether adb gives the test Activity a portrait or landscape display.
@@ -77,7 +77,7 @@ class EditorProductionInteractionTest {
                 }
             }
         }
-        if (!arrangementFixture && !emptyFixture) {
+        if (initialFixture == null && !arrangementFixture && !emptyFixture) {
             // Open this known populated clip through the actual documented double-tap.
             // The separate arrangement split test exercises single-tap context actions.
             desc("MIDI arrangement.").performTouchInput{doubleClick(Offset(width*.07f,35f*pxPerDp))}
@@ -146,8 +146,12 @@ class EditorProductionInteractionTest {
         val corner=desc("Swipe down to close piano roll").fetchSemanticsNode().boundsInRoot
         val side=desc("Open settings drawer").fetchSemanticsNode().boundsInRoot
         for ((label,h) in listOf("velocity" to g,"close" to corner,"settings" to side)) {
+            // The top close grip must not overlap playable pitch keys. Its
+            // width and accessible action remain large; the vertical target is the ruler.
+            val minHeight=if(label=="close")24f else 46f
             assertTrue("$label must be a reachable corner target, not a full-width bar: $h",
-                h.width in (47f*pxPerDp-1)..(56f*pxPerDp+1) && h.height >= 46f*pxPerDp-1)
+                h.width in (47f*pxPerDp-1)..(56f*pxPerDp+1) && h.height >= minHeight*pxPerDp-1)
+            if(label=="close")assertTrue("Close grip must stay inside the enlarged ruler: $h",h.height<=40f*pxPerDp+1)
         }
         assertTrue("Hidden velocity must not reserve a lane below piano roll: $g / $closedRoll",
             g.bottom <= closedRoll.bottom+2 && g.top < closedRoll.bottom && g.center.x < closedRoll.left+closedRoll.width*.25f)
@@ -280,6 +284,11 @@ class EditorProductionInteractionTest {
         try {
             rule.waitUntil(5_000) { ink()?.let { it.left > before.right + 2 } == true }
         } finally { roll.performTouchInput { up() } }
+        // First observable draw following release must use either the optimistic
+        // destination or the committed one, not an empty or old-source sample.
+        val releasedInk=ink()
+        assertNotNull("No blank preview in the first observed release frame",releasedInk)
+        assertTrue("Old note must not return during revision preparation: $releasedInk",releasedInk!!.left>before.right+2)
         rule.waitUntil(10_000) { changed.get().notes().singleOrNull()?.startTick?.let { it > original.startTick } == true }
         val after = changed.get().notes().single()
         assertEquals(original.onEventId, after.onEventId)
@@ -668,9 +677,10 @@ class EditorProductionInteractionTest {
             val m=it.event.message as? MidiMessage.Channel
             if(m?.command==0xb0 && m.channel==0 && m.data1==64)it.event.tick to m.data2 else null
         }
-        // A nonzero half-pedal value is carried faithfully until the authored clip end;
-        // exporters may not emit a spurious off/on pulse at an adjacent split.
-        val expectedPedal=if(beforeSplit.last().second==0)beforeSplit else beforeSplit+listOf(1920L to 0)
+        // CC64 values 0–63 already mean pedal released. Preserve that exact
+        // raw value, without inserting a redundant synthetic zero. A held pedal
+        // at the final boundary would instead need a real terminal release.
+        val expectedPedal=if(beforeSplit.last().second<64)beforeSplit else beforeSplit+listOf(1920L to 0)
         assertEquals(expectedPedal,exportedPedal)
     }
 
@@ -875,9 +885,16 @@ class EditorProductionInteractionTest {
         assertTrue(changed.get().clipsForTrack(original.tracks.first().id).isEmpty())
         rule.onAllNodes(isDialog()).assertCountEquals(0)
         val timeline=desc("MIDI arrangement.")
-        // This tap lands just after the middle bar line, not in the empty-row '+' hit box.
+        // Retarget while the previous + action is still visible: a stale action must
+        // never create at the old line during the double-tap arbitration interval.
+        val ruler=desc("Timeline ruler. Tap or drag to seek.")
+        fun mark()=ruler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
+        timeline.performTouchInput{click(Offset(width*.252f,35f*pxPerDp))}
+        awaitDesc("+ New clip")
+        assertEquals("Grid tick 3840",mark())
         timeline.performTouchInput{click(Offset(width*.502f,35f*pxPerDp))}
         awaitDesc("+ New clip")
+        assertEquals("Grid tick 7680",mark())
         desc("+ New clip").performClick()
         rule.waitUntil(10_000){changed.get().clipsForTrack(original.tracks.first().id).size==1}
         val clip=changed.get().clipsForTrack(original.tracks.first().id).single()
@@ -895,6 +912,150 @@ class EditorProductionInteractionTest {
         awaitDesc("MIDI arrangement.")
         roll.assertDoesNotExist()
         assertEquals(original,changed.get())
+    }
+
+
+    @Test fun browsingAnEmptyTrackAndAccessibleOpenNeverCreateImplicitClip() {
+        enter(emptyFixture=true)
+        val original=changed.get()
+        val timeline=desc("MIDI arrangement.")
+        desc("Editing tools").performClick()
+        rule.onNode(hasText("Tracks") and hasAnyAncestor(isDialog())).performScrollTo().performClick()
+        rule.onNode(hasText("Piano") and hasAnyAncestor(isDialog())).performScrollTo().performClick()
+        rule.waitForIdle()
+        timeline.assertIsDisplayed()
+        roll.assertDoesNotExist()
+        assertEquals("Opening a track is navigation, not an edit",original,changed.get())
+        val action=timeline.fetchSemanticsNode().config[SemanticsActions.CustomActions].single {
+            it.label=="Open selected track"
+        }
+        rule.runOnIdle { action.action() }
+        rule.waitForIdle()
+        timeline.assertIsDisplayed()
+        assertEquals("The accessible route must never create a clip implicitly",original,changed.get())
+    }
+
+    @Test fun nearbyDifferentClipTapsAreNotADoubleTapAndEmptyDoubleTapDoesNotCreate() {
+        val seed=MidiEditor(MidiProject.blank("Exact touch ownership"))
+        val id=seed.project.tracks.first().id
+        seed.createClip(id,0,1920)
+        seed.createClip(id,1920,3840)
+        val original=seed.project
+        enter(initialFixture=original)
+        val timeline=desc("MIDI arrangement.")
+        timeline.performTouchInput {
+            val first=Offset(width*1680f/15360f,35f*pxPerDp)
+            val second=Offset(width*2160f/15360f,35f*pxPerDp)
+            click(first);advanceEventTime(50);click(second)
+        }
+        awaitDesc("Edit")
+        timeline.assertIsDisplayed();roll.assertDoesNotExist()
+        assertEquals(original,changed.get())
+        desc("Edit").performClick()
+        awaitDesc("Piano roll.")
+        val c=original.clipsForTrack(id).last()
+        assertEquals("Clip source ticks ${c.sourceAt(c.startTick)} to ${c.sourceAt(c.endTick)}",
+            roll.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription])
+        desc("Back to arrangement").performClick()
+        timeline.performTouchInput { doubleClick(Offset(width*.52f,35f*pxPerDp)) }
+        rule.waitForIdle()
+        timeline.assertIsDisplayed();roll.assertDoesNotExist()
+        assertEquals("An empty double tap may select a grid line, never create a clip",original,changed.get())
+    }
+
+    @Test fun rulerSubSlopJitterKeepsDownLineAndHiddenTransportBodyStaysPut() {
+        enter(emptyFixture=true)
+        val timeline=desc("MIDI arrangement.")
+        val ruler=desc("Timeline ruler. Tap or drag to seek.")
+        val original=changed.get()
+        desc("Hide transport").performClick()
+        awaitDesc("Swipe up to restore transport")
+        val hidden=timeline.fetchSemanticsNode().boundsInRoot
+        ruler.performTouchInput {
+            val target=width*.25f
+            down(Offset(target+1.5f*pxPerDp,height-2f))
+            moveBy(Offset(-3f*pxPerDp,0f));up()
+        }
+        rule.waitUntil(10_000){
+            ruler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]=="Grid tick 3840"
+        }
+        assertEquals("A stopped seek must preserve explicitly collapsed transport",hidden,timeline.fetchSemanticsNode().boundsInRoot)
+        desc("Swipe up to restore transport").assertIsDisplayed()
+        assertEquals(original,changed.get())
+        // Gesture slop does not disable actual scrubbing: the intentional drag must seek.
+        ruler.performTouchInput{
+            down(Offset(width*.25f+1.5f*pxPerDp,height-2f))
+            moveTo(Offset(width*.5f+1.5f*pxPerDp,height-2f));up()
+        }
+        rule.waitUntil(10_000){
+            ruler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]=="Grid tick 7680"
+        }
+        assertEquals(hidden,timeline.fetchSemanticsNode().boundsInRoot)
+        visualEvidence("collapsed-transport-ruler-seek")
+    }
+
+    @Test fun toolbarAndContextPasteUseTimelineDestinationOfMovedClip() {
+        val seed=MidiEditor(MidiProject.blank("Moved clip paste"))
+        val id=seed.project.tracks.first().id
+        val cid=seed.createClip(id,0,3840)
+        seed.insertNote(id,0,60,960,1200,100)
+        seed.moveClip(id,cid,3840)
+        enter(initialFixture=seed.project)
+        val timeline=desc("MIDI arrangement.")
+        timeline.performTouchInput { doubleClick(Offset(width*4800f/15360f,35f*pxPerDp)) }
+        awaitDesc("Piano roll.")
+        val note=waitForInk()
+        roll.performTouchInput{click(note.middle)}
+        awaitDesc("Copy")
+        desc("Copy").performClick()
+        rule.waitUntil(10_000){rule.onAllNodesWithText("1 notes copied.",substring=true).fetchSemanticsNodes().isNotEmpty()}
+        desc("Back to arrangement").performClick()
+        val ruler=desc("Timeline ruler. Tap or drag to seek.")
+        ruler.performTouchInput{click(Offset(width*5760f/15360f+1f,height-2f))}
+        rule.waitUntil(10_000){ruler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]=="Grid tick 5760"}
+        desc("Editing tools").performClick()
+        rule.onNode(hasText("Paste at cursor") and hasAnyAncestor(isDialog())).performScrollTo().performClick()
+        rule.waitUntil(10_000){changed.get().notes().size==2}
+        fun onsets()=MidiCodec.read(MidiCodec.write(changed.get())).notes().map{it.startTick}.sorted()
+        assertEquals(listOf(4800L,5760L),onsets())
+        timeline.performTouchInput{click(Offset(width*6240f/15360f+1f,35f*pxPerDp))}
+        awaitDesc("Paste")
+        desc("Paste").performClick()
+        rule.waitUntil(10_000){changed.get().notes().size==3}
+        assertEquals(listOf(4800L,5760L,6240L),onsets())
+        assertEquals("Paste must preserve the arrangement clip count",1,changed.get().clipsForTrack(id).size)
+    }
+
+
+    @Test fun invalidPedalTickRemainsInDialogAndDoesNotEditProject() {
+        val seed=MidiEditor(MidiProject.blank("Pedal bounds"))
+        val pedal=seed.ensureSustainTrack(0)
+        val cid=seed.createClip(pedal,0,1920)
+        seed.moveClip(pedal,cid,1920)
+        val original=seed.project
+        enter(initialFixture=original)
+        val timeline=desc("MIDI arrangement.")
+        val row=desc("Track 2: Sustain Pedal")
+        val y=row.fetchSemanticsNode().boundsInRoot.center.y-timeline.fetchSemanticsNode().boundsInRoot.top
+        timeline.performTouchInput { doubleClick(Offset(width*2400f/15360f,y)) }
+        awaitDesc("Sustain Pedal CC64 automation.")
+        desc("Editing tools").performClick()
+        rule.onNode(hasText("Edit CC64 values") and hasAnyAncestor(isDialog())).performScrollTo().performClick()
+        rule.waitUntil(10_000){rule.onAllNodes(hasSetTextAction() and hasText("Tick")).fetchSemanticsNodes().isNotEmpty()}
+        rule.onNodeWithText("Clip ticks 1920–3839").assertIsDisplayed()
+        val tick=rule.onNode(hasSetTextAction() and hasText("Tick"))
+        tick.performTextClearance();tick.performTextInput("3840")
+        rule.onNodeWithText("Insert").assertIsNotEnabled()
+        tick.assertTextContains("3840")
+        assertEquals(original,changed.get())
+        tick.performTextClearance();tick.performTextInput("2400")
+        rule.onNodeWithText("Insert").assertIsEnabled().performClick()
+        rule.waitUntil(10_000){changed.get()!==original}
+        val values=MidiCodec.read(MidiCodec.write(changed.get())).timeline().mapNotNull{
+            val m=it.event.message as? MidiMessage.Channel
+            if(m?.command==0xb0 && m.channel==0 && m.data1==64)it.event.tick to m.data2 else null
+        }
+        assertTrue("Valid global tick must translate to pedal source only once: $values",2400L to 127 in values)
     }
 
 }

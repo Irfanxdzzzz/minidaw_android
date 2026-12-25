@@ -82,11 +82,12 @@ class MidiClipboard private constructor(
     companion object {
         fun empty(): MidiClipboard = MidiClipboard(0L, 0, 0, emptyList())
 
-        fun capture(project: MidiProject, selectedIds: Set<Long>): MidiClipboard {
+        fun capture(project: MidiProject, selectedIds: Set<Long>, timeline:Boolean=false): MidiClipboard {
             if (selectedIds.isEmpty()) return empty()
             val notes = selectedIds.map { id ->
                 requireNotNull(project.noteIndex.byId(id)) { "Selection changed; select notes again" }
-            }.sortedWith(compareBy<MidiNote> { it.startTick }.thenBy { it.onEventId })
+            }.flatMap{if(timeline)project.visibleParts(it)else listOf(it)}.sortedWith(compareBy<MidiNote> { it.startTick }.thenBy { it.onEventId })
+            require(notes.isNotEmpty()){"No audible notes in the selected range"}
             val tracks = project.tracks.mapIndexed { index, track -> track.id to index }.toMap()
             val firstRow = notes.minOf { tracks.getValue(it.trackId) }
             val originTick = notes.minOf { it.startTick }

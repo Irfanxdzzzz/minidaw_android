@@ -1,4 +1,4 @@
-# 0.1.5: run the same full release gates for direct clip and pedal editing.
+# 0.1.5 verification: direct clip retargeting, pedal values and adjacent gesture grips.
 name: Verify Android editor and build APKs
 
 on:

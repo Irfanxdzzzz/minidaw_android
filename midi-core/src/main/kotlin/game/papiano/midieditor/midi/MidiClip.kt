@@ -5,7 +5,7 @@ import java.util.concurrent.ConcurrentHashMap
 /** Non-destructive, half-open source ownership and visible timeline window. Source CC,
  * program, tempo and meter are channel/song data and stay at their original ticks. */
 data class MidiClip(val id:Long,val trackId:Long,val sourceStart:Long,val sourceEnd:Long,
-    val startTick:Long,val endTick:Long,val offset:Long=0L,val automationOrigin:Long=sourceStart,val deleted:Boolean=false) {
+    val startTick:Long,val endTick:Long,val offset:Long=0L,val automationOrigin:Long=sourceStart,val deleted:Boolean=false,val pedalOwner:Boolean=false) {
     init {
         require(id>=0 && trackId>=0 && sourceStart>=0 && sourceEnd>=sourceStart){"Invalid clip source"}
         require(automationOrigin in 0..sourceStart){"Invalid automation origin"}
@@ -30,7 +30,7 @@ internal fun validateClips(row:List<MidiClip>){
 internal class ClipArrangement(private val project:MidiProject) {
     private val explicit=project.clipLayout.groupBy{it.trackId}.mapValues{(_,r)->r.filterNot{it.deleted}}
     private val defaults=ConcurrentHashMap<Long,List<MidiClip>>()
-    fun clipsFor(id:Long):List<MidiClip> = explicit[id] ?: defaults.computeIfAbsent(id) {
+    fun clipsFor(id:Long):List<MidiClip> = if(project.pedalLaneForTrack(id)?.let{it!=id}==true) emptyList() else explicit[id] ?: defaults.computeIfAbsent(id) {
         val pedal=project.sustainChannelForTrack(id)?.takeIf{project.sustainTrackForChannel(it)==id}
         if(pedal!=null){
             val points=project.controlIndex.query(pedal,64,0,Long.MAX_VALUE).filterNot{project.isRecordedTake(it.trackId)}
@@ -40,6 +40,16 @@ internal class ClipArrangement(private val project:MidiProject) {
             return@computeIfAbsent listOf(MidiClip(0,id,0,Long.MAX_VALUE,a,b))
         }
         val ns=project.noteIndex.notesForTrack(id)
+        // A public SMF has no private clip layout. A recognized recorded take can start
+        // with pedal before its first note (or contain pedal only); never drop that prefix.
+        if(project.isRecordedTake(id)){
+            val t=project.tracks.first{it.id==id}
+            val controls=t.orderedEvents.filter{(it.message as? MidiMessage.Channel)?.let{m->m.command==0xb0 && m.data1==64}==true}
+            val start=listOfNotNull(ns.firstOrNull()?.startTick,controls.firstOrNull()?.tick).minOrNull()
+                ?:return@computeIfAbsent emptyList()
+            return@computeIfAbsent listOf(MidiClip(0,id,0,Long.MAX_VALUE,start,
+                maxOf(shiftTick(start,1),t.summary.endTick,ns.maxOfOrNull{it.endTick}?:0L)))
+        }
         if(ns.isEmpty())return@computeIfAbsent emptyList()
         val bounds=ArrayList<Pair<Long,Long>>()
         var start=ns.first().startTick;var end=start
@@ -62,12 +72,40 @@ internal class ClipArrangement(private val project:MidiProject) {
         return row.firstOrNull{tick>=it.sourceStart&&tick<it.sourceEnd}?.timelineAt(tick)?:tick
     }
 
+    private val sourceRows by lazy { explicit.mapValues{(_,row)->row.filter{it.sourceEnd>it.sourceStart}.sortedBy{it.sourceStart}} }
+    /** One timing oracle for both SMF rendering and arrangement copy. The raw note IDs are
+     * retained as provenance for every visible slice, including cross-row release encoding. */
+    fun visibleParts(n:MidiNote):List<MidiNote>{
+        val row=sourceRows[n.trackId]?:return listOf(n)
+        return notePieces(n,row).map{n.copy(startTick=it[0],endTick=it[1])}
+    }
+    private fun notePieces(n:MidiNote,row:List<MidiClip>):List<LongArray>{
+        var lo=0;var hi=row.size
+        while(lo<hi){val m=(lo+hi) ushr 1;if(row[m].sourceEnd<=n.startTick)lo=m+1 else hi=m}
+        val pieces=ArrayList<LongArray>(1)
+        var i=lo
+        while(i<row.size){
+            val c=row[i++]
+            if(c.sourceStart>n.endTick || (c.sourceStart==n.endTick && n.endTick!=n.startTick))break
+            val a=maxOf(n.startTick,c.sourceStart,c.sourceAt(c.startTick))
+            val b=minOf(n.endTick,c.sourceEnd,c.sourceAt(c.endTick))
+            if(a<b || (n.startTick==n.endTick && a==b && a==n.startTick && c.timelineAt(a) in c.startTick until c.endTick)){
+                val x=c.timelineAt(a);val y=c.timelineAt(b)
+                val prev=pieces.lastOrNull()
+                if(prev!=null && prev[1]==x && prev[2]==a && prev[3]==c.offset){
+                    prev[1]=y;prev[2]=b
+                }else pieces.add(longArrayOf(x,y,b,c.offset))
+            }
+        }
+        return pieces
+    }
+
     /** Materialize only at the playback/export boundary. Crossing source notes are intersected
      * with both source gates, then contiguous slices of the same note are rejoined when possible:
      * an untouched split makes no new attack, while moving one part creates independent events. */
     fun render():MidiProject {
         if(explicit.isEmpty())return project
-        val bySource=explicit.mapValues{(_,row)->row.filter{it.sourceEnd>it.sourceStart}.sortedBy{it.sourceStart}}
+        val bySource=sourceRows
         val changed=HashMap<Long,MutableSet<Long>>()
         val added=HashMap<Long,MutableList<MidiEvent>>()
         val releaseIds=HashSet<Long>()
@@ -77,23 +115,7 @@ internal class ClipArrangement(private val project:MidiProject) {
         fun add(track:Long,event:MidiEvent){added.getOrPut(track){ArrayList()}.add(event)}
         for((track,row) in bySource){
             for(n in project.noteIndex.notesForTrack(track)){
-                var lo=0;var hi=row.size
-                while(lo<hi){val m=(lo+hi) ushr 1;if(row[m].sourceEnd<=n.startTick)lo=m+1 else hi=m}
-                val pieces=ArrayList<LongArray>(1)
-                var i=lo
-                while(i<row.size){
-                    val c=row[i++]
-                    if(c.sourceStart>n.endTick || (c.sourceStart==n.endTick && n.endTick!=n.startTick))break
-                    val a=maxOf(n.startTick,c.sourceStart,c.sourceAt(c.startTick))
-                    val b=minOf(n.endTick,c.sourceEnd,c.sourceAt(c.endTick))
-                    if(a<b || (n.startTick==n.endTick && a==b && a==n.startTick && c.timelineAt(a) in c.startTick until c.endTick)){
-                        val x=c.timelineAt(a);val y=c.timelineAt(b)
-                        val prev=pieces.lastOrNull()
-                        if(prev!=null && prev[1]==x && prev[2]==a && prev[3]==c.offset){
-                            prev[1]=y;prev[2]=b
-                        }else pieces.add(longArrayOf(x,y,b,c.offset))
-                    }
-                }
+                val pieces=notePieces(n,row)
                 if(pieces.size==1 && pieces[0][0]==n.startTick && pieces[0][1]==n.endTick){expected.add(n);if(n.endTick>n.startTick)releaseIds.add(n.offEventId);continue}
                 changed.getOrPut(track){HashSet()}.add(n.onEventId)
                 changed.getOrPut(n.offTrackId){HashSet()}.add(n.offEventId)
@@ -184,7 +206,8 @@ internal class ClipArrangement(private val project:MidiProject) {
                 };result
             })
         }
-        val rendered=project.copy(tracks=out,clipLayout=emptyList())
+        val flat=project.copy(tracks=out,clipLayout=emptyList())
+        val rendered=projectRecordedPedal(project,flat,explicit,::fresh)
         val actual=rendered.notes().associateBy{it.onEventId}
         require(actual.size==expected.size && expected.all{actual[it.onEventId]==it}){"Clip edit would create ambiguous MIDI note pairing"}
         return rendered

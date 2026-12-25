@@ -25,7 +25,21 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     private val resolver = application.contentResolver
     private val store by lazy { ProjectStore(File(application.filesDir, "projects")) }
     private val audioDirectory = File(application.filesDir, "soundfont")
-    private val soundFont = File(audioDirectory, "custom.sf2")
+    private val bankPrefs = application.getSharedPreferences("minidaw-soundfont", 0)
+    // Immutable selected files + one atomic preference commit keep bytes and display name
+    // together across crashes. Existing installations have custom.sf2 but no bank preference.
+    private fun selectedBank():Pair<File,String>? {
+        val key=bankPrefs.getString("file",null)
+        if(key=="builtin")return null
+        if(key!=null && !Regex("bank-[a-zA-Z0-9-]+[.]sf2").matches(key))return null
+        val f=File(audioDirectory,key?:"custom.sf2")
+        return if(f.isFile)f to (bankPrefs.getString("name",null)?:"Custom SoundFont") else null
+    }
+    private fun installSavedBank():Boolean {
+        val selected=selectedBank()
+        return selected?.let{engine.loadSoundFont(it.first.absolutePath,it.second)}==true || engine.loadDefaultSoundFont()
+    }
+    private fun bankStatus()=engine.soundFontName ?: "SoundFont unavailable"
     val engine = SoundFontEngine(application)
     var projects by mutableStateOf(emptyList<ProjectInfo>())
         private set
@@ -106,20 +120,13 @@ class AppModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
-            val (loaded, customBank) = withContext(Dispatchers.IO) {
+            val loaded = withContext(Dispatchers.IO) {
                 audioLock.withLock {
-                    runCatching {
-                        val custom = soundFont.isFile && engine.loadSoundFont(soundFont.absolutePath)
-                        val ready = (custom || engine.loadDefaultSoundFont()) &&
-                            (!foreground || !editorActive || engine.start())
-                        ready to custom
-                    }.getOrDefault(false to false)
+                    runCatching { installSavedBank() && (!foreground || !editorActive || engine.start()) }.getOrDefault(false)
                 }
             }
             soundFontLoading = false
-            soundFontStatus = if (loaded) {
-                if (customBank) "SoundFont ready" else "General MIDI SoundFont ready"
-            } else "SoundFont unavailable"
+            soundFontStatus = bankStatus()
             if (!loaded) show("SoundFont could not start. MIDI editing and export are still available.")
             else ensureOutputForEditor()
         }
@@ -302,41 +309,68 @@ class AppModel(application: Application) : AndroidViewModel(application) {
             try {
                 val displayName = withContext(Dispatchers.IO) { documentName(uri) }
                 require(displayName?.endsWith(".sf2", ignoreCase = true) == true) { "Select a SoundFont (.sf2) file" }
+                val name=displayName.orEmpty().filterNot { it.isISOControl() }.take(160).ifBlank { "Custom SoundFont" }
                 withContext(Dispatchers.IO) { audioLock.withLock {
                     check(audioDirectory.isDirectory || audioDirectory.mkdirs()) { "Cannot open SoundFont storage" }
-                    val tmp = File.createTempFile("font-", ".sf2", audioDirectory)
+                    val previous=selectedBank();val old=previous?.first;val oldName=previous?.second?:"Custom SoundFont"
+                    val next=File(audioDirectory,"bank-${java.util.UUID.randomUUID()}.sf2")
+                    var installed=false
                     try {
-                        val limit = 128L * 1024L * 1024L
-                        var copied = 0L
                         resolver.openInputStream(uri)?.use { input ->
-                            FileOutputStream(tmp).use { output ->
-                                val buffer = ByteArray(65536)
-                                while (true) {
-                                    val count = input.read(buffer)
-                                    if (count < 0) break
-                                    copied += count
-                                    require(copied <= limit) { "SoundFont exceeds 128 MiB" }
-                                    output.write(buffer, 0, count)
+                            FileOutputStream(next).use { output ->
+                                val buffer=ByteArray(65536); var copied=0L
+                                while(true){
+                                    val count=input.read(buffer)
+                                    if(count<0)break
+                                    copied+=count
+                                    require(copied<=128L*1024*1024){"SoundFont exceeds 128 MiB"}
+                                    output.write(buffer,0,count)
                                 }
                                 output.fd.sync()
                             }
                         } ?: error("Cannot open SoundFont")
-                        require(engine.loadSoundFont(tmp.absolutePath)) { engine.lastError ?: "Invalid or unsupported SoundFont" }
-                        if (foreground && editorActive) check(engine.start()) { engine.lastError ?: "Audio device unavailable" }
-                        java.nio.file.Files.move(tmp.toPath(), soundFont.toPath(),
-                            java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                    } finally { tmp.delete() }
+                        require(engine.loadSoundFont(next.absolutePath,name)) { engine.lastError ?: "Invalid or unsupported SoundFont" }
+                        if(!bankPrefs.edit().putString("file",next.name).putString("name",name).commit()){
+                            if(old!=null && old.isFile)engine.loadSoundFont(old.absolutePath,oldName)
+                            else engine.loadDefaultSoundFont()
+                            error("Cannot save the selected SoundFont")
+                        }
+                        installed=true
+                        old?.delete()
+                    } finally { if(!installed)next.delete() }
                 } }
-                soundFontStatus = displayName ?: "SoundFont ready"
+                soundFontStatus=bankStatus()
                 show("SoundFont loaded")
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                soundFontStatus = if (engine.isReady) "SoundFont ready" else "SoundFont unavailable"
+                soundFontStatus = bankStatus()
                 show(e.message ?: "SoundFont loading failed")
             } finally {
                 soundFontLoading = false
                 ensureOutputForEditor()
             }
+        }
+    }
+
+    /** Reset only the app's private selection. The user's original SAF file is untouched. */
+    fun restoreDefaultSoundFont() {
+        if(soundFontLoading)return
+        soundFontLoading=true
+        viewModelScope.launch{
+            try {
+                withContext(Dispatchers.IO){audioLock.withLock{
+                    val old=selectedBank()
+                    require(engine.loadDefaultSoundFont()){engine.lastError?:"Cannot load General MIDI"}
+                    if(!bankPrefs.edit().putString("file","builtin").remove("name").commit()){
+                        old?.let{engine.loadSoundFont(it.first.absolutePath,it.second)}
+                        error("Cannot save the default SoundFont selection")
+                    }
+                    old?.first?.delete()
+                }}
+                show("General MIDI restored")
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){show(e.message?:"Could not restore General MIDI")}
+            finally{soundFontStatus=bankStatus();soundFontLoading=false;ensureOutputForEditor()}
         }
     }
 

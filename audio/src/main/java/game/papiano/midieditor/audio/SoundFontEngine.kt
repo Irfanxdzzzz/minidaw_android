@@ -68,7 +68,7 @@ class SoundFontEngine(context: Context) : Closeable {
                     }
                 } finally { tmp.delete() }
             }
-            loadSoundFont(font.absolutePath)
+            loadSoundFont(font.absolutePath, "General MIDI")
         } catch (e: Exception) {
             lastError = e.message ?: "Unable to read the included SoundFont."
             false
@@ -79,7 +79,7 @@ class SoundFontEngine(context: Context) : Closeable {
      * Select a real on-device SF2 file. Invalid/unsupported files leave an existing
      * bank and output untouched. A successful reload preserves the running/stopped state.
      */
-    fun loadSoundFont(path: String): Boolean {
+    fun loadSoundFont(path: String, displayName:String = File(path).name): Boolean {
         val ticket = generation.incrementAndGet()
         val file = File(path)
         if (!file.isFile || file.length() !in 1L..MAX_FONT_BYTES) {
@@ -106,7 +106,7 @@ class SoundFontEngine(context: Context) : Closeable {
             val restart = output?.running == true
             stopLocked()
             handle = next
-            soundFontName = file.name
+            soundFontName = displayName
             if (restart && !startLocked()) {
                 NativeAudio.destroy(next)
                 handle = previous

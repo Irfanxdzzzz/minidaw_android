@@ -35,8 +35,14 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
 
     fun transact(transform: (MidiProject) -> MidiProject) {
         val previous = project
-        val next = transform(previous)
-        if (next == previous) return
+        val candidate = transform(previous)
+        if (candidate == previous) return
+        // CLP1/2 has no lane-role field. Materialize the editable legacy lane before a
+        // channel edit changes the row's CC-only shape; the public SMF remains unmodified.
+        val inherited = previous.clipLayout.asSequence().filterNot{it.pedalOwner}
+            .map{it.trackId}.distinct().filter{previous.sustainChannelForTrack(it)!=null}.toSet()
+        val next = if(inherited.isEmpty() || candidate.clipLayout.none{!it.pedalOwner && it.trackId in inherited}) candidate
+            else candidate.copy(clipLayout=candidate.clipLayout.map{if(it.trackId in inherited)it.copy(pedalOwner=true) else it})
         // An authored clip changes audible MIDI without changing raw source. Never publish
         // edits which only fail later while playing/exporting, or silently lose note pairings.
         if(next.clipLayout.isNotEmpty())next.playbackView()
@@ -66,11 +72,17 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         project = future.removeLast()
         return true
     }
+    private fun pedalOwner(trackId:Long):Boolean {
+        val owner=project.pedalLaneForTrack(trackId)
+        require(owner==null || owner==trackId){"Edit the shared channel pedal lane instead of its imported source row"}
+        return owner!=null
+    }
     /** Clip gestures commit once; source notes/controllers are untouched until audible rendering. */
     private fun changeClip(trackId:Long, clipId:Long, change:(List<MidiClip>,MidiClip)->List<MidiClip>) {
         val row=project.clipLayout.filter{it.trackId==trackId}.ifEmpty{project.clipsForTrack(trackId)}
         val original=row.firstOrNull{it.id==clipId} ?: throw IllegalArgumentException("Clip no longer exists")
-        val replacements=change(row,original)
+        val pedal=pedalOwner(trackId)
+        val replacements=change(row,original).map { if(pedal)it.copy(pedalOwner=true) else it }
         validateClips(replacements)
         require(replacements.all{it.endTick<=0x0fffffffL && it.sourceAt(it.endTick)<=0x0fffffffL}){"Clip range exceeds supported MIDI time"}
         transact{ p -> p.copy(clipLayout=p.clipLayout.filterNot{it.trackId==trackId}+replacements.sortedBy{it.startTick}).also{it.playbackView()} }
@@ -98,7 +110,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
     }
     fun createClip(trackId:Long,startTick:Long,endTick:Long):Long {
         val t=track(trackId)
-
+        val pedal=pedalOwner(trackId)
         require(startTick>=0 && endTick>startTick && endTick<=0x0fffffffL){"Enter a positive MIDI clip range within the supported tick limit"}
         val row=project.clipLayout.filter{it.trackId==trackId}.ifEmpty{project.clipsForTrack(trackId)}
         val id=if(row.isEmpty())0L else Math.addExact(row.maxOf{it.id},1L)
@@ -110,7 +122,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
             row.maxOf{it.sourceAt(it.endTick)},row.maxOf{it.sourceStart})
         require(anchor<=0x0fffffffL-span){"Clip source exceeds MIDI time range"}
         val window=MidiClip(id,trackId,if(row.isEmpty())0L else anchor,Long.MAX_VALUE,startTick,endTick,startTick-anchor)
-        val clips=row.map{if(it.sourceEnd>anchor)it.copy(sourceEnd=anchor)else it}+window
+        val clips=(row.map{if(it.sourceEnd>anchor)it.copy(sourceEnd=anchor)else it}+window).map{if(pedal)it.copy(pedalOwner=true)else it}
         validateClips(clips)
         transact{p->p.copy(clipLayout=p.clipLayout.filterNot{it.trackId==trackId}+clips.sortedBy{it.startTick})}
         return id
@@ -205,12 +217,12 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         val pedalRow=project.sustainTrackForChannel(channel)
         val arrangedPedal=pedalRow!=null && project.clipLayout.any{it.trackId==pedalRow}
         for((k,v) in unique.toMap()){
+            // Pedal overrides belong to the take. Resolve collisions on the audible projection,
+            // never destructively replace a backing point in the private source.
+            if(k.second==64)continue
             // Recording time is always audible timeline time. A hidden source point at the
             // same numerical tick is unrelated; never overwrite it with a new performance.
-            val existing=if(arrangedPedal && k.second==64)
-                project.playbackView().controlIndex.query(channel,64,k.first,k.first).mapNotNull{p->
-                    project.eventById(p.trackId,p.event.id)?.let{TrackEvent(p.trackId,it)}
-                } else project.controlIndex.query(channel,k.second,k.first,k.first)
+            val existing=project.controlIndex.query(channel,k.second,k.first,k.first)
             if(existing.isNotEmpty()){
                 val first=existing.first()
                 if(existing.size>1 || (first.event.message as MidiMessage.Channel).data2!=v) {
@@ -510,7 +522,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
      * Invalid rows/ranges or ambiguous note pairing fail before the project is committed.
      */
     fun pasteFrame(clipboard: MidiClipboard, targetTrackId: Long, targetTick: Long,
-        targetKey: Int? = null): List<MidiNote> {
+        targetKey: Int? = null, timeline:Boolean=false): List<MidiNote> {
         require(targetTick >= 0) { "Invalid paste tick" }
         val row = project.tracks.indexOfFirst { it.id == targetTrackId }
         require(row >= 0) { "Unknown paste track" }
@@ -530,11 +542,17 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         }
         val additions = HashMap<Long, MutableList<MidiEvent>>()
         val copies = clipboard.entries.map { e ->
-            val start = checkedAdd(targetTick, e.startOffset)
-            val end = checkedAdd(targetTick, e.endOffset)
+            val destStart = checkedAdd(targetTick, e.startOffset)
+            val destEnd = checkedAdd(targetTick, e.endOffset)
             val pitch = key + e.pitchOffset
             val onTrack = project.tracks[row + e.onTrackOffset].id
             val offTrack = project.tracks[row + e.offTrackOffset].id
+            // A frame may span rows with entirely different private source offsets.
+            val clip = if(timeline && project.clipLayout.any{it.trackId==onTrack})
+                requireNotNull(project.clipsForTrack(onTrack).firstOrNull{
+                    destStart in it.startTick until it.endTick && destEnd<=it.endTick
+                }){"Paste inside a clip, or create/extend one at the destination"} else null
+            val start=clip?.sourceAt(destStart)?:destStart;val end=clip?.sourceAt(destEnd)?:destEnd
             checkClipRange(onTrack,start,end)
             require(!project.isDedicatedPedalTrack(offTrack)){"Note releases cannot be pasted on a Sustain Pedal row"}
             val on = channelEvent(start, 0x90, e.channel, pitch, e.velocity)

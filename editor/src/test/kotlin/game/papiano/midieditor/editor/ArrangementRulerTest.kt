@@ -39,4 +39,13 @@ class ArrangementRulerTest {
             }
         }
     }
+
+    @Test fun downAnchorSurvivesSubSlopCrossingAndIntentionalDragSnaps() {
+        // A 4px tremor across a beat boundary is still a tap.
+        check(rulerScrubTick(480,0,-4f,8f,false)==480L)
+        check(rulerScrubTick(480,0,-12f,8f,false)==0L)
+        // Once slop was crossed, returning close to the origin remains a drag.
+        check(rulerScrubTick(480,0,-4f,8f,true)==0L)
+    }
+
 }

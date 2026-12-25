@@ -225,15 +225,16 @@ internal fun NotesDialog(notes:List<MidiNote>,initial:MidiNote?,channel:Int,play
     }
 }
 @Composable
-internal fun CcDialog(points:List<CcPoint>,initial:CcPoint?,playhead:Long,channel:Int,onDismiss:()->Unit,onSave:(CcPoint?,Long,Int)->Unit,onDelete:(CcPoint)->Unit,loaded:Boolean=true){
+internal fun CcDialog(points:List<CcPoint>,initial:CcPoint?,playhead:Long,channel:Int,onDismiss:()->Unit,onSave:(CcPoint?,Long,Int)->Unit,onDelete:(CcPoint)->Unit,loaded:Boolean=true,tickRange:LongRange?=null){
     var chosenId by remember{mutableStateOf(initial?.id)}
     val p=remember(points,chosenId){chosenId?.let{id->points.firstOrNull{it.id==id}?:initial?.takeIf{it.id==id}}}
     var tick by remember(p){mutableStateOf((p?.tick?:playhead).toString())};var value by remember(p){mutableStateOf((p?.value?:127).toString())}
     val t=tick.toLongOrNull();val v=value.toIntOrNull()
-    val valid=loaded&&t!=null && t>=0 && (v!=null && v in 0..127)
+    val valid=loaded&&t!=null && t>=0 && (tickRange==null||t in tickRange) && (v!=null && v in 0..127)
     Modal("Channel ${channel+1} • sustain CC64",onDismiss,if(p==null)"Insert" else "Save event",valid,{onSave(p,t!!,v!!);onDismiss()}){
         if(!loaded){Text("Loading controller points…",color=TextMuted);return@Modal}
         Text("0–63 off, 64–127 on in General MIDI. Exact values are exported, including intermediate values.",fontSize=12.sp,color=TextMuted)
+        if(tickRange!=null)Text("Clip ticks ${tickRange.first}–${tickRange.last}",fontSize=12.sp,color=TextMuted)
         Row(verticalAlignment=Alignment.CenterVertically){
             Text("${points.size} events",modifier=Modifier.weight(1f),fontSize=12.sp)
             Control("New CC",active=p==null,onClick={chosenId=null})
@@ -243,7 +244,7 @@ internal fun CcDialog(points:List<CcPoint>,initial:CcPoint?,playhead:Long,channe
             items(points,key={it.id}){e->ChoiceRow("Tick ${e.tick} • value ${e.value} • ${if(e.value>=64)"ON" else "OFF"}",chosenId==e.id){chosenId=e.id}}
         }
         Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-            NumberField(tick,{tick=it},"Tick",Modifier.weight(1f),t==null)
+            NumberField(tick,{tick=it},"Tick",Modifier.weight(1f),t==null||t<0||(tickRange!=null&&t !in tickRange))
             NumberField(value,{value=it},"Value (0–127)",Modifier.weight(1f),(v==null || v !in 0..127))
         }
         Slider(value=(v?:127).coerceIn(0,127).toFloat(),onValueChange={value=it.roundToInt().toString()},valueRange=0f..127f)
