@@ -2,6 +2,10 @@ name: Build Android debug APK
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-android.yml"
 
 permissions:
   contents: read
@@ -12,6 +16,7 @@ concurrency:
 
 jobs:
   debug-apk:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[minidaw-ci]')
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
