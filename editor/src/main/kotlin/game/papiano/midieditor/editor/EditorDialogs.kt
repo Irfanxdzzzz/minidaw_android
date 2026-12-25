@@ -7,6 +7,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -25,6 +28,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import game.papiano.midieditor.midi.MidiNote
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -372,49 +377,120 @@ internal data class RecordingTarget(val channel:Int,val instrument:String)
     val focus=LocalFocusManager.current
     val context=LocalContext.current
     val debug=(context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)!=0
-    // Searching is not selecting: a hidden previously selected program must not silently
-    // create a different instrument while the user is looking at another instrument.
+    // Searching is not selecting: an instrument hidden by search cannot silently be created.
     val chosenVisible=channel==9 || instruments.any{it.index==program}
-    Modal("Create MIDI channel",onDismiss,"Create channel",channel in available && chosenVisible,{
-        val selectedProgram=if(channel==9)0 else program
-        if(debug)android.util.Log.d("MiniDawGrip","create channel=$channel program=$selectedProgram")
+    fun selectProgram(index:Int){
+        program=index
         focus.clearFocus(force=true)
-        onAdd(name.trim().ifBlank{if(channel==9)"Drums" else gmInstruments[selectedProgram]},channel,selectedProgram)
-    }){
-        Text("Create a new instrument on an unused MIDI channel.",color=TextMuted,fontSize=12.sp)
-        if(available.isEmpty())Text("All 16 MIDI channels are in use. Add a track inside an existing channel.")
-        else{
-            Text("Unused MIDI channels",fontSize=13.sp)
-            for(row in 0..3){
-                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(1.dp)){
-                    for(c in row*4 until row*4+4){
-                        val enabled=c in available
-                        Box(Modifier.weight(1f).heightIn(min=42.dp)
-                            .background(if(c==channel)Accent.copy(alpha=.2f)else SurfaceDark)
-                            .semantics{selected=c==channel}
-                            .clickable(enabled=enabled,role=Role.RadioButton){channel=c},
-                            contentAlignment=Alignment.Center){
-                            Text((c+1).toString(),color=if(enabled)Color.White else TextMuted.copy(alpha=.4f),fontSize=13.sp)
-                        }
-                    }
+        if(debug)android.util.Log.d("MiniDawGrip","selected program=$index")
+    }
+    val channelChoices:@Composable (Boolean)->Unit={compact->
+        Text("Unused MIDI channels",fontSize=13.sp,color=TextMuted)
+        if(compact){
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
+                horizontalArrangement=Arrangement.spacedBy(4.dp)){
+                for(c in 0..15)ChannelChoice(c,channel,c in available,Modifier.width(48.dp)){channel=c}
+            }
+        }else{
+            Column(Modifier.fillMaxWidth().selectableGroup(),verticalArrangement=Arrangement.spacedBy(4.dp)){
+                for(row in 0..3)Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)){
+                    for(c in row*4 until row*4+4)ChannelChoice(c,channel,c in available,Modifier.weight(1f)){channel=c}
                 }
             }
-            OutlinedTextField(name,{name=it.take(100)},label={Text("Track name (optional)")},singleLine=true,modifier=Modifier.fillMaxWidth())
-            if(channel==9)Text("General MIDI percussion channel.",color=TextMuted)
-            else{
-                OutlinedTextField(search,{search=it},label={Text("Find instrument")},singleLine=true,modifier=Modifier.fillMaxWidth())
-                if(chosenVisible)Text("Selected instrument: ${gmInstruments[program]}",fontSize=12.sp,color=Color.White)
-                else Text("Select an instrument from the search results, or clear the search.",fontSize=12.sp,color=TextMuted)
-                LazyColumn(Modifier.fillMaxWidth().height(132.dp)){
-                    items(instruments,key={it.index}){item->
-                        ChoiceRow(item.value,program==item.index){
-                            program=item.index
+        }
+        Text(if(available.isEmpty())"All channels are in use. Add a track inside an existing channel."
+             else "Channel ${channel+1}",fontSize=12.sp,color=TextMuted)
+    }
+    val nameInput:@Composable ()->Unit={
+        OutlinedTextField(name,{name=it.take(100)},label={Text("Track name (optional)")},singleLine=true,modifier=Modifier.fillMaxWidth())
+    }
+    val searchInput:@Composable ()->Unit={
+        OutlinedTextField(search,{search=it},label={Text("Find instrument")},singleLine=true,modifier=Modifier.fillMaxWidth())
+    }
+    val summary:@Composable ()->Unit={
+        if(chosenVisible)Text("Selected instrument: ${gmInstruments[program]}",fontSize=12.sp,color=Color.White,
+            maxLines=2,overflow=TextOverflow.Ellipsis)
+        else Text(if(instruments.isEmpty())"No matching instrument." else "Select a result or clear the search.",
+            fontSize=12.sp,color=TextMuted,maxLines=2,overflow=TextOverflow.Ellipsis)
+    }
+    // AlertDialog's narrow platform width plus nested vertical scrolling clipped the
+    // entire filtered instrument list in landscape. The wide dialog reserves an actual
+    // visible result pane; its channel settings and result list scroll independently in
+    // sibling columns, never in nested vertical scroll containers.
+    Dialog(onDismissRequest=onDismiss,properties=DialogProperties(usePlatformDefaultWidth=false)){
+        BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal=12.dp,vertical=8.dp),contentAlignment=Alignment.Center){
+            val wide=maxWidth>=480.dp
+            Surface(Modifier.widthIn(max=720.dp).fillMaxWidth().heightIn(max=520.dp).fillMaxHeight(),
+                shape=RoundedCornerShape(20.dp),color=Panel,contentColor=Color.White){
+                Column(Modifier.fillMaxSize().padding(horizontal=14.dp,vertical=10.dp),
+                    verticalArrangement=Arrangement.spacedBy(6.dp)){
+                    Text("Create MIDI channel",fontSize=18.sp,color=Color.White)
+                    if(wide){
+                        Row(Modifier.fillMaxWidth().weight(1f),horizontalArrangement=Arrangement.spacedBy(14.dp)){
+                            Column(Modifier.weight(.92f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                                verticalArrangement=Arrangement.spacedBy(6.dp)){
+                                channelChoices(false)
+                                nameInput()
+                            }
+                            Column(Modifier.weight(1.08f).fillMaxHeight(),
+                                verticalArrangement=Arrangement.spacedBy(6.dp)){
+                                if(channel==9){
+                                    Text("General MIDI percussion channel.",color=TextMuted)
+                                }else{
+                                    searchInput()
+                                    LazyColumn(Modifier.fillMaxWidth().weight(1f).selectableGroup()){
+                                        items(instruments,key={it.index}){item->
+                                            ChoiceRow(item.value,program==item.index){selectProgram(item.index)}
+                                        }
+                                    }
+                                    summary()
+                                }
+                            }
+                        }
+                    }else{
+                        // Compact or unusually narrow screen: one lazy scroller owns the
+                        // form and instrument results. After filtering, bring the search
+                        // and its new results into the viewport, keeping footer actions fixed.
+                        val list=rememberLazyListState()
+                        LaunchedEffect(search,channel){
+                            if(channel!=9&&search.isNotBlank())list.scrollToItem(2)
+                        }
+                        LazyColumn(Modifier.fillMaxWidth().weight(1f),state=list,
+                            verticalArrangement=Arrangement.spacedBy(6.dp)){
+                            item(key="channels"){Column(verticalArrangement=Arrangement.spacedBy(6.dp)){channelChoices(true)}}
+                            item(key="name"){nameInput()}
+                            if(channel==9)item(key="percussion"){Text("General MIDI percussion channel.",color=TextMuted)}
+                            else{
+                                item(key="search"){searchInput()}
+                                item(key="selected"){summary()}
+                                items(instruments,key={it.index}){item->
+                                    ChoiceRow(item.value,program==item.index){selectProgram(item.index)}
+                                }
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End,verticalAlignment=Alignment.CenterVertically){
+                        TextButton(onClick=onDismiss,modifier=Modifier.heightIn(min=48.dp)){Text("Cancel")}
+                        TextButton(onClick={
+                            val selectedProgram=if(channel==9)0 else program
+                            if(debug)android.util.Log.d("MiniDawGrip","create channel=$channel program=$selectedProgram")
                             focus.clearFocus(force=true)
-                            if(debug)android.util.Log.d("MiniDawGrip","selected program=${item.index}")
+                            onAdd(name.trim().ifBlank{if(channel==9)"Drums" else gmInstruments[selectedProgram]},channel,selectedProgram)
+                        },enabled=channel in available&&chosenVisible,modifier=Modifier.heightIn(min=48.dp)){
+                            Text("Create channel")
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable private fun ChannelChoice(c:Int,channel:Int,enabled:Boolean,modifier:Modifier,onSelect:()->Unit){
+    Box(modifier.heightIn(min=48.dp)
+        .background(if(c==channel)Accent.copy(alpha=.2f)else SurfaceDark)
+        .selectable(selected=c==channel,enabled=enabled,role=Role.RadioButton,onClick=onSelect),
+        contentAlignment=Alignment.Center){
+        Text((c+1).toString(),color=if(enabled)Color.White else TextMuted.copy(alpha=.4f),fontSize=13.sp)
     }
 }

@@ -552,8 +552,17 @@ class EditorProductionInteractionTest {
             if (m?.command == 0xb0 && m.channel == 0 && m.data1 == 64) it.event.tick to m.data2 else null
         }
         rule.waitUntil(10_000) { events().size == 1 && events().single().second >= 64 }
+        // Do not wait for a fresh rendered sample, or retry the touch: a legitimate
+        // next point must survive asynchronously rebuilding the first revision.
         graph.performTouchInput { click(Offset(width*.65f,height*.90f)) }
-        rule.waitUntil(10_000) { events().size == 2 && events().last().second < 64 }
+        try {
+            rule.waitUntil(10_000) { events().size == 2 && events().last().second < 64 }
+        } catch(e:Throwable) {
+            android.util.Log.e("MiniDawFrame","Second sustain point not committed; actual CC64 events=${events()}",e)
+            runCatching { visualEvidence("sustain-second-point-failure") }
+            runCatching { android.util.Log.i("MiniDawFrame",rule.onRoot().printToString()) }
+            throw e
+        }
         val first = events().first()
         tools("Edit CC64 values")
         rule.onNodeWithText("Tick ${first.first} • value ${first.second} • ON").performScrollTo().performClick()
@@ -638,6 +647,14 @@ class EditorProductionInteractionTest {
             val automation=InstrumentationRegistry.getInstrumentation().uiAutomation
             val expectedPackage=rule.activity.packageName
             var radioBounds:android.graphics.Rect?=null
+            runCatching{dialogEvidence("instrument-selection-search-result")}
+            fun nativeHierarchy(node:android.view.accessibility.AccessibilityNodeInfo?,depth:Int=0){
+                if(node==null||depth>16)return
+                val bounds=android.graphics.Rect().also{node.getBoundsInScreen(it)}
+                android.util.Log.i("MiniDawFrame","Native dialog depth=$depth class=${node.className} text=${node.text} desc=${node.contentDescription} visible=${node.isVisibleToUser} clickable=${node.isClickable} selected=${node.isSelected} bounds=$bounds")
+                for(i in 0 until node.childCount)nativeHierarchy(node.getChild(i),depth+1)
+            }
+            try {
             rule.waitUntil(10_000){
                 val root=automation.rootInActiveWindow
                 val candidates=root?.findAccessibilityNodeInfosByText("Viola").orEmpty().filter{
@@ -648,7 +665,12 @@ class EditorProductionInteractionTest {
                 radioBounds=radio?.let{node->android.graphics.Rect().also{node.getBoundsInScreen(it)}}?.takeIf{!it.isEmpty}
                 radioBounds!=null
             }
+            }catch(e:Throwable){
+                runCatching { nativeHierarchy(automation.rootInActiveWindow) }
+                throw e
+            }
             val target=checkNotNull(radioBounds)
+            viola.assertIsDisplayed().assertHasClickAction()
             assertTrue("Focused instrument dialog lost window focus",rule.runOnIdle{dialogWindow.hasWindowFocus()})
             runCatching{dialogEvidence("instrument-selection-before-tap")}
             android.util.Log.i("MiniDawFrame","Viola physical radio screen bounds=$target")

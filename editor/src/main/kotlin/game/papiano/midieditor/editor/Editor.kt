@@ -94,6 +94,7 @@ fun EditorScreen(
     // The host owns persistence and project selection; each editor session owns one undo stack.
     val editor=remember { MidiEditor(project) }
     var model by remember{mutableStateOf(editor.project,referentialEqualityPolicy())}
+    var modelPublication by remember{mutableLongStateOf(0L)}
     val notify by rememberUpdatedState(onProjectChange)
     val checkpointSink by rememberUpdatedState(onTakeCheckpoint)
     val transport=remember(engine){MidiTransport(engine)}
@@ -213,6 +214,7 @@ fun EditorScreen(
         canUndo=undo;canRedo=redo
         if(next===model)return
         model=next
+        modelPublication++
         val missingTrack=model.tracks.none{it.id==trackId}
         val missingClip=!songView&&selectedClipId!=null&&next.clipsForTrack(trackId).none{it.id==selectedClipId}
         val wrongAutomation=!songView&&automationView&&next.sustainChannelForTrack(trackId)==null
@@ -801,10 +803,12 @@ fun EditorScreen(
                             playheadProvider={playheadState.longValue}
                         )
                     }else if(automationView){
-                        Cc64Automation(Modifier.fillMaxSize(),controlIndex,channel,automationViewport,model.ppq,
+                        Cc64Automation(Modifier.fillMaxSize(),controlIndex,modelPublication,channel,automationViewport,model.ppq,
                             model.playbackDurationTicks,grid,remember(noteIndex){buildMeters(model)},color,ccSelected,
-                            !recording&&!editBusy&&!transportPending,{playheadState.longValue},
-                            onSeek={seek(it)},onSelect={ccSelected=it},onEdit=::ccEdit,onViewportChanged={follow=false})
+                            !recording&&!transportPending,{playheadState.longValue},
+                            onSeek={seek(it)},onSelect={ccSelected=it},onEdit={point,tick,value,done->
+                                ccEdit(point,tick,value){ok->done(ok,modelPublication)}
+                            },onViewportChanged={follow=false})
                     }else{
                         PianoRollCanvas(
                             modifier=Modifier.fillMaxSize(),index=noteIndex,trackId=track.id,ghost=ghost,selected=selection,color=color,

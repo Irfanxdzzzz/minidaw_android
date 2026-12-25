@@ -37,16 +37,17 @@ import kotlin.math.max
 import kotlin.math.ceil
 
 private data class AutomationPoint(val tick:Long,val value:Int,val real:CcPoint?)
-private data class AutomationSample(val revision:MidiControlIndex,val viewport:RollViewport,val points:List<AutomationPoint>,val startValue:Int)
+private data class AutomationSample(val revision:MidiControlIndex,val publication:Long,val viewport:RollViewport,val points:List<AutomationPoint>,val startValue:Int)
 private data class AutomationDrag(val original:CcPoint?,val tick:Long,val value:Int)
+private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPublication:Long?=null)
 
 /** True channel-wide CC64 editor. Handles represent raw MIDI points; CC121 resets are
  * displayed as a step but are not fake/editable CC64 events. */
 @Composable internal fun Cc64Automation(
-    modifier:Modifier,index:MidiControlIndex,channel:Int,viewport:MutableState<RollViewport>,
+    modifier:Modifier,index:MidiControlIndex,publication:Long,channel:Int,viewport:MutableState<RollViewport>,
     ppq:Int,duration:Long,grid:Long,meters:List<Meter>,color:Color,selected:CcPoint?,
     editable:Boolean,cursor:()->Long,onSeek:(Long)->Unit,onSelect:(CcPoint?)->Unit,
-    onEdit:(CcPoint?,Long,Int,(Boolean)->Unit)->Unit,onViewportChanged:()->Unit
+    onEdit:(CcPoint?,Long,Int,(Boolean,Long)->Unit)->Unit,onViewportChanged:()->Unit
 ){
     val den=LocalDensity.current;val direction=LocalLayoutDirection.current
     val safe=WindowInsets.displayCutout.union(WindowInsets.safeGestures)
@@ -56,12 +57,14 @@ private data class AutomationDrag(val original:CcPoint?,val tick:Long,val value:
     val label=remember(den){Paint(Paint.ANTI_ALIAS_FLAG).apply{textSize=with(den){10.sp.toPx()}}}
     val sample=remember(channel){mutableStateOf<AutomationSample?>(null)}
     val draft=remember(channel){mutableStateOf<AutomationDrag?>(null)}
-    val pending=remember(channel){mutableStateOf<AutomationDrag?>(null)}
+    val pending=remember(channel){mutableStateOf<PendingAutomationEdit?>(null)}
     val onChoose by rememberUpdatedState(onSelect);val commit by rememberUpdatedState(onEdit)
     val seek by rememberUpdatedState(onSeek);val navigate by rememberUpdatedState(onViewportChanged)
     val canEdit by rememberUpdatedState(editable);val tickProvider by rememberUpdatedState(cursor)
     val currentIndex by rememberUpdatedState(index)
-    LaunchedEffect(index,channel){
+    val currentPublication by rememberUpdatedState(publication)
+    val currentDuration by rememberUpdatedState(duration)
+    LaunchedEffect(index,publication,channel){
         snapshotFlow{viewport.value}.conflate().collectLatest{v->
             val next=withContext(Dispatchers.Default){
                 val points=index.query(channel,64,v.startTick,v.endTick).map{e->
@@ -72,22 +75,24 @@ private data class AutomationDrag(val original:CcPoint?,val tick:Long,val value:
                 val merged=(points+resets).sortedBy{it.tick}
                 val step=((merged.size+1499)/1500).coerceAtLeast(1)
                 val bounded=if(step==1)merged else merged.filterIndexed{i,_->i%step==0||i==merged.lastIndex}
-                AutomationSample(index,v,bounded,index.valueAt(channel,64,v.startTick))
+                AutomationSample(index,publication,v,bounded,index.valueAt(channel,64,v.startTick))
             }
-            if(currentIndex===index&&v==viewport.value){
-                val previous=sample.value
+            if(currentIndex===index&&currentPublication==publication&&v==viewport.value){
                 sample.value=next
-                if(previous!=null&&previous.revision!==index)pending.value=null
+                // A sample for the preceding edit must not clear a newer optimistic point.
+                if(pending.value?.committedPublication?.let{it<=publication}==true)pending.value=null
             }
         }
     }
     fun snap(t:Long)=snapTo(t,grid)
     Box(modifier.background(SurfaceDark).semantics{
         contentDescription="Sustain Pedal CC64 automation. Tap to add or select a point. Drag a point in time and value. Two fingers zoom; use Editing tools for exact values."
-    }.pointerInput(index,channel,ppq,grid,duration,gutter,ruler,inset){
+    }.pointerInput(channel,ppq,grid,gutter,ruler,inset){
         awaitEachGesture{
             val down=awaitFirstDown();val origin=down.position
             val initial=viewport.value
+            val authoritative=currentIndex
+            val gestureDuration=currentDuration
             val width=(size.width-gutter).coerceAtLeast(1f)
             val h=(size.height-ruler-2*inset).coerceAtLeast(1f)
             fun tick(x:Float)=(initial.left+(x-gutter)/width*initial.span).roundToLong().coerceAtLeast(0L)
@@ -98,11 +103,11 @@ private data class AutomationDrag(val original:CcPoint?,val tick:Long,val value:
             val targetTick=tick(origin.x)
             val tolerance=max(targetTick-tick(origin.x-radius),tick(origin.x+radius)-targetTick)
             val hit=if(origin.y>=ruler && origin.x>=gutter && canEdit){
-                val drawn=sample.value?.takeIf{it.revision===index&&it.viewport==initial}?.points
+                val drawn=sample.value?.takeIf{it.revision===authoritative&&it.viewport==initial}?.points
                     ?.asSequence()?.filter{it.real!=null}
                     ?.map{it.real!! to (Offset(x(it.tick),y(it.value))-origin).getDistance()}
                     ?.filter{it.second<=radius}?.minByOrNull{it.second}
-                val exact=index.nearestController(channel,64,targetTick,tolerance)?.let{e->
+                val exact=authoritative.nearestController(channel,64,targetTick,tolerance)?.let{e->
                     val m=e.event.message as MidiMessage.Channel
                     CcPoint(e.trackId,e.event.id,e.event.tick,m.data2)
                 }?.let{p->p to (Offset(x(p.tick),y(p.value))-origin).getDistance()}?.takeIf{it.second<=radius}
@@ -121,7 +126,7 @@ private data class AutomationDrag(val original:CcPoint?,val tick:Long,val value:
                             val oldDist=abs(before[1].x-before[0].x)
                             val factor=if(oldDist>=24f)(abs(now[1].x-now[0].x)/oldDist).toDouble().coerceIn(.7,1.45)else 1.0
                             fun fx(px:Float)=((px-gutter)/width).toDouble().coerceIn(0.0,1.0)
-                            viewport.value=v.transform(fx(p),.5,fx(c),.5,factor,1.0,ppq,duration)
+                            viewport.value=v.transform(fx(p),.5,fx(c),.5,factor,1.0,ppq,gestureDuration)
                         }
                         event.changes.forEach{it.consume()};continue
                     }
@@ -135,19 +140,31 @@ private data class AutomationDrag(val original:CcPoint?,val tick:Long,val value:
                         draft.value=AutomationDrag(hit,snap(raw),value(change.position.y))
                     }else if(moved&&!gestureSeek&&origin.x>=gutter){
                         val delta=(-((change.position.x-origin.x)/width)*initial.span)
-                        viewport.value=initial.copy(left=(initial.left+delta).coerceAtLeast(0.0)).clamped(ppq,duration)
+                        viewport.value=initial.copy(left=(initial.left+delta).coerceAtLeast(0.0)).clamped(ppq,gestureDuration)
                     }
                     change.consume()
                 }
                 if(!cancelled&&!transformed){
                     val d=draft.value
+                    fun submit(next:AutomationDrag){
+                        val optimistic=PendingAutomationEdit(next)
+                        pending.value=optimistic;onChoose(null)
+                        commit(next.original,next.tick,next.value){ok,committedPublication->
+                            if(pending.value===optimistic){
+                                pending.value=if(!ok || sample.value?.publication?.let{it>=committedPublication}==true)null
+                                else optimistic.copy(committedPublication=committedPublication)
+                            }
+                        }
+                    }
                     when{
                         gestureSeek->seek(snap(tick(last.position.x)))
-                        d!=null&&canEdit->{pending.value=d;onChoose(null);commit(d.original,d.tick,d.value){ok->if(!ok&&pending.value===d)pending.value=null}}
+                        d!=null&&canEdit->submit(d)
                         hit!=null&&!moved->onChoose(hit)
-                        !moved&&canEdit&&sample.value?.let{it.revision===index&&it.viewport==initial}==true&&origin.x>=gutter&&origin.y>=ruler->{
-                            val next=AutomationDrag(null,snap(tick(origin.x)),value(origin.y))
-                            pending.value=next;onChoose(null);commit(null,next.tick,next.value){ok->if(!ok&&pending.value===next)pending.value=null}
+                        // The render sample deliberately trails edits. Hit-testing above used
+                        // the authoritative controller index; a valid blank tap must never
+                        // disappear just because the asynchronous preview is catching up.
+                        !moved&&canEdit&&origin.x>=gutter&&origin.y>=ruler->{
+                            submit(AutomationDrag(null,snap(tick(origin.x)),value(origin.y)))
                         }
                     }
                 }
@@ -183,7 +200,7 @@ private data class AutomationDrag(val original:CcPoint?,val tick:Long,val value:
             }
             val data=sample.value
             clipRect(gutter,ruler,size.width,size.height){
-                val transient=draft.value?:pending.value
+                val transient=draft.value?:pending.value?.drag
                 val hidden=transient?.original?.id
                 var lastX=gutter
                 var prior=data?.takeIf{it.viewport==v&&it.revision===index}?.startValue?:0
