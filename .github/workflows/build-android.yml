@@ -140,11 +140,36 @@ jobs:
           for scale in window_animation_scale transition_animation_scale animator_duration_scale; do
             "$adb" shell settings put global "$scale" 0
           done
-          # One device, one foreground instrumentation at a time. Collect unrelated failures
-          # independently; do not upload an APK if either gate fails.
+          # Observed CI9 system Pixel Launcher ANR covered MiniDAW before a tap and
+          # again before the R8 app home. Reset only the independently identified HOME
+          # component on this disposable Google API emulator. Never disable ANRs.
+          reset_pixel_home_if_verified() {
+            local home
+            home="$("$adb" shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME | tr -d '\r' | tail -1 || :)"
+            echo "Resolved emulator HOME component: $home" | tee -a "$out/launcher-recovery.txt"
+            if [[ "$home" == com.google.android.apps.nexuslauncher/* ]] &&
+                "$adb" shell pm path com.google.android.apps.nexuslauncher | grep -q '^package:'; then
+              "$adb" shell am force-stop com.google.android.apps.nexuslauncher
+              echo "Reset independently verified Pixel Launcher process" | tee -a "$out/launcher-recovery.txt"
+            fi
+          }
+          # One device, one foreground instrumentation at a time. Reset the independently
+          # verified external launcher between suites too. Preserve both suites and collect
+          # unrelated failures independently before the R8 smoke.
           status=0
-          bash ./gradlew --no-daemon --console=plain --no-parallel --max-workers=1 --continue -Pandroid.testInstrumentationRunnerArguments.minidawEvidence=true :editor:connectedDebugAndroidTest :app:connectedDebugAndroidTest || status=1
+          for module in editor app; do
+            reset_pixel_home_if_verified
+            bash ./gradlew --no-daemon --console=plain --no-parallel --max-workers=1 --continue -Pandroid.testInstrumentationRunnerArguments.minidawEvidence=true ":$module:connectedDebugAndroidTest" || status=1
+          done
+          reset_pixel_home_if_verified
           python3 .github/scripts/smoke-installed-performance.py "$adb" app/build/outputs/apk/performance/app-performance.apk "$out" || status=1
+          # A platform-only dialog acknowledgment never exempts the subject under test
+          # from ANR detection. Preserve Android's original per-process ANR event records.
+          timeout -k 2 12 "$adb" logcat -d -b events -s am_anr:I > "$out/android-anrs.txt" || status=1
+          if grep -Eq 'am_anr[[:space:]]*:[[:space:]]*\[[0-9]+,[[:space:]]*[0-9]+,[[:space:]]*game\.papiano\.midieditor([.][A-Za-z0-9_]+)*(:[A-Za-z0-9_]+)?[[:space:]]*,' "$out/android-anrs.txt"; then
+            echo "::error::MiniDAW process ANR recorded by Android"
+            status=1
+          fi
           exit "$status"
 
       - name: Calculate APK checksums

@@ -602,7 +602,24 @@ class EditorProductionInteractionTest {
         search.performScrollTo().performTextInput("Viola")
         // Android's IME may overlay the lower list even when accessibility reports
         // the radio node. Dismiss the keyboard like a real user, then verify the choice.
-        androidx.test.espresso.Espresso.closeSoftKeyboard()
+        // A Compose Dialog owns a separate focused Window. Espresso's default
+        // root matcher waited on the unfocused Activity (#9). Hide the real IME
+        // using the focused dialog's actual window token, not the base Activity,
+        // then require the same dialog to remain open.
+        val dialogWindow = rule.runOnIdle {
+            val root = android.view.inspector.WindowInspector.getGlobalWindowViews().singleOrNull { it.hasWindowFocus() }
+            checkNotNull(root) { "No focused dialog window for instrument search" }
+            val manager=root.context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+            manager?.hideSoftInputFromWindow(root.windowToken,0)
+            root
+        }
+        rule.waitUntil(10_000) {
+            rule.runOnIdle {
+                androidx.core.view.ViewCompat.getRootWindowInsets(dialogWindow)
+                    ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) != true
+            }
+        }
+        rule.onNode(hasText("Create MIDI channel") and hasAnyAncestor(isDialog())).assertIsDisplayed()
         rule.onNodeWithText("Create channel").assertIsNotEnabled() // search is not a selection
         val viola=rule.onNode(hasText("Viola") and SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.Role,androidx.compose.ui.semantics.Role.RadioButton))
         viola.performScrollTo()

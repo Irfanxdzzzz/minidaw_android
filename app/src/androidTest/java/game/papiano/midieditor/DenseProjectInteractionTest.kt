@@ -11,6 +11,7 @@ import android.view.FrameMetrics
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.Window
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.ui.test.*
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
@@ -42,10 +43,58 @@ class DenseProjectInteractionTest {
         }
     }
 
+    /** CI9 proved an unrelated launcher ANR sat above MiniDAW and stole its physical
+     * input. Handle only that exact platform-owned dialog on the opt-in CI emulator.
+     * Never dismiss a MiniDAW ANR or retry a failed app gesture. Require the app to own
+     * the active window before continuing with its original physical gesture. */
+    private fun ensureAppFocusForGesture(){
+        val instrumentation=InstrumentationRegistry.getInstrumentation()
+        val automation=instrumentation.uiAutomation
+        val expected=ui.activity.packageName
+        val emulatorEvidence=InstrumentationRegistry.getArguments().getString("minidawEvidence")=="true"
+        val deadline=SystemClock.elapsedRealtime()+8000
+        var observed=""
+        while(SystemClock.elapsedRealtime()<deadline){
+            val root=automation.rootInActiveWindow
+            val owner=root?.packageName?.toString().orEmpty()
+            observed=owner
+            if(owner==expected && ui.activity.hasWindowFocus()){
+                Log.i("MiniDawFrame","Physical gesture focused app=$owner")
+                return
+            }
+            if(owner=="android" && root!=null){
+                val title=root.findAccessibilityNodeInfosByText("isn't responding")
+                    .singleOrNull{it.packageName?.toString()=="android" &&
+                        it.text?.toString()?.endsWith("isn't responding")==true &&
+                        (it.viewIdResourceName==null||it.viewIdResourceName=="android:id/alertTitle")}
+                    ?.text?.toString().orEmpty()
+                observed="$owner:$title"
+                if(title=="Pixel Launcher isn't responding" && emulatorEvidence){
+                    saveDeviceEvidence("dense-external-launcher-anr-"+SystemClock.elapsedRealtime())
+                    val close=root.findAccessibilityNodeInfosByText("Close app")
+                        .singleOrNull{it.packageName?.toString()=="android" && it.text?.toString()=="Close app" && it.isClickable &&
+                            (it.viewIdResourceName==null||it.viewIdResourceName=="android:id/aerr_close")}
+                    assertNotNull("Verified external launcher ANR lacks exact close button",close)
+                    assertTrue("Could not close the exact external Pixel Launcher ANR",
+                        checkNotNull(close).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                    Log.w("MiniDawFrame","Closed verified external Android Pixel Launcher ANR; requiring focused MiniDAW")
+                    SystemClock.sleep(350)
+                    continue
+                }
+                if(title.contains("isn't responding")){
+                    throw AssertionError("Unexpected system ANR (not dismissed): $title")
+                }
+            }
+            SystemClock.sleep(80)
+        }
+        throw AssertionError("MiniDAW did not own the active test window before real input; observed $observed")
+    }
+
     /** A tap through Android's real input dispatcher using screen-space coordinates.
      * This is a physical-input check (not a semantics callback and no fallback). It separates
      * Compose-test coordinate/timing failures from the actual installed activity hit target. */
     private fun nativeTap(node: SemanticsNodeInteraction) {
+        ensureAppFocusForGesture()
         node.assertIsDisplayed()
         val bound=node.fetchSemanticsNode().boundsInWindow
         val shift=ui.runOnIdle {
@@ -199,8 +248,8 @@ class DenseProjectInteractionTest {
                     // cross touch slop. Also exercise the actual accessibility action.
                     when(i){
                         0->nativeTap(grip)
-                        1->grip.performTouchInput{down(center);moveTo(center-Offset(0f,120f),150L);up()}
-                        else->grip.performSemanticsAction(SemanticsActions.OnClick){it()}
+                        1->{ensureAppFocusForGesture();grip.performTouchInput{down(center);moveTo(center-Offset(0f,120f),150L);up()}}
+                        else->{ensureAppFocusForGesture();grip.performSemanticsAction(SemanticsActions.OnClick){it()}}
                     }
                     waitFor("Velocity lane.")
                 }

@@ -41,6 +41,34 @@ def node(label, prefix=False, wait=25):
                             print('Acknowledged OS fullscreen tutorial')
                             time.sleep(.35)
                             continue
+            # CI9 archived the exact external Android Pixel Launcher ANR before
+            # the app's first gesture and again on launch. Close ONLY this known
+            # unrelated process dialog, capture its evidence and continue waiting
+            # for the actual MiniDAW node. An app ANR is a failure, not dismissed.
+            android_titles = [n.get('text','') for n in nodes if n.get('package')=='android'
+                              and n.get('resource-id')=='android:id/alertTitle']
+            for title in android_titles:
+                if "isn't responding" in title and title != "Pixel Launcher isn't responding":
+                    raise AssertionError(f"Unexpected Android ANR: {title}")
+            if "Pixel Launcher isn't responding" in android_titles:
+                button = next((n for n in nodes if n.get('package')=='android'
+                               and n.get('resource-id')=='android:id/aerr_close'
+                               and n.get('text')=='Close app' and n.get('clickable')=='true'),None)
+                if button is None:
+                    raise AssertionError("Exact Pixel Launcher ANR title found but Close app unavailable")
+                bounds = re.fullmatch(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',button.get('bounds',''))
+                if bounds is None:
+                    raise AssertionError("Invalid launcher ANR close button bounds")
+                l,t,r,b=map(int,bounds.groups())
+                if l>=r or t>=b:
+                    raise AssertionError("Unavailable launcher ANR close button")
+                file_tag=f"external-pixel-launcher-anr-{time.monotonic_ns()}"
+                evidence(file_tag)
+                (out / f'{file_tag}.xml').write_text(xml)
+                command('shell','input','tap',str((l+r)//2),str((t+b)//2))
+                print('Closed exact external Pixel Launcher ANR; waiting for real MiniDAW node')
+                time.sleep(.35)
+                continue
             for item in nodes:
                 if item.get('package') != package:
                     continue
