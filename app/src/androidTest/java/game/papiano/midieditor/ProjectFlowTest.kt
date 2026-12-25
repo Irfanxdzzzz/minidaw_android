@@ -32,9 +32,12 @@ class ProjectFlowTest {
         compose.waitUntil(10_000) {
             compose.runOnIdle {
                 val activity = compose.activity
-                val bars = ViewCompat.getRootWindowInsets(activity.window.decorView)
+                val decor=activity.window.decorView
+                val bars = ViewCompat.getRootWindowInsets(decor)
                 activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE &&
+                    decor.hasWindowFocus() && decor.width>decor.height && decor.height>0 &&
                     bars != null &&
+                    !bars.isVisible(WindowInsetsCompat.Type.ime()) &&
                     !bars.isVisible(WindowInsetsCompat.Type.statusBars()) &&
                     !bars.isVisible(WindowInsetsCompat.Type.navigationBars())
             }
@@ -150,13 +153,29 @@ class ProjectFlowTest {
         awaitWorkspace()
         compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("Add clip to Piano").fetchSemanticsNodes().isNotEmpty()}
         compose.onNodeWithContentDescription("Add clip to Piano").performClick()
-        compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("Add clip to Piano").fetchSemanticsNodes().isEmpty()}
+        val modelBeforeClip=compose.runOnIdle{ViewModelProvider(compose.activity)[AppModel::class.java]}
+        // The plus disappears when editing locks the screen, even before the
+        // clip transaction commits. Wait for the real committed clip and
+        // unlocked workspace, then use the same physical double tap.
+        compose.waitUntil(10_000){
+            val committed=compose.runOnIdle {
+                modelBeforeClip.editorSnapshot()?.clipLayout?.any{!it.deleted}==true
+            }
+            committed && compose.onAllNodesWithContentDescription("Add clip to Piano").fetchSemanticsNodes().isEmpty() &&
+                compose.onAllNodesWithText("Saving…").fetchSemanticsNodes().isEmpty()
+        }
         compose.onAllNodes(isDialog()).assertCountEquals(0)
         compose.onNodeWithContentDescription("Piano roll.",substring=true).assertDoesNotExist()
+        awaitWorkspace()
         compose.onNodeWithContentDescription("MIDI arrangement.",substring=true).performTouchInput{
             doubleClick(Offset(width/16f,with(compose.density){35.dp.toPx()}))
         }
-        compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("Piano roll.",substring=true).fetchSemanticsNodes().isNotEmpty()}
+        try {
+            compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("Piano roll.",substring=true).fetchSemanticsNodes().isNotEmpty()}
+        }catch(e:AssertionError){
+            compose.onRoot().printToLog("MiniDawOpenFailure")
+            throw e
+        }
         compose.onNodeWithContentDescription("Piano roll.",substring=true)
             .performTouchInput { click(Offset(width*.5f,height*.5f)) }
         val before=compose.runOnIdle{ViewModelProvider(compose.activity)[AppModel::class.java]}

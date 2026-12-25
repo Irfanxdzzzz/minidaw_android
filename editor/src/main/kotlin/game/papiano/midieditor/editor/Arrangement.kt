@@ -765,15 +765,14 @@ internal fun ArrangementScreen(
                                         if(released && !moved) {
                                             if(rowIndex!=null && !isLocked) {
                                                 if(doubleCandidate) {
+                                                    // The exact target was resolved before the gesture began, using
+                                                    // the immutable model even if its display projection is still loading.
+                                                    // Do not introduce a second asynchronous lookup after a valid double tap.
                                                     val id=now.model.tracks[rowIndex].id
-                                                    fixedFrame=null
-                                                    choose(id)
-                                                    val tick=g.tickAt(from.x)
-                                                    selectScope.launch {
-                                                        val c=withContext(Dispatchers.Default){now.projection.row(id).blockAt(tick)?.clip}
-                                                        if(input.projection===now.projection && ticket[0]==generation && !isLocked){
-                                                            if(c!=null&&c.id==exactClip?.id){dismissContext();if(openClip!=null)openClip?.invoke(c)else openAt(id,tick)}
-                                                        }
+                                                    val c=exactClip
+                                                    if(c!=null && input.projection===now.projection && ticket[0]==generation && !isLocked){
+                                                        fixedFrame=null;dismissContext();choose(id)
+                                                        if(openClip!=null)openClip?.invoke(c)else openAt(id,rawTick)
                                                     }
                                                 } else {
                                                     val record=TapRecord(from,now.model.tracks[rowIndex].id,now.projection,lineAt(rawTick),exactClip?.id,last.uptimeMillis)
@@ -1022,14 +1021,16 @@ internal fun ArrangementScreen(
                         val t=model.tracks[i]
                         val row=prepared.value?.rows?.get(t.id) ?: continue
                         val addClipLabel="Add clip to "+t.name.ifBlank{"Track "+(i+1)}
-                        if(row.empty && model.clipsForTrack(t.id).isEmpty() && (model.pedalLaneForTrack(t.id)?.let{it==t.id}!=false) && !interactionLocked && recordingChannel==null){
+                        if(row.empty && model.clipsForTrack(t.id).isEmpty() && (model.pedalLaneForTrack(t.id)?.let{it==t.id}!=false) && recordingChannel==null){
                             val y=with(density){(i*rowPx-scrollPx()).toDp()}
                             Box(Modifier.offset(x=6.dp,y=y).height(rowHeight).width(48.dp),contentAlignment=Alignment.Center){
-                                Box(Modifier.size(48.dp).clickable(role=Role.Button,onClickLabel="Add clip at playhead"){
+                                // The plus stays visible, but becomes disabled while an edit commits.
+                                // Its disappearance is proof that the clip exists, not that work started.
+                                Box(Modifier.size(48.dp).clickable(enabled=!interactionLocked,role=Role.Button,onClickLabel="Add clip at playhead"){
                                     val tick=currentPlayhead()
                                     choose(t.id);createClip(t.id,if(tick in viewport.value.left..safeAdd(viewport.value.left,viewport.value.visible))lineAt(tick) else lineAt(viewport.value.left))
                                 }.semantics{contentDescription=addClipLabel},contentAlignment=Alignment.Center){
-                                    Text("+",color=Color.White,fontSize=24.sp)
+                                    Text("+",color=if(interactionLocked)TextMuted else Color.White,fontSize=24.sp)
                                 }
                             }
                         }

@@ -29,18 +29,40 @@ class EditorScreenSmoke {
     @get:Rule val rule=createAndroidComposeRule<EditorTestActivity>()
     private val palette=darkColorScheme(primary=Color.White,background=Color.Black,surface=Color(0xFF101010))
     private val rollDescription="Piano roll. Hold and drag to select an area; Editing tools has accessible controls."
+    private fun awaitArrangementReady(){
+        rule.waitUntil(10_000){
+            val ready=rule.runOnIdle{
+                val decor=rule.activity.window.decorView
+                decor.hasWindowFocus() && decor.width>decor.height && decor.height>0
+            }
+            ready && rule.onAllNodesWithContentDescription("MIDI arrangement.",substring=true)
+                .fetchSemanticsNodes().any{it.boundsInRoot.width>8f&&it.boundsInRoot.height>8f}
+        }
+    }
+    private fun awaitOpenedRoll(){
+        try {
+            rule.waitUntil(10_000){rule.onAllNodesWithContentDescription(rollDescription).fetchSemanticsNodes().isNotEmpty()}
+        }catch(e:AssertionError){
+            rule.onRoot().printToLog("MiniDawOpenFailure")
+            throw e
+        }
+    }
     private fun openRollFromContext(){
+        awaitArrangementReady()
         val timeline=rule.onNodeWithContentDescription("MIDI arrangement.",substring=true)
         val add=rule.onNodeWithContentDescription("Add clip to Piano")
         rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("Add clip to Piano").fetchSemanticsNodes().isNotEmpty()}
         add.performClick()
-        rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("Add clip to Piano").fetchSemanticsNodes().isEmpty()}
+        rule.waitUntil(10_000){
+            rule.onAllNodesWithContentDescription("Add clip to Piano").fetchSemanticsNodes().isEmpty() &&
+                rule.onAllNodesWithText("Saving…").fetchSemanticsNodes().isEmpty()
+        }
         rule.onAllNodes(isDialog()).assertCountEquals(0)
         rule.onNodeWithContentDescription(rollDescription).assertDoesNotExist()
         // A blank project's timeline shows eight bars; the default first-bar clip is now real.
         // Explicitly open its body, never rely on clip creation implicitly changing screens.
         timeline.performTouchInput { doubleClick(Offset(width / 16f,with(rule.density){35.dp.toPx()})) }
-        rule.waitUntil(10_000){rule.onAllNodesWithContentDescription(rollDescription).fetchSemanticsNodes().isNotEmpty()}
+        awaitOpenedRoll()
         rule.onNodeWithContentDescription(rollDescription).assertExists()
         rule.onNodeWithContentDescription("Back to arrangement").assertExists()
     }
@@ -105,7 +127,11 @@ class EditorScreenSmoke {
                 }
             }
             // Double tap opens the dedicated editor without exposing track settings.
+            // Projection lookup/clip open is asynchronous; do not mistake its first
+            // main-thread frame for a rejected gesture.
+            awaitArrangementReady()
             rule.onNodeWithContentDescription("MIDI arrangement.",substring=true).performTouchInput{doubleClick(Offset(width*.07f,with(rule.density){35.dp.toPx()}))}
+            awaitOpenedRoll()
             val roll=rule.onNodeWithContentDescription(rollDescription)
             roll.assertExists()
             // Anchor the marquee to the visible synthetic note. The previous fixture

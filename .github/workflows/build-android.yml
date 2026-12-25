@@ -1,4 +1,4 @@
-# 0.1.5 verification: real-display timeline ruler capture, geometry and marker pixels.
+# 0.1.5 verification: direct same-clip double tap and installed project round trip.
 name: Verify Android editor and build APKs
 
 on:
