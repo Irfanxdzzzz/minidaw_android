@@ -203,23 +203,32 @@ private data class ArrangementGeometry(
 private fun safeAdd(a:Long,b:Long):Long = if(b>0 && a>Long.MAX_VALUE-b) Long.MAX_VALUE else a+b
 
 internal data class GridMark(val tick:Long,val bar:Long?,val strong:Boolean)
-internal data class Meter(val start:Long,val beat:Long,val bar:Long,val firstBar:Long)
+internal data class Meter(val start:Long,val beat:Long,val bar:Long,val firstBar:Long,
+    val beatNumerator:Long=beat,val beatDenominator:Long=1,val beatsPerBar:Long=(bar/beat).coerceAtLeast(1)){
+    val beatLength get()=beatNumerator.toDouble()/beatDenominator
+    fun tickAtBeat(index:Long):Long=safeAdd(start,(index.toDouble()*beatNumerator/beatDenominator).toLong())
+    fun beatAtTick(tick:Long):Long {
+        val elapsed=(tick-start).coerceAtLeast(0)
+        return (ceil((elapsed.toDouble()+1)*beatDenominator/beatNumerator).toLong()-1L).coerceAtLeast(0L)
+    }
+}
 
 internal fun buildMeters(model:MidiProject):List<Meter> {
     val meters=mutableListOf(Meter(0L,model.ppq.toLong(),model.ppq.toLong()*4,1))
     for(event in model.timeSignatureEvents()) {
         val denominator=event.denominator ?: continue
         if(denominator<=0 || event.numerator<=0)continue
-        val beat=(model.ppq.toLong()*4/denominator).coerceAtLeast(1L)
-        val bar=beat*event.numerator
+        val numerator=model.ppq*4L
+        val divisor=denominator.coerceAtMost(numerator)
+        val beat=numerator/divisor
+        val bar=numerator*event.numerator/divisor
         if(event.tick==meters.last().start) {
             val previous=meters.removeAt(meters.lastIndex)
-            meters.add(Meter(event.tick,beat,bar,previous.firstBar))
+            meters.add(Meter(event.tick,beat,bar,previous.firstBar,numerator,divisor,event.numerator.toLong()))
         } else {
             val previous=meters.last()
-            val span=event.tick-previous.start
-            val bars=span/previous.bar+(if(span%previous.bar==0L)0 else 1)
-            meters.add(Meter(event.tick,beat,bar,safeAdd(previous.firstBar,bars)))
+            val bars=(previous.beatAtTick(event.tick-1)/previous.beatsPerBar)+1
+            meters.add(Meter(event.tick,beat,bar,safeAdd(previous.firstBar,bars),numerator,divisor,event.numerator.toLong()))
         }
     }
     return meters
@@ -251,20 +260,19 @@ internal fun arrangementGrid(
         if(segmentEnd<=left)continue
         val first=max(left,meter.start)
         val last=min(right,if(segmentEnd==Long.MAX_VALUE)segmentEnd else segmentEnd-1)
-        val barSpacing=(meter.bar*pxPerTick).coerceAtLeast(.00001)
-        val lastBar=safeAdd(meter.firstBar,(last-meter.start)/meter.bar)
+        val barSpacing=(meter.beatLength*meter.beatsPerBar*pxPerTick).coerceAtLeast(.00001)
+        val lastBar=safeAdd(meter.firstBar,meter.beatAtTick(last)/meter.beatsPerBar)
         val needed=max(labelSpacing,labelWidth(lastBar)+labelGap).toDouble()
         val labelStride=rulerStride(needed/barSpacing)
-        val showBeats=meter.beat*pxPerTick>=8.0
+        val showBeats=meter.beatLength*pxPerTick>=8.0
         val barStride=min(labelStride,rulerStride(11.0/barSpacing))
-        val step=if(showBeats)meter.beat else if(barStride>Long.MAX_VALUE/meter.bar)Long.MAX_VALUE else meter.bar*barStride
-        val offset=first-meter.start
-        var tick=safeAdd(meter.start,(offset/step)*step)
-        if(tick<first)tick=safeAdd(tick,step)
+        val stride=if(showBeats)1L else (barStride*meter.beatsPerBar).coerceAtLeast(1)
+        var indexBeat=meter.beatAtTick(first)/stride*stride
+        var tick=meter.tickAtBeat(indexBeat)
+        if(tick<first){indexBeat=safeAdd(indexBeat,stride);tick=meter.tickAtBeat(indexBeat)}
         while(tick<=last && marks.size<700){
-            val relative=tick-meter.start
-            val strong=relative%meter.bar==0L
-            val ordinal=relative/meter.bar
+            val strong=indexBeat%meter.beatsPerBar==0L
+            val ordinal=indexBeat/meter.beatsPerBar
             val x=((tick-left).toDouble()*pxPerTick).toFloat()
             var label:Long?=null
             if(strong && ordinal%labelStride==0L){
@@ -278,8 +286,9 @@ internal fun arrangementGrid(
                 }
             }
             if(x-lastLine>=5f || label!=null){marks.add(GridMark(tick,label,strong));lastLine=x}
-            if(tick>Long.MAX_VALUE-step)break
-            tick+=step
+            if(indexBeat>Long.MAX_VALUE-stride)break
+            indexBeat+=stride
+            val next=meter.tickAtBeat(indexBeat);if(next<=tick)break;tick=next
         }
     }
     return marks
@@ -399,7 +408,10 @@ internal fun ArrangementScreen(
     BoxWithConstraints(modifier.fillMaxSize().background(SurfaceDark)) {
         val railWidth=(if(maxWidth<620.dp) 102.dp else 126.dp)+leadingInset
         val rowHeight=if(maxHeight<250.dp) 60.dp else 76.dp
-        val rulerHeight=30.dp+topInset
+        val paint=remember(density){Paint(Paint.ANTI_ALIAS_FLAG).apply{textSize=with(density){11.sp.toPx()};color=android.graphics.Color.LTGRAY}}
+        val metric=paint.fontMetrics
+        val rulerHeight=maxOf(30.dp,with(density){(metric.descent-metric.ascent).toDp()}+14.dp)+topInset
+        val labelBaseline=topInsetPx+with(density){3.dp.toPx()}-metric.ascent
         val railPx=with(density){railWidth.toPx()}
         val rowPx=with(density){rowHeight.toPx()}
         val rulerPx=with(density){rulerHeight.toPx()}
@@ -408,7 +420,6 @@ internal fun ArrangementScreen(
         val labelSpacingPx=with(density){44.dp.toPx()}
         val labelInsetPx=with(density){4.dp.toPx()}
         val labelGapPx=with(density){12.dp.toPx()}
-        val paint=remember(density){Paint(Paint.ANTI_ALIAS_FLAG).apply{textSize=with(density){11.sp.toPx()};color=android.graphics.Color.LTGRAY}}
         val marks=remember(projection,fullWidth,railPx,labelSpacingPx,labelInsetPx,labelGapPx,trailingInsetPx,direction,paint) {
             derivedStateOf {
                 val v=viewport.value
@@ -450,13 +461,13 @@ internal fun ArrangementScreen(
                             }
                             val sample=projection.model.playbackView().noteIndex.preview(id,request.left,request.right,maxItems=request.budget)
                             val ch=projection.model.sustainChannelForTrack(id)
-                            val pedal=if(ch==null)emptyList()else {
+                            val pedal=if(ch==null || spans.isEmpty())emptyList()else {
                                 val cols=request.budget.coerceIn(16,512)
                                 buildList{
                                     var lastValue=-1
                                     for(column in 0..cols){
                                         val tick=request.left+((request.right-request.left).toDouble()*column/cols).toLong()
-                                        val value=projection.model.controlIndex.valueAt(ch,64,tick)
+                                        val value=projection.model.playbackView().controlIndex.valueAt(ch,64,tick)
                                         if(value!=lastValue||column==cols){add(tick to value);lastValue=value}
                                     }
                                 }
@@ -468,6 +479,14 @@ internal fun ArrangementScreen(
                 }
                 prepared.value=next
             }
+        }
+        // The tap resolves to the line at or immediately before it. Insertion/seek share
+        // the same target, including a tiny pixel tolerance for landing on a line itself.
+        fun lineAt(tick:Long):Long{
+            val v=viewport.value
+            val tolerance=(v.visible.toDouble()/(fullWidth-railPx).coerceAtLeast(1f)*.5).roundToLong()
+            val m=marks.value.lastOrNull{it.tick<=safeAdd(tick,tolerance)}
+            return m?.tick ?: meterData.value.lastOrNull{it.start<=tick}?.let{it.tickAtBeat(it.beatAtTick(tick))} ?: (tick/model.ppq)*model.ppq
         }
         val anchor = { id:Long,tick:Long,set:Set<Long>,p:Offset ->
             ArrangementContext(id,tick,set,((p.x+if(direction==LayoutDirection.Ltr)railPx else 0f)/fullWidth).coerceIn(0f,1f),((p.y+rulerPx)/fullHeight).coerceIn(0f,1f))
@@ -490,7 +509,7 @@ internal fun ArrangementScreen(
                             awaitEachGesture {
                                 val down=awaitFirstDown(requireUnconsumed=false)
                                 if(down.position.y<topInsetPx||isLocked)return@awaitEachGesture
-                                fun at(p:Offset)=currentGeometry(size.width.toFloat(),size.height.toFloat()).tickAt(p.x)
+                                fun at(p:Offset)=lineAt(currentGeometry(size.width.toFloat(),size.height.toFloat()).tickAt(p.x))
                                 scrubTick.value=at(down.position)
                                 down.consume()
                                 try {
@@ -513,7 +532,7 @@ internal fun ArrangementScreen(
                             val x=g.x(mark.tick).coerceIn(0f,size.width)
                             val markHeight=if(mark.strong)7.dp.toPx()else 4.dp.toPx()
                             drawLine(if(mark.strong)TextMuted else Line,Offset(x,size.height-markHeight),Offset(x,size.height),1f)
-                            if(mark.bar!=null)drawContext.canvas.nativeCanvas.drawText(mark.bar.toString(),x+labelInsetPx,topInsetPx+15.dp.toPx(),paint)
+                            if(mark.bar!=null)drawContext.canvas.nativeCanvas.drawText(mark.bar.toString(),x+labelInsetPx,labelBaseline,paint)
                         }
                     }
                     // Playhead-only invalidation: no ruler/grid rebuilding while playing.
@@ -522,7 +541,8 @@ internal fun ArrangementScreen(
                         val head=scrubTick.value?:currentPlayhead()
                         if(head in g.left..g.right){
                             val x=g.x(head)
-                            drawRect(Color.White,Offset((x-2.dp.toPx()).coerceAtLeast(0f),topInsetPx.toFloat()),Size(4.dp.toPx(),(size.height-topInsetPx).coerceAtLeast(0f)))
+                            val r=4.dp.toPx();val tip=size.height
+                            drawPath(Path().apply{moveTo(x-r,tip-r*1.4f);lineTo(x+r,tip-r*1.4f);lineTo(x,tip);close()},Color.White)
                         }
                     }
                 }
@@ -541,12 +561,15 @@ internal fun ArrangementScreen(
                         val rowColor=trackColor(ch?:index)
                         val showTrackContext={
                             if(!isLocked){
-                            ticket[0]++
-                            fixedFrame=null
-                            choose(track.id)
-                            select(emptySet())
+                            val gen=++ticket[0]
+                            fixedFrame=null;choose(track.id);select(emptySet())
+                            val t=lineAt(currentPlayhead())
                             val y=(rulerPx+index*rowPx-scrollPx()+rowPx*.5f)/fullHeight
-                            context(ArrangementContext(track.id,viewport.value.left,emptySet(),railAnchor.coerceIn(0f,1f),y.coerceIn(0f,1f)))
+                            selectScope.launch {
+                                val c=withContext(Dispatchers.Default){projection.row(track.id).blockAt(t)?.clip}
+                                if(input.projection===projection&&ticket[0]==gen&&!isLocked)
+                                    context(ArrangementContext(track.id,t,emptySet(),railAnchor.coerceIn(0f,1f),y.coerceIn(0f,1f),c))
+                            }
                             }
                         }
                         Box(
@@ -561,11 +584,13 @@ internal fun ArrangementScreen(
                                     onLongClick=showTrackContext,
                                     onDoubleClick={if(!isLocked){
                                         fixedFrame=null;choose(track.id)
-                                        if(model.sustainChannelForTrack(track.id)!=null)openTrackAction(track.id)
-                                        else {
-                                            val block=projection.readyRow(track.id)?.blockAt(viewport.value.left)
-                                            if(block!=null && openClip!=null)openClip?.invoke(block.clip)
-                                            else showTrackContext()
+                                        val gen=++ticket[0];val at=currentPlayhead()
+                                        selectScope.launch {
+                                            val block=withContext(Dispatchers.Default){projection.row(track.id).blockAt(at)}
+                                            if(input.projection===projection&&ticket[0]==gen&&!isLocked){
+                                                if(block!=null){if(openClip!=null)openClip?.invoke(block.clip)else openAt(track.id,at)}
+                                                else showTrackContext()
+                                            }
                                         }
                                     }}
                                 ).semantics {
@@ -573,8 +598,8 @@ internal fun ArrangementScreen(
                                     this.selected=isChosen
                                     stateDescription=listOfNotNull(if(isChosen)"Selected" else "Not selected",ch?.let{"Channel ${it+1}"}).joinToString(", ")
                                     customActions=listOf(
-                                        CustomAccessibilityAction("Choose clip range") {
-                                            if(!isLocked){fixedFrame=null;choose(track.id);createClip(track.id,viewport.value.left)};true
+                                        CustomAccessibilityAction("Add clip at playhead") {
+                                            if(!isLocked){fixedFrame=null;choose(track.id);createClip(track.id,lineAt(currentPlayhead()))};true
                                         },
                                         CustomAccessibilityAction("Select all track notes") {
                                             val generation=++ticket[0]
@@ -617,7 +642,7 @@ internal fun ArrangementScreen(
                             Box(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=!interactionLocked && recordingChannel==null,role=Role.Button){addSibling(chosenChannel)}
                                 .semantics{contentDescription="Add track to channel "+(chosenChannel+1)},contentAlignment=Alignment.CenterStart){Text("+ Track",color=Color.White,fontSize=12.sp)}
                             Box(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=!interactionLocked && recordingChannel==null,role=Role.Button){openPedal(chosenChannel)}
-                                .semantics{contentDescription="Sustain Pedal for channel "+(chosenChannel+1)},contentAlignment=Alignment.CenterStart){Text(if(model.sustainTrackForChannel(chosenChannel)==null)"Add pedal" else "Edit pedal",color=Color.White,fontSize=12.sp)}
+                                .semantics{contentDescription="Sustain Pedal for channel "+(chosenChannel+1)},contentAlignment=Alignment.CenterStart){Text(if(model.sustainTrackForChannel(chosenChannel)==null)"Add pedal" else "Pedal track",color=Color.White,fontSize=12.sp)}
                         }
                     }
                     item(key="add-track"){
@@ -688,7 +713,7 @@ internal fun ArrangementScreen(
                                                     b to (b?.noteIds?:emptySet())
                                                 }
                                                 if(input.projection===now.projection && ticket[0]==generation) {
-                                                    fixedFrame=null;choose(id);select(ids);context(anchor(id,tick,ids,p).copy(clip=block?.clip))
+                                                    fixedFrame=null;choose(id);select(ids);context(anchor(id,lineAt(tick),ids,p).copy(clip=block?.clip))
                                                 }
                                             }
                                         }
@@ -711,9 +736,13 @@ internal fun ArrangementScreen(
                                                     fixedFrame=null
                                                     choose(id)
                                                     val tick=g.tickAt(from.x)
-                                                    val c=now.projection.readyRow(id)?.blockAt(tick)?.clip
-                                                    if(c!=null && openClip!=null)openClip?.invoke(c)
-                                                    else if(now.model.sustainChannelForTrack(id)!=null)openTrackAction(id) else createClip(id,tick)
+                                                    selectScope.launch {
+                                                        val c=withContext(Dispatchers.Default){now.projection.row(id).blockAt(tick)?.clip}
+                                                        if(input.projection===now.projection && ticket[0]==generation && !isLocked){
+                                                            if(c!=null){if(openClip!=null)openClip?.invoke(c)else openAt(id,tick)}
+                                                            else createClip(id,lineAt(tick))
+                                                        }
+                                                    }
                                                 } else {
                                                     val record=TapRecord(from,rowIndex,g.tickAt(from.x),last.uptimeMillis)
                                                     previousTap=record
@@ -908,10 +937,26 @@ internal fun ArrangementScreen(
                                 }
                                 if(track.pedal.isNotEmpty()){
                                     val trace=Path()
-                                    var prev=0f
-                                    track.pedal.forEachIndexed{k,(tick,value)->
-                                        val x=g.x(tick);val yy=bottom-2.dp.toPx()-(bottom-top-4.dp.toPx())*value/127f
-                                        if(k==0)trace.moveTo(x,yy)else{trace.lineTo(x,prev);trace.lineTo(x,yy)};prev=yy
+                                    val points=track.pedal
+                                    fun valueY(v:Int)=bottom-2.dp.toPx()-(bottom-top-4.dp.toPx())*v/127f
+                                    // One bounded path for visible automation only. Translate its
+                                    // source trace along with a dragged clip; no old trace in gaps.
+                                    for(span in track.spans){
+                                        val active=moving?.takeIf{it.clip.id==span.id}
+                                        val start=maxOf(active?.start?:span.start,g.left)
+                                        val end=minOf(active?.end?:span.end,g.right)
+                                        if(end<=start)continue
+                                        val delta=if(active?.part==DragPart.MOVE)active.start-span.start else 0L
+                                        val sa=start-delta;val sb=end-delta
+                                        var l=0;var r=points.size
+                                        while(l<r){val mid=(l+r) ushr 1;if(points[mid].first<=sa)l=mid+1 else r=mid}
+                                        var prior=valueY(points.getOrNull(l-1)?.second?:0)
+                                        trace.moveTo(g.x(start),prior)
+                                        while(l<points.size && points[l].first<sb){
+                                            val(t,v)=points[l++];val xx=g.x(t+delta)
+                                            trace.lineTo(xx,prior);prior=valueY(v);trace.lineTo(xx,prior)
+                                        }
+                                        trace.lineTo(g.x(end),prior)
                                     }
                                     drawPath(trace,tint,style=Stroke(1.5.dp.toPx()))
                                 }
@@ -943,19 +988,19 @@ internal fun ArrangementScreen(
                     }
 
                     // Real accessible control, not a canvas-only glyph or a hidden double tap.
-                    // The user chooses the range before any model mutation; no invented note.
+                    // One grid-aligned bar. Remain here so either edge can be adjusted immediately.
                     val firstVisible=railScroll.firstVisibleItemIndex.coerceIn(0,model.tracks.lastIndex)
                     val lastVisible=(firstVisible+ceil((fullHeight-rulerPx)/rowPx).toInt()+1).coerceAtMost(model.tracks.lastIndex)
                     for(i in firstVisible..lastVisible){
                         val t=model.tracks[i]
                         val row=prepared.value?.rows?.get(t.id) ?: continue
                         val addClipLabel="Add clip to "+t.name.ifBlank{"Track "+(i+1)}
-                        if(row.empty && !interactionLocked && recordingChannel==null && model.sustainChannelForTrack(t.id)==null){
+                        if(row.empty && !interactionLocked && recordingChannel==null){
                             val y=with(density){(i*rowPx-scrollPx()).toDp()}
                             Box(Modifier.offset(x=6.dp,y=y).height(rowHeight).width(48.dp),contentAlignment=Alignment.Center){
-                                Box(Modifier.size(48.dp).clickable(role=Role.Button,onClickLabel="Choose clip range"){
-                                    val tick=viewport.value.left
-                                    choose(t.id);createClip(t.id,tick)
+                                Box(Modifier.size(48.dp).clickable(role=Role.Button,onClickLabel="Add clip at playhead"){
+                                    val tick=currentPlayhead()
+                                    choose(t.id);createClip(t.id,if(tick in viewport.value.left..safeAdd(viewport.value.left,viewport.value.visible))lineAt(tick) else lineAt(viewport.value.left))
                                 }.semantics{contentDescription=addClipLabel},contentAlignment=Alignment.Center){
                                     Text("+",color=Color.White,fontSize=24.sp)
                                 }

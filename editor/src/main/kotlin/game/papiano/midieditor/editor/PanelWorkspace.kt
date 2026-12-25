@@ -1,5 +1,10 @@
 package game.papiano.midieditor.editor
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.focusable
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -76,15 +81,73 @@ internal fun allocatePanes(available:Float, piano:Float, velocity:Float, sustain
     }
 }
 
-/** Occupies its own narrow rail, outside the timeline pointer region. */
+/** Persistent touch target: do not replace its pointer node when crossing the opening
+ * threshold. All movement is accumulated from event deltas, which remain relative to
+ * the same pointer during layout changes. Cancelled/multitouch drags restore the start. */
+@Composable internal fun VelocityRailGrip(modifier:Modifier,opened:Boolean,share:Float,rangeDp:Float,
+                                          onChange:(Float)->Unit,onTap:()->Unit){
+    val change by rememberUpdatedState(onChange);val activate by rememberUpdatedState(onTap)
+    val current by rememberUpdatedState(share);val fullHeight by rememberUpdatedState(rangeDp)
+    val description=if(opened)"Velocity options" else "Swipe up to show velocity lane"
+    Box(modifier.semantics{
+        role=Role.Button;contentDescription=description
+        onClick(label=description){activate();true}
+        stateDescription=if(opened)"Expanded" else "Collapsed"
+        customActions=if(opened)listOf(
+            CustomAccessibilityAction("Make panel taller"){change((current+.08f).coerceAtMost(.95f));true},
+            CustomAccessibilityAction("Make panel shorter"){change((current-.08f).coerceAtLeast(0f));true},
+            CustomAccessibilityAction("Hide velocity lane"){change(0f);true}) else emptyList()
+    }.actionKey{activate()}.pointerInput(Unit){
+        awaitEachGesture{
+            val down=awaitFirstDown();down.consume()
+            val start=current
+            val range=(fullHeight*density).coerceAtLeast(1f)
+            var dx=0f;var dy=0f;var resize=false;var cancelled=false
+            var released=false
+            try{
+                while(!released){
+                    val event=awaitPointerEvent()
+                    val p=event.changes.firstOrNull{it.id==down.id}
+                    if(p==null||p.isConsumed||event.changes.any{it.id!=down.id&&it.pressed}){cancelled=true;break}
+                    dx+=p.position.x-p.previousPosition.x;dy+=p.previousPosition.y-p.position.y
+                    if(!resize&&abs(dx)>viewConfiguration.touchSlop&&abs(dx)>=abs(dy)){cancelled=true;break}
+                    if(!resize&&abs(dy)>viewConfiguration.touchSlop){resize=true}
+                    if(resize){
+                        change(railVelocityShare(start,dy,range))
+                    }
+                    p.consume();released=!p.pressed
+                }
+                if(released&&!resize&&!cancelled)activate()
+            }finally{if(resize&&(!released||cancelled))change(start)}
+        }
+    },contentAlignment=if(opened)Alignment.Center else Alignment.BottomCenter){
+        // Only the 22dp thumb is painted; unused gutter stays identical to the keys.
+        Canvas(Modifier.padding(vertical=3.dp).size(22.dp,15.dp)){
+            drawRoundRect(Color(0xFF323538),cornerRadius=androidx.compose.ui.geometry.CornerRadius(4.dp.toPx()))
+            val ink=Color.White;val x=size.width*.5f;val y=size.height*.5f
+            drawLine(ink,Offset(x-4.dp.toPx(),y+1.dp.toPx()),Offset(x,y-2.dp.toPx()),1.5.dp.toPx(),StrokeCap.Round)
+            drawLine(ink,Offset(x,y-2.dp.toPx()),Offset(x+4.dp.toPx(),y+1.dp.toPx()),1.5.dp.toPx(),StrokeCap.Round)
+        }
+    }
+}
+
+private fun Modifier.actionKey(action:()->Unit):Modifier=onKeyEvent { e->
+    if(e.key==Key.Enter||e.key==Key.Spacebar||e.key==Key.DirectionCenter){
+        if(e.type==KeyEventType.KeyUp)action()
+        true
+    }else false
+}.focusable()
+
+/** The collapsed drawer is a single floating edge chevron, not a reserved column.
+ * Only this 48dp square intercepts interaction. The rest of the timeline stays usable. */
 @Composable internal fun SettingsDrawerHandle(expanded:Boolean,modifier:Modifier=Modifier,onToggle:()->Unit){
     val action by rememberUpdatedState(onToggle)
     val description=if(expanded)"Close settings drawer"else "Open settings drawer"
-    Box(modifier.width(48.dp).height(80.dp).semantics{
+    Box(modifier.size(48.dp).semantics{
         role=Role.Button;contentDescription=description
         onClick(label=description){action();true}
         stateDescription=if(expanded)"Open"else "Closed"
-    }.pointerInput(expanded){
+    }.actionKey{action()}.pointerInput(expanded){
         awaitEachGesture{
             val first=awaitFirstDown();val origin=first.position;var last=first;var horizontal=false
             do{
@@ -99,9 +162,15 @@ internal fun allocatePanes(available:Float, piano:Float, velocity:Float, sustain
                 }
             }while(last.pressed)
         }
-    },contentAlignment=Alignment.Center){
-        Box(Modifier.width(12.dp).height(62.dp).background(Color(0xFF35383B),RoundedCornerShape(6.dp)),contentAlignment=Alignment.Center){
-            BasicText(if(expanded)"›"else "‹",style=TextStyle(color=Color.White,fontSize=14.sp))
+    },contentAlignment=Alignment.CenterEnd){
+        Canvas(Modifier.padding(end=3.dp).size(16.dp,24.dp)){
+            val a=if(expanded)size.width*.28f else size.width*.74f
+            val b=size.width-a
+            val top=Offset(a,size.height*.27f);val mid=Offset(b,size.height*.50f);val bottom=Offset(a,size.height*.73f)
+            // Outline only the strokes so the glyph stays readable over light clips.
+            for((ink,stroke) in listOf(Color.Black to 4.dp.toPx(), Color.White to 1.75.dp.toPx())){
+                drawLine(ink,top,mid,stroke,StrokeCap.Round);drawLine(ink,mid,bottom,stroke,StrokeCap.Round)
+            }
         }
     }
 }

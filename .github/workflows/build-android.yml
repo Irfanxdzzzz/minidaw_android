@@ -1,3 +1,4 @@
+# 0.1.5: run the same full release gates for direct clip and pedal editing.
 name: Verify Android editor and build APKs
 
 on:

@@ -223,14 +223,8 @@ class DenseProjectInteractionTest {
             waitFor("Track 1: Timing")
             sample("open-roll") {
                 ui.onNodeWithContentDescription("Track 1: Timing").performTouchInput { doubleClick(center) }
-                // Row previews are intentionally prepared off-main. If the first double tap
-                // opens options before the projection is ready, use the real accessible Edit.
-                ui.waitUntil(30_000) {
-                    ui.onAllNodesWithContentDescription("Back to arrangement").fetchSemanticsNodes().isNotEmpty() ||
-                        ui.onAllNodesWithText("Edit").fetchSemanticsNodes().isNotEmpty()
-                }
-                if(ui.onAllNodesWithContentDescription("Back to arrangement").fetchSemanticsNodes().isEmpty())
-                    ui.onNodeWithText("Edit").performClick()
+                // One genuine track double tap must resolve its populated clip even while the
+                // dense arrangement projection is starting; never mask a dropped input with a retry.
                 waitFor("Back to arrangement")
             }
             val worstByAction = linkedMapOf<String, MutableList<Long>>()

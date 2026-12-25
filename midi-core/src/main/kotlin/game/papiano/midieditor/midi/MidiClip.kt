@@ -5,9 +5,10 @@ import java.util.concurrent.ConcurrentHashMap
 /** Non-destructive, half-open source ownership and visible timeline window. Source CC,
  * program, tempo and meter are channel/song data and stay at their original ticks. */
 data class MidiClip(val id:Long,val trackId:Long,val sourceStart:Long,val sourceEnd:Long,
-    val startTick:Long,val endTick:Long,val offset:Long=0L) {
+    val startTick:Long,val endTick:Long,val offset:Long=0L,val automationOrigin:Long=sourceStart,val deleted:Boolean=false) {
     init {
         require(id>=0 && trackId>=0 && sourceStart>=0 && sourceEnd>=sourceStart){"Invalid clip source"}
+        require(automationOrigin in 0..sourceStart){"Invalid automation origin"}
         require(startTick>=0 && endTick>startTick && offset!=Long.MIN_VALUE){"Clip needs positive length"}
     }
     fun sourceAt(tick:Long):Long=shiftTick(tick,-offset)
@@ -20,16 +21,24 @@ internal fun shiftTick(t:Long,d:Long):Long = when {
 }
 internal fun validateClips(row:List<MidiClip>){
     require(row.size<=65536 && row.map{it.id}.toSet().size==row.size){"Invalid clip IDs"}
-    val time=row.sortedBy{it.startTick}
+    val time=row.filterNot{it.deleted}.sortedBy{it.startTick}
     require((1 until time.size).all{time[it-1].endTick<=time[it].startTick}){"Clips on the same track cannot overlap"}
     val src=row.filter{it.sourceEnd>it.sourceStart}.sortedBy{it.sourceStart}
     require((1 until src.size).all{src[it-1].sourceEnd<=src[it].sourceStart}){"Clip sources overlap"}
 }
 
 internal class ClipArrangement(private val project:MidiProject) {
-    private val explicit=project.clipLayout.groupBy{it.trackId}
+    private val explicit=project.clipLayout.groupBy{it.trackId}.mapValues{(_,r)->r.filterNot{it.deleted}}
     private val defaults=ConcurrentHashMap<Long,List<MidiClip>>()
     fun clipsFor(id:Long):List<MidiClip> = explicit[id] ?: defaults.computeIfAbsent(id) {
+        val pedal=project.sustainChannelForTrack(id)?.takeIf{project.sustainTrackForChannel(it)==id}
+        if(pedal!=null){
+            val points=project.controlIndex.query(pedal,64,0,Long.MAX_VALUE).filterNot{project.isRecordedTake(it.trackId)}
+            if(points.isEmpty())return@computeIfAbsent emptyList()
+            val a=points.first().event.tick
+            val b=maxOf(shiftTick(points.last().event.tick,1),project.tracks.first{it.id==id}.summary.endTick)
+            return@computeIfAbsent listOf(MidiClip(0,id,0,Long.MAX_VALUE,a,b))
+        }
         val ns=project.noteIndex.notesForTrack(id)
         if(ns.isEmpty())return@computeIfAbsent emptyList()
         val bounds=ArrayList<Pair<Long,Long>>()
@@ -98,12 +107,59 @@ internal class ClipArrangement(private val project:MidiProject) {
                 }
             }
         }
+        // Channel automation owns its source CC64s, not notes/programs/other controllers.
+        // Keep original track/ID for MIDI interoperability. A recorded take keeps its own
+        // timeline performance: future takes must not disappear into a trimmed source window.
+        for((tid,row) in explicit){
+            val ch=project.sustainChannelForTrack(tid)?:continue
+            if(project.sustainTrackForChannel(ch)!=tid)continue
+            val points=project.controlIndex.query(ch,64,0,Long.MAX_VALUE).filterNot{project.isRecordedTake(it.trackId)}
+            fun bound(t:Long):Int{
+                var lo=0;var hi=points.size
+                while(lo<hi){val m=(lo+hi) ushr 1;if(points[m].event.tick<t)lo=m+1 else hi=m}
+                return lo
+            }
+            for(p in points)changed.getOrPut(p.trackId){HashSet()}.add(p.event.id)
+            fun gate(t:Long,v:Int){add(tid,MidiEvent(t,fresh(),MidiMessage.Channel(0xb0 or ch,64,v)))}
+            val clips=row.sortedBy{it.startTick}
+            var emitted=0
+            var end=-1L
+            var previousClip:MidiClip?=null
+            var lastPedalTick=-1L
+            fun releaseAt(t:Long){
+                if(emitted>=64 && (lastPedalTick<0 || project.controlIndex.query(ch,121,shiftTick(lastPedalTick,1),t).isEmpty()))gate(t,0)
+            }
+            for(c in clips){
+                val a=maxOf(c.sourceStart,c.sourceAt(c.startTick))
+                val b=minOf(c.sourceEnd,c.sourceAt(c.endTick))
+                val lo=bound(a);val hi=bound(b)
+                val previous=points.getOrNull(lo-1)
+                val carry=if(previous!=null && previous.event.tick>=c.automationOrigin &&
+                    (a==0L || project.controlIndex.query(ch,121,previous.event.tick,a-1).isEmpty()))
+                    (previous.event.message as MidiMessage.Channel).data2 else 0
+                if(end>=0 && end<c.startTick){releaseAt(end);emitted=0}
+                // Adjacent split does not introduce an off/on pulse; a trimmed/moved right
+                // half restores the held (including half-pedal) value at its independent start.
+                val continuous=previousClip?.let{it.endTick==c.startTick && it.offset==c.offset &&
+                    it.sourceAt(it.endTick)==a && it.automationOrigin==c.automationOrigin}==true
+                if(!continuous && (lo>=hi || points[lo].event.tick!=a) && carry!=emitted){gate(c.startTick,carry);emitted=carry;lastPedalTick=c.startTick}
+                for(i in lo until hi){
+                    val p=points[i];val e=p.event
+                    val destination=c.timelineAt(e.tick)
+                    if(destination==e.tick)changed[p.trackId]?.remove(e.id)
+                    else add(p.trackId,e.copy(tick=destination))
+                    emitted=(e.message as MidiMessage.Channel).data2;lastPedalTick=destination
+                }
+                end=c.endTick;previousClip=c
+            }
+            if(end>=0)releaseAt(end)
+        }
         expected.addAll(project.notes().filter{it.trackId !in bySource})
         val out=project.tracks.map{t->
             val removed=changed[t.id]
             val events=if(removed==null)t.events else t.events.filterNot{it.id in removed}
             // Save actual clip length including extended silence in the standard EOT timestamp.
-            val declared=explicit[t.id]?.maxOfOrNull{it.endTick}
+            val declared=explicit[t.id]?.let{r->r.maxOfOrNull{it.endTick}?:0L}
             val merged=events.filterNot{declared!=null && (it.message as? MidiMessage.Meta)?.type==0x2f}.toMutableList()
             merged.addAll(added[t.id].orEmpty())
             if(declared!=null)merged.add(MidiEvent(maxOf(declared,merged.maxOfOrNull{it.tick}?:0L),fresh(),MidiMessage.Meta(0x2f,emptyList())))

@@ -31,14 +31,15 @@ class EditorScreenSmoke {
     private val rollDescription="Piano roll. Hold and drag to select an area; Editing tools has accessible controls."
     private fun openRollFromContext(){
         val timeline=rule.onNodeWithContentDescription("MIDI arrangement.",substring=true)
-        timeline.performTouchInput { click(Offset(width*.30f,with(rule.density){35.dp.toPx()})) }
-        rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("+ New clip").fetchSemanticsNodes().isNotEmpty()}
-        rule.onNodeWithContentDescription("+ New clip").performClick()
-        val start=rule.onNode(hasSetTextAction() and hasText("Start tick"))
-        val end=rule.onNode(hasSetTextAction() and hasText("End tick"))
-        start.performScrollTo().performTextClearance();start.performTextInput("0")
-        end.performScrollTo().performTextClearance();end.performTextInput("7680")
-        rule.onNodeWithText("Apply").performClick()
+        val add=rule.onNodeWithContentDescription("Add clip to Piano")
+        rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("Add clip to Piano").fetchSemanticsNodes().isNotEmpty()}
+        add.performClick()
+        rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("Add clip to Piano").fetchSemanticsNodes().isEmpty()}
+        rule.onAllNodes(isDialog()).assertCountEquals(0)
+        rule.onNodeWithContentDescription(rollDescription).assertDoesNotExist()
+        // A blank project's timeline shows eight bars; the default first-bar clip is now real.
+        // Explicitly open its body, never rely on clip creation implicitly changing screens.
+        timeline.performTouchInput { doubleClick(Offset(width / 16f,with(rule.density){35.dp.toPx()})) }
         rule.waitUntil(10_000){rule.onAllNodesWithContentDescription(rollDescription).fetchSemanticsNodes().isNotEmpty()}
         rule.onNodeWithContentDescription(rollDescription).assertExists()
         rule.onNodeWithContentDescription("Back to arrangement").assertExists()

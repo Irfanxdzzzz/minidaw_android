@@ -198,6 +198,19 @@ data class MidiProject(
             ranges.forEach { r -> r.ids.forEach { require(ids.add(it)) { "Duplicate MIDI event ID" } } }
         }
     }
+    // Take-local recorded CC64 always remains on the live timeline.
+    private val recordedRows by lazy { tracks.filter{t->t.metaEvents.any{e->
+        val m=e.message as? MidiMessage.Meta;m?.type==0x04 && m.data==midiText("Recorded Take")
+    }}.mapTo(HashSet()){it.id} }
+    fun isRecordedTake(id:Long):Boolean=id in recordedRows
+    private val authoredRows by lazy { clipLayout.mapTo(HashSet()){it.trackId} }
+    private val markedPedalRows by lazy { tracks.filter{t->t.metaEvents.any{e->
+        val m=e.message as? MidiMessage.Meta;m?.type==0x04 && m.data==PEDAL_INSTRUMENT
+    }}.mapTo(HashSet()){it.id} }
+    /** A newly recorded/imported controller on a normal note row is not a permanent
+     * instrument change. Protect explicitly marked or edited pedal rows, not this heuristic. */
+    fun isDedicatedPedalTrack(id:Long):Boolean=sustainChannelForTrack(id)!=null &&
+        (id in markedPedalRows || id in authoredRows)
     fun sustainChannelForTrack(id:Long):Int? = tracksById[id]?.sustainRowChannel
     fun sustainTrackForChannel(channel:Int):Long? = tracks.firstOrNull{it.sustainRowChannel==channel}?.id
     private val arrangement by lazy { ClipArrangement(this) }

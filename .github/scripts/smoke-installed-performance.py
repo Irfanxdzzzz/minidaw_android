@@ -17,7 +17,7 @@ def command(*args, binary=False, timeout=20):
     return subprocess.run([adb, *args], check=True, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, timeout=timeout, text=not binary).stdout
 
-def node(label, prefix=False, wait=25):
+def bounds(label, prefix=False, wait=25):
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         try:
@@ -79,11 +79,15 @@ def node(label, prefix=False, wait=25):
                         if a is not None:
                             l, t, r, b = map(int, a.groups())
                             if l < r and t < b:
-                                return ((l + r) // 2, (b + t) // 2)
+                                return l, t, r, b
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ET.ParseError):
             pass  # e.g. transient system animation or orientation; bounded retry
         time.sleep(.25)
     raise AssertionError(f'{label!r} not visible and actionable in the minified package')
+
+def node(label, prefix=False, wait=25):
+    l, t, r, b = bounds(label, prefix, wait)
+    return (l+r)//2, (t+b)//2
 
 def tap(label):
     x, y = node(label)
@@ -102,12 +106,27 @@ try:
     tap('New project')
     tap('Create')
     node('Back to projects')
+    # A new 4/4 project displays 8 bars. Set the mark on bar 3, add directly,
+    # then enter by touching the middle of that one-bar clip (not the track label).
+    l, t, r, b = bounds('Timeline ruler.', prefix=True)
+    grid_x = l + (r-l)//4 + 1  # inside the bar 3 downbeat cell despite pixel rounding
+    command('shell','input','tap',str(grid_x),str((t+b)//2))
     tap('Add clip to Piano')
-    node('New clip')
-    tap('Apply')
+    node('Back to projects')   # direct insertion must leave us on the arrangement
+    l, t, r, b = bounds('MIDI arrangement.', prefix=True)
+    _, y = node('Track 1:', prefix=True)
+    x = l + (r-l)*5//16  # middle of bar 3, not its resize handles
+    evidence('performance-apk-direct-grid-clip')
+    # Choose the clip physically. Edit appears only over a real clip, not empty grid.
+    # Connected suites separately inject true double-taps with a single timed gesture.
+    command('shell','input','tap',str(x),str(y))
+    tap('Edit')
     node('Back to arrangement')
     command('shell', 'dumpsys', 'gfxinfo', package, 'reset')
-    tap('Swipe up to show velocity lane')
+    # Use the physical pitch-rail bottom grip, not a semantics click/test backdoor.
+    vx, vy = node('Swipe up to show velocity lane')
+    _, roll_top, _, roll_bottom = bounds('Piano roll.', prefix=True)
+    command('shell','input','swipe',str(vx),str(vy),str(vx),str(vy-(roll_bottom-roll_top)//2),'280')
     node('Velocity lane.', prefix=True)
     tap('Velocity options')
     tap('Expand velocity')

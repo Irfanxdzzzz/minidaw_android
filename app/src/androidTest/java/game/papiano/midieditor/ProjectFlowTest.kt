@@ -77,26 +77,20 @@ class ProjectFlowTest {
         awaitWorkspace()
         // The first project screen is arrangement, not the note editor.
         fun timeline() = compose.onNodeWithContentDescription("MIDI arrangement.", substring = true)
-        timeline().performTouchInput { click(Offset(width*0.30f, with(compose.density){35.dp.toPx()})) }
+        timeline().performTouchInput { click(Offset(width*.502f, with(compose.density){35.dp.toPx()})) }
         compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("+ New clip").fetchSemanticsNodes().isNotEmpty()}
         compose.onNodeWithContentDescription("+ New clip").performClick()
-        fun input(label:String, value:String) {
-            val field=compose.onNode(hasSetTextAction() and hasText(label))
-            field.performScrollTo().performTextClearance();field.performTextInput(value)
-        }
-        input("Start tick","1920");input("End tick","3840")
-        compose.onNodeWithText("Apply").performClick()
-        compose.waitUntil(15_000) {
-            compose.onAllNodesWithContentDescription("Back to arrangement").fetchSemanticsNodes().isNotEmpty()
-        }
         val model=compose.runOnIdle { ViewModelProvider(compose.activity)[AppModel::class.java] }
+        compose.waitUntil(10_000){compose.runOnIdle{model.editorSnapshot()?.let { it.clipsForTrack(it.tracks.first().id).size==1 }==true}}
+        compose.onAllNodes(isDialog()).assertCountEquals(0)
+        compose.onNodeWithContentDescription("Back to arrangement").assertDoesNotExist()
+        timeline().assertIsDisplayed()
         compose.runOnIdle {
             val snapshot=checkNotNull(model.editorSnapshot())
             val clip=snapshot.clipsForTrack(snapshot.tracks.first().id).single()
-            assertEquals(1920L,clip.startTick);assertEquals(3840L,clip.endTick)
+            assertEquals(7680L,clip.startTick);assertEquals(9600L,clip.endTick)
             assertTrue("empty clip creation must not create a note",snapshot.notes().isEmpty())
         }
-        compose.onNodeWithContentDescription("Back to arrangement").performClick()
         awaitWorkspace()
         compose.onNodeWithContentDescription("Back to projects").performClick()
         awaitHome()
@@ -104,17 +98,17 @@ class ProjectFlowTest {
         awaitWorkspace()
         // A genuinely empty clip must still exist after close/reopen. Select its body,
         // then inspect its actual range rather than trusting the visual placeholder.
-        timeline().performTouchInput { click(Offset(width*0.1875f,with(compose.density){35.dp.toPx()})) }
+        timeline().performTouchInput { click(Offset(width*.5625f,with(compose.density){35.dp.toPx()})) }
         compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("Resize clip").fetchSemanticsNodes().isNotEmpty()}
         compose.onNodeWithContentDescription("Resize clip").performScrollTo().performClick()
-        compose.onNode(hasSetTextAction() and hasText("Start tick")).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText,AnnotatedString("1920")))
-        compose.onNode(hasSetTextAction() and hasText("End tick")).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText,AnnotatedString("3840")))
+        compose.onNode(hasSetTextAction() and hasText("Start tick")).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText,AnnotatedString("7680")))
+        compose.onNode(hasSetTextAction() and hasText("End tick")).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText,AnnotatedString("9600")))
         compose.onNodeWithText("Cancel").performClick()
         compose.runOnIdle {
             val snapshot=checkNotNull(ViewModelProvider(compose.activity)[AppModel::class.java].editorSnapshot())
             assertTrue(snapshot.notes().isEmpty())
-            assertEquals(1920L,snapshot.clipsForTrack(snapshot.tracks.first().id).single().startTick)
-            assertEquals(3840L,snapshot.clipsForTrack(snapshot.tracks.first().id).single().endTick)
+            assertEquals(7680L,snapshot.clipsForTrack(snapshot.tracks.first().id).single().startTick)
+            assertEquals(9600L,snapshot.clipsForTrack(snapshot.tracks.first().id).single().endTick)
         }
         compose.onNodeWithContentDescription("Back to projects").performClick()
         awaitHome()
@@ -156,12 +150,12 @@ class ProjectFlowTest {
         awaitWorkspace()
         compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("Add clip to Piano").fetchSemanticsNodes().isNotEmpty()}
         compose.onNodeWithContentDescription("Add clip to Piano").performClick()
-        fun number(label:String,v:String){
-            val field=compose.onNode(hasSetTextAction() and hasText(label))
-            field.performScrollTo().performTextClearance();field.performTextInput(v)
+        compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("Add clip to Piano").fetchSemanticsNodes().isEmpty()}
+        compose.onAllNodes(isDialog()).assertCountEquals(0)
+        compose.onNodeWithContentDescription("Piano roll.",substring=true).assertDoesNotExist()
+        compose.onNodeWithContentDescription("MIDI arrangement.",substring=true).performTouchInput{
+            doubleClick(Offset(width/16f,with(compose.density){35.dp.toPx()}))
         }
-        number("Start tick","0");number("End tick","1920")
-        compose.onNodeWithText("Apply").performClick()
         compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("Piano roll.",substring=true).fetchSemanticsNodes().isNotEmpty()}
         compose.onNodeWithContentDescription("Piano roll.",substring=true)
             .performTouchInput { click(Offset(width*.5f,height*.5f)) }

@@ -18,6 +18,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.nativeCanvas
@@ -78,6 +79,17 @@ internal class RollInteraction{
     val scrub=mutableStateOf<Long?>(null)
 }
 private data class SustainDrag(val hold:SustainHold?,val start:Long,val end:Long)
+
+/** Keep the label band unobstructed. Even at a grid boundary the small chevron
+ * differentiates the selected play position from an ordinary bar line. */
+internal fun DrawScope.timelineCursor(x:Float,rulerBottom:Float){
+    val shoulder=4.dp.toPx()
+    val apex=Offset(x,rulerBottom+1.dp.toPx())
+    val ink=Color.White
+    drawLine(ink,Offset(x-shoulder,rulerBottom-shoulder),apex,2.dp.toPx())
+    drawLine(ink,Offset(x+shoulder,rulerBottom-shoulder),apex,2.dp.toPx())
+    drawLine(ink,apex,Offset(x,size.height),1.dp.toPx())
+}
 
 private class Metrics(val view:RollViewport,val width:Float,val height:Float,val gutter:Float,val ruler:Float){
     val gridWidth=(width-gutter).coerceAtLeast(1f)
@@ -171,10 +183,10 @@ internal fun PianoRollCanvas(
     val den=LocalDensity.current
     val insets=WindowInsets.displayCutout.union(WindowInsets.safeGestures)
     val safeLeft=insets.getLeft(den,LocalLayoutDirection.current).toFloat()
-    val safeTop=0f // the separate top grip already reserves physical top cutout
+    val safeTop=WindowInsets.displayCutout.getTop(den).toFloat()
     val gutter=with(den){48.dp.toPx()}+safeLeft
-    val ruler=with(den){25.dp.toPx()}+safeTop
     val labelSize=with(den){10.sp.toPx()}
+    val ruler=safeTop+max(with(den){25.dp.toPx()},labelSize*1.45f+with(den){6.dp.toPx()})
     val labelPaint=remember(den){Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply{textSize=labelSize}}
     val bodyPaint=remember{Paint()}
     val budget=remember{mutableIntStateOf(480)}
@@ -456,11 +468,11 @@ internal fun PianoRollCanvas(
                 val x=g.x(mark.tick)
                 if(x>=gutter&&x<=size.width){
                     bodyPaint.color=if(mark.strong)0xFF414141.toInt()else 0xFF282828.toInt()
-                    native.drawLine(x,if(mark.strong)ruler*.70f else ruler,x,size.height,bodyPaint)
+                    native.drawLine(x,if(mark.strong)ruler-with(den){4.dp.toPx()} else ruler,x,size.height,bodyPaint)
                     mark.bar?.let{bar->
                         val text=bar.toString();val left=x+inset;val right=left+labelPaint.measureText(text)
                         if(left>=rightEdge+gap&&right<=size.width-inset){
-                            native.drawText(text,left,ruler*.69f,labelPaint);rightEdge=right
+                            native.drawText(text,left,ruler-with(den){7.dp.toPx()}-labelPaint.descent(),labelPaint);rightEdge=right
                         }
                     }
                 }
@@ -492,7 +504,7 @@ internal fun PianoRollCanvas(
             val v=viewport.value;val g=Metrics(v,size.width,size.height,gutter,ruler)
             val seekTick=draftSeek.value?:cursor()
             val x=g.x(seekTick)
-            if(x in gutter..size.width)drawLine(Color.White,Offset(x,0f),Offset(x,size.height),with(den){1.dp.toPx()})
+            if(x in gutter..size.width)timelineCursor(x,ruler)
             clipRect(gutter,ruler,size.width,size.height){
                 val takeNotes=take()
                 // Completed notes in the current take remain visible without rebuilding the
@@ -588,8 +600,12 @@ internal fun VelocityCanvas(
             val step=adaptiveGridStep(ppq,ppq.toLong(),v.span,g.gridWidth,with(den){15.dp.toPx()})
             var tick=tickGridStart(v.startTick,step)
             while(tick<=v.endTick){val x=g.x(tick);if(x>=gutter)drawLine(Line,Offset(x,0f),Offset(x,size.height));if(tick>Long.MAX_VALUE-step)break;tick+=step}
-            drawContext.canvas.nativeCanvas.drawText("127",safeLeft+4,laneLabel.textSize+2,laneLabel)
-            drawContext.canvas.nativeCanvas.drawText("1",safeLeft+4,size.height-3,laneLabel)
+            // The resize thumb occupies the middle of the gutter; do not overlap it when
+            // the lane is shallow or text is enlarged. Edit notes always has exact values.
+            if(size.height>=(laneLabel.fontSpacing+4.dp.toPx())*2+18.dp.toPx()){
+                drawContext.canvas.nativeCanvas.drawText("127",safeLeft+4,laneLabel.textSize+2,laneLabel)
+                drawContext.canvas.nativeCanvas.drawText("1",safeLeft+4,size.height-3,laneLabel)
+            }
             clipRect(gutter,0f,size.width,size.height){
                 val hiddenIds=hidden.value
                 noteSample.value.orEmpty().forEach{n->
