@@ -1519,9 +1519,27 @@ class EditorProductionInteractionTest {
         val otherState=serialized().channelStateAt(1,500L)
         val initialState=serialized().channelStateAt(0,240L)
         fun more(){
-            val rail=desc("Track 1: Piano")
-            rail.assertIsEnabled().performTouchInput{click(center)}
-            awaitDesc("More");desc("More").performScrollTo().assertIsDisplayed().performClick()
+            // Deleting the first row moves the LazyColumn's stable-ID scroll
+            // anchor to its survivor; Undo can restore Piano *above* that anchor.
+            // Navigate the real rendered list, not just the restored model.
+            rule.waitUntil(10_000){
+                rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
+                    rule.runOnIdle{rule.activity.window.decorView.hasWindowFocus()}
+            }
+            assertEquals(first,changed.get().tracks.first().id)
+            rule.onNode(hasScrollToIndexAction()).assertIsDisplayed().performScrollToIndex(0)
+            val restored=hasContentDescription("Track 1: Piano") and isEnabled() and hasClickAction()
+            rule.waitUntil(10_000){
+                rule.onAllNodes(restored).fetchSemanticsNodes().let{nodes->
+                    nodes.size==1&&nodes.single().boundsInRoot.width>1f&&nodes.single().boundsInRoot.height>1f
+                }
+            }
+            val rail=rule.onNode(restored).assertIsDisplayed().assertIsEnabled()
+            visualEvidence("restored-piano-rail-before-delete-scope")
+            rail.performTouchInput{click(center)}
+            awaitDesc("More")
+            rail.assertIsSelected()
+            desc("More").performScrollTo().assertIsDisplayed().performClick()
             rule.waitUntil(10_000){rule.onAllNodes(hasText("Delete track") and hasAnyAncestor(isDialog())).fetchSemanticsNodes().size==1}
             for(label in listOf("Add track to channel 1","Sustain Pedal"))rule.onNode(hasText(label) and hasAnyAncestor(isDialog())).assertDoesNotExist()
         }

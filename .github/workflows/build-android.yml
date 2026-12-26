@@ -1,4 +1,4 @@
-# Verify direct instrument selection, safe channel and track deletion, and full MIDI regression [minidaw-ci].
+# Verify restored track navigation and all MIDI regression gates [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:
