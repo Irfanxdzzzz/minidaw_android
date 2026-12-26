@@ -1,8 +1,14 @@
-# 12:00 performance audit: verify picker and arrangement controls outside the IME [minidaw-ci].
+# 12:00 audit: independently compare the pinned, previously verified optimized APKs [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:
   workflow_dispatch:
+    inputs:
+      run_pinned_noon_ab:
+        description: "Run historical noon A/B benchmark (while pinned artifacts are available)"
+        required: false
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -221,7 +227,9 @@ jobs:
           retention-days: 7
 
   matched-performance:
-    needs: debug-apk
+    # Independent historical comparison, not a substitute for debug-apk correctness.
+    # Opt in so expiry of an old pinned artifact cannot break ordinary future builds.
+    if: (github.event_name == 'workflow_dispatch' && inputs.run_pinned_noon_ab) || contains(github.event.head_commit.message, '[minidaw-noon-ab]')
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     # Read old pinned artifact only; no PAT or repository write permission.
@@ -232,32 +240,55 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
 
-      - name: Download exact candidate from this successful run
-        uses: actions/download-artifact@v4
-        with:
-          name: MiniDAW-performance-${{ github.run_number }}
-          path: ${{ runner.temp }}/matched-candidate
+      - name: Confirm current production sources match previously verified candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/matched-evidence"
+          mkdir -p "$out"
+          git diff --no-renames --name-only -z 9a317bbdcf85c78b6923721a05274b65a7aedbd7 "$GITHUB_SHA" > "$out/production-diff-paths.bin"
+          python3 - "$out/production-diff-paths.bin" <<'PY'
+          import pathlib, sys
+          paths=pathlib.Path(sys.argv[1]).read_bytes().decode().strip("\0").split("\0")
+          paths=[p for p in paths if p]
+          print("Pinned candidate-to-current harness differences:",paths)
+          assert all(p.startswith(".github/") or "/src/test/" in p or "/src/androidTest/" in p for p in paths), "Production files changed; historical candidate is no longer equivalent"
+          PY
 
-      - name: Verify and retrieve pinned optimized baseline
+      - name: Verify and retrieve exact historical optimized APK pair
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          baseline="$RUNNER_TEMP/matched-baseline"
-          mkdir -p "$baseline"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17880749808/zip" > "$baseline/verified.zip"
-          printf '%s  %s\n' '570a9efcf0cbf3446623335a3fc385ae61bffacb8bc65a4c57fa31611ae8a944' "$baseline/verified.zip" | sha256sum -c -
-          unzip -q "$baseline/verified.zip" -d "$baseline"
-          (cd "$baseline" && sha256sum -c app-performance.apk.sha256)
-          printf '%s  %s\n' '1015fcc68b670b8069d695b865221ec88288a78d5f9b7d61f981da83be75e5a5' "$baseline/app-performance.apk" | sha256sum -c -
-          (cd "$RUNNER_TEMP/matched-candidate" && sha256sum -c app-performance.apk.sha256)
+          evidence="$RUNNER_TEMP/matched-evidence"
+          mkdir -p "$evidence"
+          retrieve() {
+            local label="$1" artifact="$2" run="$3" commit="$4" zipsha="$5" apksha="$6"
+            local dir="$RUNNER_TEMP/matched-$label"
+            mkdir -p "$dir"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact" > "$evidence/$label-artifact.json"
+            jq -e --argjson id "$artifact" --argjson run "$run" --arg commit "$commit" --arg digest "sha256:$zipsha" \
+              '.id == $id and .workflow_run.id == $run and .workflow_run.head_sha == $commit and .digest == $digest and (.expired | not)' "$evidence/$label-artifact.json" >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > "$dir/verified.zip"
+            printf '%s  %s\n' "$zipsha" "$dir/verified.zip" | sha256sum -c -
+            unzip -q "$dir/verified.zip" -d "$dir"
+            (cd "$dir" && sha256sum -c app-performance.apk.sha256)
+            printf '%s  %s\n' "$apksha" "$dir/app-performance.apk" | sha256sum -c -
+          }
+          retrieve baseline 17880749808 51868199278 d07aeb6eae6829ea932c2f763589779c543ff26b \
+            570a9efcf0cbf3446623335a3fc385ae61bffacb8bc65a4c57fa31611ae8a944 \
+            1015fcc68b670b8069d695b865221ec88288a78d5f9b7d61f981da83be75e5a5
+          retrieve candidate 17902971015 51922948945 9a317bbdcf85c78b6923721a05274b65a7aedbd7 \
+            d96cd3b84e935754bcc1c3944cab466c8088a33e2b51a04f9ea71394d399fb61 \
+            8b8d3bf359c44c33b9d8acde94ed22bbf7bbbe33fd3424ac948110420f9200e9
 
       - name: Matched physical input and app memory on one disposable API35 emulator
         shell: bash

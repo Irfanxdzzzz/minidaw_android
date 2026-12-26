@@ -24,6 +24,7 @@ REMOTE = '/sdcard/Download/' + NAME + '.mid'
 BANK_NAME = 'MiniDAW-noon-32MiB.sf2'
 BANK_REMOTE = '/sdcard/Download/' + BANK_NAME
 BASE_SHA = '1015fcc68b670b8069d695b865221ec88288a78d5f9b7d61f981da83be75e5a5'
+CANDIDATE_SHA = '8b8d3bf359c44c33b9d8acde94ed22bbf7bbbe33fd3424ac948110420f9200e9'
 SF2_ASSET = 'assets/soundfonts/TimGM6mb.sf2'
 WAIT = 1.5
 REPEATS = 3
@@ -563,13 +564,16 @@ def main():
     config={'fixture_sha256':sha(fixture),'fixture_bytes':len(fixture),'notes':16384,
             'tracks':2,'ppq':480,'order':['baseline20','candidate'],'repeat_count_warm':REPEATS,
             'baseline_commit':'d07aeb6eae6829ea932c2f763589779c543ff26b',
-            'candidate_commit':os.environ.get('GITHUB_SHA'),
-            'candidate_run':os.environ.get('GITHUB_RUN_ID'),
+            'baseline_run':51868199278,'baseline_artifact':17880749808,
+            'candidate_commit':'9a317bbdcf85c78b6923721a05274b65a7aedbd7',
+            'candidate_run':51922948945,'candidate_artifact':17902971015,
+            'harness_commit':os.environ.get('GITHUB_SHA'),
+            'benchmark_run':os.environ.get('GITHUB_RUN_ID'),
             'limitations':'Fixed order, clean install each build; one CI emulator only; no physical handset, audio onset or pinch/multi-touch benchmark. First sample per action may be cold. A zero frame count is missing evidence, not a claim of speed.'}
     bank_hash=None
     for label,apk in [('baseline20',base),('candidate',candidate)]:
         path=Path(apk);digest=sha(path.read_bytes())
-        if label=='baseline20':assert digest==BASE_SHA
+        assert digest==(BASE_SHA if label=='baseline20' else CANDIDATE_SHA),f'Unexpected APK digest for {label}'
         with zipfile.ZipFile(path) as z: bank=z.read(SF2_ASSET)
         bank_sha=sha(bank)
         if bank_hash is None:bank_hash=bank_sha

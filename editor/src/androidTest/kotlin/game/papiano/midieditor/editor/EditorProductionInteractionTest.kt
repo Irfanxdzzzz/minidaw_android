@@ -1101,9 +1101,73 @@ class EditorProductionInteractionTest {
         if(rule.onAllNodesWithContentDescription("Open settings drawer").fetchSemanticsNodes().isNotEmpty())open.performClick()
         rule.onNodeWithText("Volume").performScrollTo().performClick()
         val input=rule.onNode(hasSetTextAction() and hasText("Value (0–127)"))
-        input.performScrollTo().performTextClearance();input.performTextInput("73")
-        rule.onNodeWithText("Apply").performClick()
-        rule.waitUntil(10_000){changed.get().channelStateAt(0,0L).volume==73}
+        val automation=InstrumentationRegistry.getInstrumentation().uiAutomation
+        val exact73=SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.EditableText,
+            androidx.compose.ui.text.AnnotatedString("73"))
+        fun shell(cmd:String):String = android.os.ParcelFileDescriptor.AutoCloseInputStream(
+            automation.executeShellCommand(cmd)).bufferedReader().use{it.readText()}
+        fun imeShown():Boolean {
+            val flags=Regex("""\bmInputShown\s*=\s*(true|false)\b""").findAll(shell("dumpsys input_method"))
+                .map{it.groupValues[1]}.toSet()
+            check(flags.size==1){"Cannot resolve current IME visibility: $flags"}
+            return flags.single()=="true"
+        }
+        try{
+            input.performScrollTo().performTextReplacement("73")
+            input.assert(exact73)
+            // During #28 the emulator reported its numeric keyboard shown for the
+            // entire timeout. Never infer that a click reached the dialog from a
+            // successful test API call. Don't send BACK when there is no IME.
+            if(imeShown())shell("input keyevent KEYCODE_BACK")
+            var hiddenSamples=0
+            rule.waitUntil(6_000){
+                hiddenSamples=if(imeShown())0 else hiddenSamples+1
+                hiddenSamples>=2
+            }
+            rule.onNodeWithText("Channel 1 volume • CC7").assertIsDisplayed()
+            input.assert(exact73)
+            rule.onNodeWithText("At project start").assertIsSelected()
+            val apply=rule.onNodeWithText("Apply")
+            apply.assertIsEnabled().assertIsDisplayed()
+            // A Compose Dialog lives in a different window from the roll.
+            // Resolve the actual visible, package-owned Apply label in screen
+            // coordinates and tap once. Never retry the tap or inject a save.
+            fun matches(node:android.view.accessibility.AccessibilityNodeInfo?,
+                        hits:MutableList<android.graphics.Rect>){
+                if(node==null || node.packageName?.toString()!=rule.activity.packageName)return
+                if(node.text?.toString()=="Apply" && node.isEnabled && node.isVisibleToUser){
+                    val rect=android.graphics.Rect().also{node.getBoundsInScreen(it)}
+                    if(!rect.isEmpty)hits.add(rect)
+                }
+                for(i in 0 until node.childCount)matches(node.getChild(i),hits)
+            }
+            var target:android.graphics.Rect?=null
+            rule.waitUntil(5_000){
+                val hits=mutableListOf<android.graphics.Rect>()
+                matches(automation.rootInActiveWindow,hits);target=hits.distinct().singleOrNull()
+                target!=null
+            }
+            val button=checkNotNull(target)
+            check(!imeShown()){"IME returned before physical Apply"}
+            runCatching{dialogEvidence("volume-before-physical-apply")}
+            shell("input tap ${button.centerX()} ${button.centerY()}")
+            rule.waitUntil(10_000){rule.onAllNodesWithText("Channel 1 volume • CC7").fetchSemanticsNodes().isEmpty()}
+            rule.waitUntil(10_000){changed.get().channelStateAt(0,0L).volume==73}
+            val roundTrip=MidiCodec.read(MidiCodec.write(changed.get()))
+            assertTrue("Export must contain an actual tick-zero CC7=73 on channel 1",roundTrip.timeline().any{
+                val m=it.event.message as? MidiMessage.Channel
+                it.event.tick==0L && m?.status==0xb0 && m.data1==7 && m.data2==73
+            })
+        }catch(t:Throwable){
+            runCatching{dialogEvidence("volume-apply-failure")}
+            runCatching{
+                val revision=changed.get();val roots=rule.onAllNodes(isRoot())
+                android.util.Log.e("MiniDawFrame","Volume failure: revisionChanged=${revision!==original}, "+
+                    "CC7=${revision.channelStateAt(0,0L).volume}, ime=${imeShown()}, clips=${revision.clipsForTrack(clip.trackId)}",t)
+                for(i in roots.fetchSemanticsNodes().indices)android.util.Log.i("MiniDawFrame","Volume root $i: "+roots[i].printToString())
+            }
+            throw t
+        }
         assertEquals(original.notes(),changed.get().notes())
         assertEquals(clip,changed.get().clipsForTrack(clip.trackId).single())
         if(rule.onAllNodesWithContentDescription("Close settings drawer").fetchSemanticsNodes().isNotEmpty()){
