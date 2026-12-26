@@ -3,6 +3,7 @@ import hashlib
 import json
 import pathlib
 import re
+import shlex
 import subprocess
 import time
 import uuid
@@ -57,8 +58,40 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
             time.sleep(.2)
         raise AssertionError(f'{label}; MiniDAW PID={pid()}')
 
+    def capture_state(label):
+        evidence(label)
+        # Refresh the tree rather than saving a stale pre-Save DocumentsUI hierarchy.
+        try:
+            tree()
+            (out / f'{label}.xml').write_text(command('shell','cat',device_xml))
+        except (subprocess.CalledProcessError,subprocess.TimeoutExpired,ET.ParseError):
+            pass
+
+    def matching_download_names(stem):
+        # Diagnostics only: the test must never accept a renamed .rtx or wrong file.
+        # Read names from the disposable emulator, retain only fixture-owned matches.
+        try:
+            return [n for n in command('shell','ls','-1','/sdcard/Download').splitlines()
+                    if n.startswith(stem)]
+        except (subprocess.CalledProcessError,subprocess.TimeoutExpired):
+            return []
+
+    def media_metadata(stem, label):
+        # Some providers restrict shell visibility; record that explicitly instead of
+        # using MediaStore rows as a substitute for the required file on disk.
+        where=shlex.quote("_display_name LIKE '"+stem+"%'")
+        query=('content query --uri content://media/external/downloads '
+               '--projection _display_name:mime_type:_data:_size --where '+where)
+        try:
+            value=command('shell',query)
+        except (subprocess.CalledProcessError,subprocess.TimeoutExpired) as exc:
+            value='Metadata unavailable: '+str(exc)
+        (out/f'picker-{label}-media.txt').write_text(value+'\n')
+
     def save(label, kill_process):
-        name=f'MiniDAW-Picker-{stamp}-{label}.mid'
+        stem=f'MiniDAW-Picker-{stamp}-{label}'
+        name=f'{stem}.mid'
+        assert not matching_download_names(stem), 'Unexpected existing synthetic export destination'
         tap('Project menu')
         command('shell','input','tap',*(str(x) for x in node('Export MIDI',prefix=True)))
         field=os_control(name_field,'editable filename')
@@ -75,6 +108,8 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
                 n.get('resource-id','').endswith(':id/title') or n.get('resource-id','').endswith(':id/root_title')),
                 'Downloads root row'))
         field=os_control(name_field,'download filename')
+        os_control(lambda n:n.get('text')=='Downloads' and
+                   n.get('resource-id','').endswith(':id/breadcrumb_text'), 'Downloads breadcrumb')
         # The exported document name is fixture-owned; never replace an existing user file.
         click(field)
         command('shell','input','keycombination','KEYCODE_CTRL_LEFT','KEYCODE_A')
@@ -96,9 +131,15 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
             command('shell','am','kill','--user','current',package)
             await_pid(lambda p:not p, 'Background app process did not die')
             os_control(lambda n:name_field(n) and n.get('text')==name,'picker still alive after background process death')
+        capture_state(f'export-picker-{label}-destination')
         click(os_control(save_button,'Save after intervention'))
-        # Wait for actual new process and complete written SMF, not just a picker transition.
-        new_pid=await_pid(lambda p:p.isdecimal() and (not kill_process or p!=old_pid),'Result did not launch expected process')
+        # Wait for the launcher result surface, then the complete written SMF.
+        # A still-visible OS picker or unexpected process replacement is not success.
+        new_pid=await_pid(lambda p:p.isdecimal() and
+                          ((p!=old_pid) if kill_process else (p==old_pid)),
+                          'Result did not launch expected process')
+        node('New project' if kill_process else 'Back to projects')
+        capture_state(f'export-picker-{label}-returned')
         path=f'/sdcard/Download/{name}'
         end=time.monotonic()+35
         while time.monotonic()<end:
@@ -113,7 +154,18 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
                         if tracks and pos==len(data):break
             except subprocess.CalledProcessError: pass
             time.sleep(.25)
-        else: raise AssertionError(f'No complete MIDI header at chosen Downloads path after result: {name}')
+        else:
+            capture_state(f'export-picker-{label}-incomplete')
+            observed=matching_download_names(stem)
+            media_metadata(stem,label)
+            (out/f'picker-{label}-filenames.json').write_text(json.dumps({
+                'required': name,'observed':observed},indent=2)+'\n')
+            raise AssertionError(f'No complete MIDI at exact Downloads path: {name}; matching names: {observed}')
+        observed=matching_download_names(stem)
+        media_metadata(stem,label)
+        assert observed==[name], f'Unexpected destination filenames: {observed}; wanted {name}'
+        (out/f'picker-{label}-filenames.json').write_text(json.dumps({
+            'required':name,'observed':observed,'bytes':len(data)},indent=2)+'\n')
         dest=out/f'picker-{label}.mid'
         dest.write_bytes(data)
         return dest,new_pid

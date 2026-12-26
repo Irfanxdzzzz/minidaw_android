@@ -283,6 +283,11 @@ class DenseProjectInteractionTest {
                 waitFor("Back to projects")
             }
             val out = document("export")
+            // MediaStore.insert can reserve a row before it creates any backing bytes.
+            // Seed only this synthetic URI; an unavailable or skipped writer must not pass.
+            val sentinel = byteArrayOf(0x10, 0x20, 0x30, 0x40)
+            checkNotNull(resolver.openOutputStream(out, "wt")).use { it.write(sentinel) }
+            assertArrayEquals(sentinel, checkNotNull(resolver.openInputStream(out)).use { it.readBytes() })
             val inst = InstrumentationRegistry.getInstrumentation()
             val filter = IntentFilter(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE); addDataType("*/*")
@@ -294,7 +299,11 @@ class DenseProjectInteractionTest {
                 ui.onNodeWithText("Export MIDI").performScrollTo().performClick()
                 ui.waitUntil(30_000) { monitor.hits > 0 }
                 ui.waitUntil(30_000) {
-                    resolver.openFileDescriptor(out, "r")?.use { it.statSize == bytes.size.toLong() } == true
+                    try {
+                        resolver.openFileDescriptor(out, "r")?.use { it.statSize == bytes.size.toLong() } == true
+                    } catch (_: java.io.FileNotFoundException) {
+                        false // only while the bounded provider write is still pending
+                    }
                 }
             } finally { inst.removeMonitor(monitor) }
             // No model edits requested. Our fixture uses canonical explicit-status type 1:

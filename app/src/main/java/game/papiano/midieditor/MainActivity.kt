@@ -166,7 +166,10 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
     val importMidi = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(model::importMidi)
     }
-    val exportMidi = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/midi")) { uri ->
+    // Android's MIME map can prefer .rtx for audio/midi while .mid maps to a different
+    // MIME. DocumentsUI then appends .rtx to a requested .mid filename. A binary
+    // document with our explicit .mid title preserves the SMF filename on Android.
+    val exportMidi = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         model.finishExport(uri)
     }
     // Registered at a stable top-level position even when the restored process starts at Home.

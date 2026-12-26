@@ -1,4 +1,4 @@
-# 10:00 audit: timestamped virtual MIDI input and interrupted document export [minidaw-ci].
+# 10:00 retry: verify ordinary and interrupted MIDI export destinations [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:
