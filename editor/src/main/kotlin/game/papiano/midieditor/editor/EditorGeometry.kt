@@ -64,6 +64,7 @@ internal fun isBlack(key:Int)=when(key.mod(12)){1,3,6,8,10->true;else->false}
 // The backs of the keys are on the outside (left). At the playing edge beside
 // the grid, an accidental row exposes the faces of both neighbouring naturals.
 internal const val RollKeyWidth = 42f
+internal const val RollGutterWidth = 48f
 internal const val RailBlackEnd = .66f
 
 internal enum class RollPinchAxis { TIME, PITCH, BOTH }

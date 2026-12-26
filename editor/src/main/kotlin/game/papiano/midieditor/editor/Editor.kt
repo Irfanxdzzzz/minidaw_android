@@ -1072,7 +1072,7 @@ fun EditorScreen(
                     val widthPx=with(density){maxWidth.toPx()}
                     val available=usableWorkspaceDp(maxWidth.value,with(density){safeLeft.toDp().value},with(density){safeRight.toDp().value})
                     val arrWidth=(widthPx-with(density){arrangementRailDp(available,density.fontScale).dp.toPx()}-leading).coerceAtLeast(1f)
-                    val noteWidth=(widthPx-with(density){RollKeyWidth.dp.toPx()}-safeLeft).coerceAtLeast(1f)
+                    val noteWidth=(widthPx-with(density){RollGutterWidth.dp.toPx()}-safeLeft).coerceAtLeast(1f)
                     SideEffect{arrangementGridWidth=arrWidth;rollGridWidth=noteWidth}
                     val pasteVisual=pastePending?.let{p->PasteVisual(p.targetTrackId,p.tick,p.key,p.geometry,p.duration,p.clip!=null,
                         pasteCheck?.takeIf{it.request===p}?.let{it.error==null},p.notes?.bounds!=null,(p.notes?.maxKey?:p.originKey)-p.originKey,p.notes?.maxTrackOffset?:0)}
@@ -1224,7 +1224,7 @@ fun EditorScreen(
                         }
                         ContextStrip(target.x,target.y,items,songView,Modifier.fillMaxSize(),
                             if(songView)arrangementRailDp(available,density.fontScale)+with(density){leading.toDp().value}
-                            else RollKeyWidth+with(density){safeLeft.toDp().value})
+                            else RollGutterWidth+with(density){safeLeft.toDp().value})
                     }
                     pastePending?.let{p->
                         val check=pasteCheck?.takeIf{it.request===p}
@@ -1437,8 +1437,6 @@ fun EditorScreen(
             add(MenuAction("Track properties","Rename or reorder"){dialog=EditorDialog.TRACK})
             if(track.channelNumbers.size>1)add(MenuAction("MIDI channel","Channel ${channel+1}"){dialog=EditorDialog.TRACK_CHANNELS})
             if(channel in track.channelNumbers){
-                add(MenuAction("Add track to channel ${channel+1}",enabled=!recording){dialog=EditorDialog.NEW_CHANNEL_TRACK})
-                add(MenuAction("Sustain Pedal",enabled=!recording){openSustainChannel()})
                 add(MenuAction("Instrument",presetName(channel,controlIndex.stateAt(channel,0L).program,controlIndex.soundingBankAt(channel,0L))){dialog=EditorDialog.PROGRAM})
                 add(MenuAction("Volume","CC7 · ${channelState!!.volume}"){dialog=EditorDialog.VOLUME})
                 add(MenuAction("Pan","CC10 · ${channelState!!.pan}"){dialog=EditorDialog.PAN})

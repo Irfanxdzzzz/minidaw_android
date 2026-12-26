@@ -239,7 +239,8 @@ internal fun PianoRollCanvas(
     val insets=WindowInsets.displayCutout.union(WindowInsets.safeGestures)
     val safeLeft=insets.getLeft(den,LocalLayoutDirection.current).toFloat()
     val safeTop=WindowInsets.displayCutout.getTop(den).toFloat()
-    val gutter=with(den){RollKeyWidth.dp.toPx()}+safeLeft
+    val gutter=with(den){RollGutterWidth.dp.toPx()}+safeLeft
+    val keyLeft=gutter-with(den){RollKeyWidth.dp.toPx()}
     val labelSize=with(den){10.sp.toPx()}
     val ruler=safeTop+max(with(den){25.dp.toPx()},labelSize*1.45f+with(den){6.dp.toPx()})
     val labelPaint=remember(den){Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply{textSize=labelSize}}
@@ -369,7 +370,7 @@ internal fun PianoRollCanvas(
                 try{
                     fun updateKeys(positions:List<Offset>){
                         val next=positions.filter{it.x in safeLeft..<gutter&&it.y in ruler..<base.height}
-                            .mapTo(mutableSetOf()){base.railKeyAt(it.x,it.y,safeLeft)}
+                            .mapTo(mutableSetOf()){base.railKeyAt(it.x,it.y,keyLeft)}
                         val previous=rollKeys.value
                         if(previous==next)return
                         (previous-next).forEach(keyUp)
@@ -650,7 +651,7 @@ internal fun PianoRollCanvas(
             val v=viewport.value
             val g=Metrics(v,size.width,size.height,gutter,ruler)
             val row=g.row.toFloat()
-            val blackEnd=safeLeft+(gutter-safeLeft)*RailBlackEnd
+            val blackEnd=keyLeft+(gutter-keyLeft)*RailBlackEnd
             val rule=min(1.dp.toPx(),row*.12f)
             val held=rollKeys.value
             val tick=if(playbackNotes!=null)(cursor()+timelineOffset).coerceAtLeast(0L)else 0L
@@ -658,17 +659,17 @@ internal fun PianoRollCanvas(
                 ?.let{tick in it.startTick until it.endTick}==true
             val native=drawContext.canvas.nativeCanvas
             val limitY=size.height-if(!currentVelocityVisible)23.dp.toPx()else 0f
-            clipRect(safeLeft,ruler,gutter,size.height){
-                drawRect(Color(0xFFCED1D5),Offset(safeLeft,ruler),Size(gutter-safeLeft,size.height-ruler))
+            clipRect(keyLeft,ruler,gutter,size.height){
+                drawRect(Color(0xFFCED1D5),Offset(keyLeft,ruler),Size(gutter-keyLeft,size.height-ruler))
                 for(key in (v.highKey+1).coerceAtMost(127) downTo (v.lowKey-1).coerceAtLeast(0)){
                     if(isBlack(key))continue
                     val y=g.y(key)
                     val top=y-if(key<127&&isBlack(key+1))row*.5f else 0f
                     val bottom=y+row+if(key>0&&isBlack(key-1))row*.5f else 0f
                     val active=down(key)
-                    val bevel=(gutter-safeLeft)*.10f
-                    drawRect(if(active)color else Color(0xFFE7E9EC),Offset(safeLeft,top+rule),
-                        Size(gutter-safeLeft,(bottom-top-rule).coerceAtLeast(0f)))
+                    val bevel=(gutter-keyLeft)*.10f
+                    drawRect(if(active)color else Color(0xFFE7E9EC),Offset(keyLeft,top+rule),
+                        Size(gutter-keyLeft,(bottom-top-rule).coerceAtLeast(0f)))
                     drawRect(if(active)color.copy(alpha=.68f)else Color(0xFFC7CBD0),Offset(gutter-bevel,top+rule),
                         Size(bevel,(bottom-top-rule).coerceAtLeast(0f)))
                     if(key%12==0){
@@ -689,8 +690,8 @@ internal fun PianoRollCanvas(
                     if(!isBlack(key))continue
                     val y=g.y(key)
                     val active=down(key)
-                    drawRect(if(active)color else Color(0xFF242629),Offset(safeLeft,y),
-                        Size(blackEnd-safeLeft,row))
+                    drawRect(if(active)color else Color(0xFF242629),Offset(keyLeft,y),
+                        Size(blackEnd-keyLeft,row))
                     drawRect(if(active)color.copy(alpha=.70f)else Color(0xFF3D4148),Offset(blackEnd-2*rule,y),
                         Size(2*rule,row))
                 }
@@ -848,7 +849,7 @@ internal fun VelocityCanvas(
 ){
     val den=LocalDensity.current
     val safeLeft=WindowInsets.displayCutout.union(WindowInsets.safeGestures).getLeft(den,LocalLayoutDirection.current).toFloat()
-    val gutter=with(den){48.dp.toPx()}+safeLeft
+    val gutter=with(den){RollGutterWidth.dp.toPx()}+safeLeft
     val budget=remember{mutableIntStateOf(600)}
     val noteSample=rememberNotePreview(index,trackId,viewport,budget,false,interaction,2)
     val laneLabel=remember(den){Paint(Paint.ANTI_ALIAS_FLAG).apply{textSize=with(den){9.sp.toPx()};this.color=0xFFB0B0B0.toInt()}}
@@ -960,7 +961,7 @@ internal fun SustainCanvas(
 ){
     val den=LocalDensity.current
     val safeLeft=WindowInsets.displayCutout.union(WindowInsets.safeGestures).getLeft(den,LocalLayoutDirection.current).toFloat()
-    val gutter=with(den){48.dp.toPx()}+safeLeft
+    val gutter=with(den){RollGutterWidth.dp.toPx()}+safeLeft
     val cursor by rememberUpdatedState(playheadProvider)
     val add by rememberUpdatedState(onAdd);val choose by rememberUpdatedState(onSelect);val edit by rememberUpdatedState(onEdit)
     val draft=remember(channel){mutableStateOf<SustainDrag?>(null)}
