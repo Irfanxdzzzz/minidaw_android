@@ -210,10 +210,11 @@ jobs:
               # the requested landscape width and height. The test verifies actual metrics.
               "$adb" shell wm size "${height}x${width}" || exit 1
               "$adb" shell wm density "$density" || exit 1
-              "$adb" shell settings put system accelerometer_rotation 0 || exit 1
-              "$adb" shell settings put system user_rotation 1 || exit 1
               reset_pixel_home_if_verified
-              { "$adb" shell wm size; "$adb" shell wm density; } > "$out/responsive/$profile-display.txt"
+              # Apply the setting through WindowManager after resizing and restarting home.
+              # The Activity also waits for the actual bounds because rotation is asynchronous.
+              "$adb" shell wm user-rotation lock 1 || exit 1
+              { "$adb" shell wm size; "$adb" shell wm density; "$adb" shell wm user-rotation; } > "$out/responsive/$profile-display.txt"
               if timeout -k 5 150 "$adb" shell am instrument -w -r \
                   -e class game.papiano.midieditor.ResponsiveDisplaySmoke \
                   -e minidawDisplayProfile "$profile" \
