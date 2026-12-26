@@ -16,10 +16,6 @@ internal fun railVelocityShare(start:Float,upPixels:Float,stagePixels:Float):Flo
     return if(next<.045f)0f else next
 }
 
-/** A seek must not resize the viewport; only explicit expansion and recording own transport height. */
-internal fun showTransportChrome(expanded:Boolean,recording:Boolean):Boolean=expanded||recording
-
-
 /** Density-independent workspace dimensions. Resolution by itself does not enlarge
  * controls; a wider measured window gives the track labels and inspector more room. */
 internal fun usableWorkspaceDp(width:Float,leading:Float,trailing:Float):Float =
@@ -44,10 +40,9 @@ internal fun arrangementRowDp(height:Float,fontScale:Float):Float {
     return maxOf(baseline,22f*fontScale.coerceIn(1f,2f)+16f)
 }
 
-/** Actual minimum width includes the rendered Back word, status handle, playback
- * buttons, tempo and optional roll minimize, with all 48dp controls preserved. */
-internal fun transportNeedsScroll(usable:Float,backWidth:Float,songView:Boolean):Boolean =
-    usable < maxOf(48f,backWidth)+48f+5f*48f+60f+(if(songView)0f else 48f)+12f
+/** Leave every transport action at least 48 dp wide. */
+internal fun transportNeedsScroll(usable:Float,backWidth:Float):Boolean =
+    usable < maxOf(48f,backWidth)+5f*48f+60f+12f
 
 /** Inspector content fits the available window, preserving room for the actual
  * roll/grid. Insets are accounted for separately by the caller. */

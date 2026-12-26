@@ -1,5 +1,6 @@
 package game.papiano.midieditor
 
+import android.content.res.Configuration
 import android.os.Build
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -63,27 +64,43 @@ class ResponsiveDisplaySmoke {
                 n(action).assertIsDisplayed().assertHasClickAction().assertIsEnabled()
             }
         }
+        data class DisplaySample(
+            val width:Int,val height:Int,val decorWidth:Int,val decorHeight:Int,
+            val density:Int,val orientation:Int
+        )
+        fun sample()=rule.runOnIdle{
+            val activity=rule.activity
+            val decor=activity.window.decorView
+            val config=activity.resources.configuration
+            val metrics=if(Build.VERSION.SDK_INT>=30)activity.windowManager.currentWindowMetrics.bounds
+                else android.graphics.Rect(0,0,decor.width,decor.height)
+            DisplaySample(metrics.width(),metrics.height(),decor.width,decor.height,config.densityDpi,config.orientation)
+        }
+        fun matchesDisplay(sample:DisplaySample):Boolean {
+            if(sample.decorWidth<=0||sample.decorHeight<=0)return false
+            if(expectedDensity!=null&&sample.density!=expectedDensity)return false
+            if(expectedWidth==null||expectedHeight==null)return true
+            val landscape=expectedWidth>expectedHeight
+            val orientation=if(landscape)Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
+            return sample.orientation==orientation &&
+                (sample.width>sample.height)==landscape && (sample.decorWidth>sample.decorHeight)==landscape &&
+                kotlin.math.abs(expectedWidth-sample.width)<=maxOf(96,expectedWidth/20) &&
+                kotlin.math.abs(expectedHeight-sample.height)<=maxOf(96,expectedHeight/20)
+        }
         fun measure(phase:String){
-            rule.runOnIdle{
-                val a=rule.activity
-                val d=a.window.decorView
-                val c=a.resources.configuration
-                val metrics=if(Build.VERSION.SDK_INT>=30)a.windowManager.currentWindowMetrics.bounds else android.graphics.Rect(0,0,d.width,d.height)
-                android.util.Log.i("MiniDawResponsiveDisplay","$label $phase bounds=${metrics.width()}x${metrics.height()} decor=${d.width}x${d.height} densityDpi=${c.densityDpi} dp=${c.screenWidthDp}x${c.screenHeightDp} smallest=${c.smallestScreenWidthDp} orientation=${c.orientation}")
-                assertTrue("Activity had no actual rendered window",d.width>0&&d.height>0)
-                if(expectedWidth!=null&&expectedHeight!=null){
-                    val expected=listOf(expectedWidth,expectedHeight)
-                    val actual=listOf(metrics.width(),metrics.height())
-                    assertEquals("Wrong actual orientation at $phase for $label: $actual / $expected",
-                        expectedWidth>expectedHeight,metrics.width()>metrics.height())
-                    if(expectedWidth>expectedHeight)assertEquals(android.content.res.Configuration.ORIENTATION_LANDSCAPE,c.orientation)
-                    // Fullscreen app bounds can differ from wm dimensions by system bars;
-                    // do not silently pass unchanged phone or portrait at requested UHD.
-                    for(i in 0..1)assertTrue("Expected display $expected, actual window $actual",
-                        kotlin.math.abs(expected[i]-actual[i])<=maxOf(96,expected[i]/20))
+            var last=sample()
+            try {
+                // A focused Activity can still have the previous bounds while WindowManager
+                // dispatches the new display configuration after the profile override.
+                rule.waitUntil(15_000) {
+                    last=sample()
+                    matchesDisplay(last)
                 }
-                if(expectedDensity!=null)assertEquals(expectedDensity,c.densityDpi)
+            }catch(e:ComposeTimeoutException){
+                throw AssertionError("$label $phase expected ${expectedWidth}x${expectedHeight} at $expectedDensity dpi, actual $last",e)
             }
+            android.util.Log.i("MiniDawResponsiveDisplay",
+                "$label $phase bounds=${last.width}x${last.height} decor=${last.decorWidth}x${last.decorHeight} densityDpi=${last.density} orientation=${last.orientation}")
         }
         var ownedId:String?=null
         try{

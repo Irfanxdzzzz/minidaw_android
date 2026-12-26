@@ -190,7 +190,12 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMultiWindow: () -> Boolean) {
     val current = model.current
-    val inEditor = current != null
+    // Capture the input before BoxWithConstraints subcomposes this route. It can
+    // render the outgoing editor after Home has already released the working copy.
+    val editorInput = remember(current) {
+        current?.let { model.editorSnapshot()?.let { project -> project to model.recoveredTake() } }
+    }
+    val inEditor = editorInput != null
     val importMidi = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(model::importMidi)
     }
@@ -248,9 +253,9 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMult
         val horizontal=if(television)maxWidth*.05f else 0.dp
         val vertical=if(television)maxHeight*.05f else 0.dp
         Box(Modifier.fillMaxSize().padding(horizontal=horizontal,vertical=vertical)){
-        key(current?.id){
+        key(current){
         ProjectRouteSurface(inEditor,inMultiWindow,model::home){
-        if (current == null) {
+        if (editorInput == null) {
             ProjectHome(
                 projects = model.projects,
                 busy = model.busy,
@@ -261,20 +266,15 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMult
                 onImport = { importMidi.launch(arrayOf("audio/midi", "audio/x-midi", "audio/mid", "audio/sp-midi", "application/x-midi", "application/octet-stream")) }
             )
         } else {
-            key(current.id) {
-                // Activity recreation retrieves the last working snapshot, while
-                // ordinary note edits never republish this screen/navigation state.
-                val initialProject = checkNotNull(model.editorSnapshot())
-                EditorScreen(
-                    project = initialProject,
-                    onProjectChange = model::update,
-                    onTakeCheckpoint=model::checkpointTake,
-                    recoveredTake=model.recoveredTake(),
-                    onHome = model::home,
-                    onExport = model::prepareExport,
-                    engine = model.engine
-                )
-            }
+            EditorScreen(
+                project = editorInput.first,
+                onProjectChange = model::update,
+                onTakeCheckpoint=model::checkpointTake,
+                recoveredTake=editorInput.second,
+                onHome = model::home,
+                onExport = model::prepareExport,
+                engine = model.engine
+            )
         }
         }
         }

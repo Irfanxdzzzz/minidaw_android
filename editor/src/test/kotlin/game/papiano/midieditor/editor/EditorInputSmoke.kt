@@ -38,9 +38,9 @@ object EditorInputSmoke {
         for(k in 0..127){
             // Black keys are on the physical left (including just inside their tip).
             // At that same row the white face continues to the note grid on the right.
-            check(railPitch(k,.25f,.1f)==k && railPitch(k,.75f,.569f)==k)
+            check(railPitch(k,.25f,.1f)==k && railPitch(k,.75f,RailBlackEnd-.001f)==k)
             if(isBlack(k)){
-                for(face in listOf(.571f,.9f)){
+                for(face in listOf(RailBlackEnd+.001f,.9f)){
                     check(railPitch(k,.25f,face)==k+1&&railPitch(k,.75f,face)==k-1)
                     check(!isBlack(railPitch(k,.25f,face))&&!isBlack(railPitch(k,.75f,face)))
                 }
