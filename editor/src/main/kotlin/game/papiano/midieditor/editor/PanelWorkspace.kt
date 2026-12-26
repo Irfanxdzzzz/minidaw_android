@@ -162,8 +162,13 @@ private fun Modifier.actionKey(action:()->Unit):Modifier=onKeyEvent { e->
         }
     },contentAlignment=Alignment.CenterEnd){
         Box(Modifier.padding(end=3.dp).size(16.dp,24.dp),contentAlignment=Alignment.Center){
-            // Official chevron with a contrast outline; no additional rail or touch target.
-            DawEdgeChevron(expanded,Modifier.requiredSize(24.dp))
+            // Audio-channel inspector, visually distinct from both Back and editing tools.
+            // A tiny dark under-stroke keeps the glyph legible above a light clip.
+            if(expanded)DawEdgeChevron(true,Modifier.requiredSize(24.dp))
+            else{
+                DawIcon(DawGlyph.AUDIO_LINES,Modifier.offset(y=1.dp).requiredSize(19.dp),Color.Black)
+                DawIcon(DawGlyph.AUDIO_LINES,Modifier.requiredSize(18.dp),DawChrome.Ink)
+            }
         }
     }
 }

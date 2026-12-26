@@ -36,6 +36,13 @@ private val keyNames=Array(128){key->arrayOf("C","C♯","D","D♯","E","F","F♯
 internal fun midiKeyName(key:Int)=keyNames[key.coerceIn(0,127)]
 internal fun isBlack(key:Int)=when(key.mod(12)){1,3,6,8,10->true;else->false}
 
+// The edge next to the grid is chromatic. Towards the player-facing (left) end
+// of the keys, each accidental gives way to the two neighbouring natural key faces.
+internal const val RailBlackStart = .43f
+internal fun railPitch(rowKey:Int, fractionDown:Float, fractionAcross:Float):Int =
+    if(!isBlack(rowKey)||fractionAcross>=RailBlackStart)rowKey
+    else if(fractionDown<.5f)rowKey+1 else rowKey-1
+
 internal val gmInstruments = listOf(
     "Acoustic Grand Piano","Bright Acoustic Piano","Electric Grand Piano","Honky-tonk Piano","Electric Piano 1","Electric Piano 2","Harpsichord","Clavinet",
     "Celesta","Glockenspiel","Music Box","Vibraphone","Marimba","Xylophone","Tubular Bells","Dulcimer",
@@ -62,7 +69,7 @@ internal data class RollViewport(
     fun clamped(ppq:Int,duration:Long,minimumLeft:Double=0.0):RollViewport{
         val extent=maxOf(ppq*4096.0,duration.toDouble()+ppq*16.0)
         val time=span.coerceIn((ppq/2.0).coerceAtLeast(1.0),extent)
-        val pitch=pitches.coerceIn(8.0,128.0)
+        val pitch=pitches.coerceIn(8.0,64.0)
         return RollViewport(left.coerceIn(minimumLeft,(extent-time).coerceAtLeast(minimumLeft)),
             time,top.coerceIn(pitch-1.0,127.0),pitch)
     }
@@ -70,7 +77,7 @@ internal data class RollViewport(
                   zoomX:Double,zoomY:Double,ppq:Int,duration:Long,minimumLeft:Double=0.0):RollViewport {
         val extent=maxOf(ppq*4096.0,duration.toDouble()+ppq*16.0)
         val newSpan=(span/zoomX.coerceIn(.25,4.0)).coerceIn((ppq/2.0).coerceAtLeast(1.0),extent)
-        val newPitches=(pitches/zoomY.coerceIn(.25,4.0)).coerceIn(8.0,128.0)
+        val newPitches=(pitches/zoomY.coerceIn(.25,4.0)).coerceIn(8.0,64.0)
         // Time increases right. Pitch decreases downward. Preserve both coordinates beneath
         // the centroid, including centroid translation (two-finger pan).
         val tick=left+previousX*span
@@ -80,8 +87,11 @@ internal data class RollViewport(
     }
     val startTick:Long get()=kotlin.math.floor(left).toLong().coerceAtLeast(0)
     val endTick:Long get()=kotlin.math.ceil(left+span).toLong().coerceAtLeast(startTick)
-    val lowKey:Int get()=(kotlin.math.floor(top-pitches).toInt()+1).coerceIn(0,127)
-    val highKey:Int get()=kotlin.math.ceil(top).toInt().coerceIn(0,127)
+    // At the extreme overview do not squeeze a 65th sliver into the rail.
+    // Keep logical top fractional so tiny touch deltas still accumulate when panning.
+    val displayTop:Double get()=if(kotlin.math.ceil(top)-floor(top-pitches)>64.0)floor(top) else top
+    val lowKey:Int get()=(kotlin.math.floor(displayTop-pitches).toInt()+1).coerceIn(0,127)
+    val highKey:Int get()=kotlin.math.ceil(displayTop).toInt().coerceIn(0,127)
 }
 
 /** Project-time viewport projected to the clip's source space. Preserve tick density

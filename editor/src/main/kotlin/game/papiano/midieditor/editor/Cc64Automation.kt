@@ -126,7 +126,9 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
                 listOfNotNull(drawn,exact).minByOrNull{it.second}?.first
             }else null
             var last=down;var moved=false;var transformed=false;var pair:List<Offset>?=null
-            var cancelled=false;var gestureSeek=origin.x>=gutter&&origin.y<ruler&&inside(origin.x)
+            var cancelled=false;var navigationStarted=false
+            val rulerTap=origin.x>=gutter&&origin.y<ruler&&inside(origin.x)
+            val gestureSeek=rulerTap&&touchesRulerPlayhead(origin.x,x(tickProvider()),gutter,size.width.toFloat(),18.dp.toPx())
             try {
                 while(last.pressed||pair!=null){
                     val event=awaitPointerEvent();val fingers=event.changes.filter{it.pressed}
@@ -144,7 +146,7 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
                     }
                     if(transformed){pair=null;if(fingers.isEmpty())break;last=fingers.first();last.consume();continue}
                     val change=event.changes.firstOrNull{it.id==down.id}
-                    if(change==null){cancelled=true;break}
+                    if(change==null||change.isConsumed){cancelled=true;break}
                     last=change
                     if((change.position-origin).getDistance()>viewConfiguration.touchSlop)moved=true
                     if(moved&&hit!=null&&canEdit){
@@ -152,8 +154,9 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
                         val boundedTick=timeBounds?.let{raw.coerceIn(it.first,it.last-1)}?:raw
                         draft.value=AutomationDrag(hit,boundedTick,value(change.position.y))
                     }else if(moved&&!gestureSeek&&origin.x>=gutter){
-                        val delta=(-((change.position.x-origin.x)/width)*initial.span)
-                        viewport.value=bounded(initial.copy(left=initial.left+delta).clamped(ppq,gestureDuration,minimumLeft))
+                        if(!navigationStarted){navigate();navigationStarted=true}
+                        val nextLeft=rulerPanLeft(initial.left,initial.span,width,origin.x,change.position.x)
+                        viewport.value=bounded(initial.copy(left=nextLeft))
                     }
                     change.consume()
                 }
@@ -170,7 +173,10 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
                         }
                     }
                     when{
-                        gestureSeek->seek(snap(tick(last.position.x)))
+                        gestureSeek||rulerTap&&!moved->{
+                            val next=snap(tick(if(moved)last.position.x else origin.x))
+                            seek(timeBounds?.let{next.coerceIn(it.first,it.last-1)}?:next)
+                        }
                         d!=null&&canEdit->{
                             val originPoint=d.original
                             val snappedTick=if(originPoint!=null)(originPoint.tick+MidiFrame.snapDelta(d.tick-originPoint.tick,grid)).coerceAtLeast(0)else d.tick
@@ -186,8 +192,11 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
                         }
                     }
                 }
-                if(transformed||moved&&hit==null&&!gestureSeek)navigate()
-            }finally{draft.value=null}
+                if(transformed&&!navigationStarted)navigate()
+            }finally{
+                if(cancelled&&navigationStarted&&!transformed)viewport.value=initial
+                draft.value=null
+            }
         }
     }){
         Canvas(Modifier.matchParentSize().graphicsLayer()){

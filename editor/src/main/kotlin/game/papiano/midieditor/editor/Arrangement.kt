@@ -404,7 +404,8 @@ internal fun ArrangementScreen(
     selectedClip:MidiClip?=null,onChooseClip:(MidiClip?)->Unit={},
     pasteVisual:PasteVisual?=null,onPlacePaste:(Long,Long)->Unit={_,_->},
     onResizeExact:()->Unit={},onSelectionFrame:(MidiSelectionBounds?)->Unit={},editGrid:Long=0L,
-    onHydrateClipSelection:(MidiClip,Set<Long>)->Unit={_,_->}
+    onHydrateClipSelection:(MidiClip,Set<Long>)->Unit={_,_->},
+    onBeginRulerPan:()->Unit={}
 ) {
     // Expensive content projection and exact note index are tied to project revision, not playhead.
     val projection=remember(model.noteIndex,cache){cache.read(model)}
@@ -437,6 +438,7 @@ internal fun ArrangementScreen(
     val dismissContext by rememberUpdatedState(onDismissContext)
     val seek by rememberUpdatedState(onSeek)
     val pan by rememberUpdatedState(onPan)
+    val beginRulerPan by rememberUpdatedState(onBeginRulerPan)
     val zoom by rememberUpdatedState(onZoom)
     val addTrack by rememberUpdatedState(onAddTrack)
     val addSibling by rememberUpdatedState(onAddChannelTrack)
@@ -585,7 +587,7 @@ internal fun ArrangementScreen(
                 // Scrub is a lightweight overlay; seek/restore is committed exactly once on release.
                 Box(Modifier.weight(1f).fillMaxHeight()) {
                     Canvas(Modifier.fillMaxSize().graphicsLayer()
-                        .semantics{contentDescription="Timeline ruler. Tap or drag to seek.";stateDescription="Grid tick "+markerDescription()}
+                        .semantics{contentDescription="Timeline ruler. Tap to seek. Drag the playhead to scrub or drag elsewhere to scroll.";stateDescription="Grid tick "+markerDescription()}
                         .pointerInput(topInsetPx,marks,fullWidth,railPx) {
                             // Tap and drag share one owner. Both needle layers read the same value
                             // from first down; no competing detector can leave the prior marker.
@@ -593,10 +595,14 @@ internal fun ArrangementScreen(
                                 val down=awaitFirstDown(requireUnconsumed=false)
                                 if(down.position.y<topInsetPx||isLocked)return@awaitEachGesture
                                 dismissContext()
-                                fun at(p:Offset)=lineAt(currentGeometry(size.width.toFloat(),size.height.toFloat()).tickAt(p.x))
+                                val initial=viewport.value
+                                val g=currentGeometry(size.width.toFloat(),size.height.toFloat())
+                                fun at(p:Offset)=lineAt(g.tickAt(p.x))
                                 val anchorTick=at(down.position)
-                                scrubTick.value=anchorTick
+                                val scrub=touchesRulerPlayhead(down.position.x,g.x(currentPlayhead()),0f,g.width,18.dp.toPx())
                                 var dragging=false
+                                var accepted=false
+                                if(scrub)scrubTick.value=anchorTick
                                 down.consume()
                                 try {
                                     while(true) {
@@ -605,12 +611,35 @@ internal fun ArrangementScreen(
                                         val c=event.changes.first()
                                         if(c.id!=down.id || c.isConsumed)break
                                         val dx=c.position.x-down.position.x
-                                        if(abs(dx)>viewConfiguration.touchSlop)dragging=true
-                                        val v=rulerScrubTick(anchorTick,at(c.position),dx,viewConfiguration.touchSlop,dragging)
-                                        scrubTick.value=v;c.consume()
-                                        if(!c.pressed){seek(v);break}
+                                        if(!dragging&&abs(dx)>viewConfiguration.touchSlop){
+                                            dragging=true
+                                            if(!scrub)beginRulerPan()
+                                        }
+                                        if(dragging&&!scrub){
+                                            viewportGesture.active=true
+                                            val left=rulerPanLeft(initial.left.toDouble(),initial.visible.toDouble(),g.width,down.position.x,c.position.x)
+                                            viewport.value=limitViewport(input.model,left,initial.visible.toDouble())
+                                        }else if(scrub){
+                                            scrubTick.value=rulerScrubTick(anchorTick,at(c.position),dx,viewConfiguration.touchSlop,dragging)
+                                        }
+                                        c.consume()
+                                        if(!c.pressed){
+                                            accepted=true
+                                            if(!dragging||scrub)seek(if(dragging)at(c.position)else anchorTick)
+                                            break
+                                        }
                                     }
-                                } finally { scrubTick.value=null }
+                                }finally {
+                                    scrubTick.value=null
+                                    if(dragging&&!scrub){
+                                        viewportGesture.active=false
+                                        if(!accepted)viewport.value=initial
+                                        else if(viewport.value!=initial){
+                                            val v=viewport.value
+                                            viewportChange?.invoke(v.left,v.visible)?:pan(v.left-initial.left)
+                                        }
+                                    }
+                                }
                             }
                         }
                     ){

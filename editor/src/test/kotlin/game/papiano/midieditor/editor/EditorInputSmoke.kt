@@ -21,7 +21,28 @@ object EditorInputSmoke {
         check(kotlin.math.abs(pan.left-(zoom.left-.2*zoom.span))<1e-6)
         check(RollViewport(-100.0,.001,200.0,3.0).clamped(480,0)==RollViewport(0.0,240.0,127.0,8.0))
         val full=RollViewport(9e9,9e9,-100.0,500.0).clamped(480,2_000_000)
-        check(full.left==0.0 && full.span>=2_000_000 && full.pitches==128.0 && full.top==127.0)
+        check(full.left==0.0 && full.span>=2_000_000 && full.pitches==64.0 && full.top==63.0)
+        // The 64-key cap is visual only. Both pitch extremes remain reachable,
+        // even after many tiny pan updates at extreme zoom.
+        val wide=RollViewport(0.0,1920.0,100.25,24.0)
+            .transform(.5,.5,.5,.5,1.0,.25,480,480)
+        check(wide.pitches==64.0)
+        var top=full.copy(top=127.0)
+        check(top.highKey==127&&top.lowKey==64)
+        repeat(300){top=top.transform(.5,.5,.5,.495,1.0,1.0,480,480)}
+        check(top.lowKey==0&&top.highKey==63)
+        for(span in listOf(63.0,63.4,63.99,64.0))for(i in 0..100){
+            val v=full.copy(top=105.0+i/100.0,pitches=span)
+            check(v.highKey-v.lowKey+1<=64){"Extra pitch at ${v.top}/$span"}
+        }
+        for(k in 0..127){
+            // Grid-side black tips and white rows always line up with the note grid.
+            check(railPitch(k,.25f,.9f)==k&&railPitch(k,.75f,RailBlackStart)==k)
+            if(isBlack(k)){
+                check(railPitch(k,.25f,.1f)==k+1&&railPitch(k,.75f,.1f)==k-1)
+                check(!isBlack(railPitch(k,.25f,.1f))&&!isBlack(railPitch(k,.75f,.1f)))
+            }else check(railPitch(k,.5f,.1f)==k)
+        }
         // Bounded grid line density at narrow/large screens and extreme overview zoom.
         for(width in listOf(320f,480f,920f))for(span in listOf(240.0,7680.0,100_000.0,20_000_000.0)){
             val step=adaptiveGridStep(480,120,span,width,11f)
@@ -40,6 +61,6 @@ object EditorInputSmoke {
         feed(0x81,64,0)
         check(messages==listOf(Triple(0x91,60,97),Triple(0x91,64,35),Triple(0x91,60,0),
             Triple(0xb1,64,37),Triple(0xb1,64,127),Triple(0x81,64,0))) {messages}
-        println("PASS: editor focal zoom/pan anchors and limits, adaptive grid density (320/480/920px), tick/pitch/snap coordinates, all 128 GM names, fragmented MIDI input and exact CC64 values")
+        println("PASS: 64 visible rail keys through fractional pans, all 128 MIDI pitch/white-tail hit routes, editor focal zoom/pan anchors and limits, adaptive grid density (320/480/920px), tick/pitch/snap coordinates, all 128 GM names, fragmented MIDI input and exact CC64 values")
     }
 }

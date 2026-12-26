@@ -1,4 +1,4 @@
-# Verify the native dialog/IME handoff and shared-channel pedal tools touch [minidaw-ci].
+# Verify bidirectional timeline drag, note grips, and compact keyboard rail [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:

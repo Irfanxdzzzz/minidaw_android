@@ -147,6 +147,10 @@ class EditorProductionInteractionTest {
         }
         return if (r < 0) null else Ink(l, t, r, b)
     }
+    private val arrangementRuler get()=rule.onNodeWithContentDescription(
+        "Timeline ruler. Tap to seek. Drag the playhead to scrub or drag elsewhere to scroll."
+    )
+
     private fun waitForInk(): Ink {
         var found: Ink? = null
         rule.waitUntil(10_000) { found = ink(); found != null }
@@ -708,7 +712,7 @@ class EditorProductionInteractionTest {
 
     @Test fun oneRulerTapPaintsMarkerAndActionsStayClearOfRulerAndSelectedRow() {
         enter(height=mutableIntStateOf(280),fontScale=1.8f,arrangementFixture=true)
-        val r=desc("Timeline ruler. Tap or drag to seek.")
+        val r=arrangementRuler
         val timeline=desc("MIDI arrangement.")
         val snapshot=changed.get()
         // Screenshot the complete real stage, using its own Compose-root coordinates
@@ -1392,7 +1396,7 @@ class EditorProductionInteractionTest {
         val timeline=desc("MIDI arrangement.")
         // Retarget while the previous + action is still visible: a stale action must
         // never create at the old line during the double-tap arbitration interval.
-        val ruler=desc("Timeline ruler. Tap or drag to seek.")
+        val ruler=arrangementRuler
         fun mark()=ruler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
         timeline.performTouchInput{click(Offset(width*.252f,35f*pxPerDp))}
         awaitDesc("+ New clip")
@@ -1468,7 +1472,7 @@ class EditorProductionInteractionTest {
             }
             timeline.assertIsDisplayed();roll.assertDoesNotExist()
             assertEquals(original,changed.get())
-            val marker=desc("Timeline ruler. Tap or drag to seek.").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
+            val marker=arrangementRuler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
             assertTrue("Context marker must also belong to the second clip: $marker",marker.removePrefix("Grid tick ").toLongOrNull()?.let{it in c.startTick until c.endTick}==true)
             visualEvidence("adjacent-clip-second-context-before-edit")
             desc("Edit").performTouchInput{click(center)}
@@ -1491,7 +1495,7 @@ class EditorProductionInteractionTest {
     @Test fun rulerSubSlopJitterKeepsDownLineAndHiddenTransportBodyStaysPut() {
         enter(emptyFixture=true)
         val timeline=desc("MIDI arrangement.")
-        val ruler=desc("Timeline ruler. Tap or drag to seek.")
+        val ruler=arrangementRuler
         val original=changed.get()
         desc("Hide transport").performClick()
         awaitDesc("Swipe up to restore transport")
@@ -1530,6 +1534,130 @@ class EditorProductionInteractionTest {
                 if(white(p[xx,yy]))n++
         return n>=radius
     }
+    // Start with no selected note: the old "held -> resize RIGHT" branch was not
+    // exercised by quick drags or by the tests for already-selected exterior grips.
+    private fun checkHeldNoteZone(zone:Int) {
+        enter(duration=1920L)
+        val original=changed.get().notes().single()
+        val body=waitForInk()
+        val v=visible(roll)
+        val pxPerTick=(roll.fetchSemanticsNode().boundsInRoot.width-v.gutter)/v.span
+        val origin=Offset(when(zone){-1->body.left+1f;1->body.right-1f;else->body.middle.x},body.middle.y)
+        val delta=if(zone<0)-480L else 960L
+        roll.performTouchInput {
+            down(origin); advanceEventTime(750)
+            moveBy(Offset((pxPerTick*delta/2).toFloat(),0f))
+            moveBy(Offset((pxPerTick*delta/2).toFloat(),0f)); up()
+        }
+        rule.waitUntil(10_000){changed.get().notes().singleOrNull()?.let{it!=original}==true}
+        val edited=changed.get().notes().single()
+        assertEquals("initial contact zone=$zone, start",original.startTick+if(zone<=0)delta else 0L,edited.startTick)
+        assertEquals("initial contact zone=$zone, end",original.endTick+if(zone>=0)delta else 0L,edited.endTick)
+        assertEquals(original.onEventId,edited.onEventId);assertEquals(original.offEventId,edited.offEventId)
+        assertEquals(original.key,edited.key);assertEquals(original.velocity,edited.velocity);assertEquals(original.channel,edited.channel)
+        val bytes=MidiCodec.write(changed.get())
+        assertEquals(1 to 1,rawNoteCounts(bytes))
+        val actual=MidiCodec.read(bytes).notes().single()
+        assertEquals(edited.startTick,actual.startTick);assertEquals(edited.endTick,actual.endTick)
+        desc("Project menu").performClick(); rule.onNodeWithText("Undo").performScrollTo().performClick()
+        rule.waitUntil(10_000){changed.get().notes().singleOrNull()==original}
+    }
+    @Test fun heldNoteCenterMovesBothEndpointsWithoutMakingAnotherNote()=checkHeldNoteZone(0)
+    @Test fun heldUnselectedNoteLeftEndChangesOnlyAttack()=checkHeldNoteZone(-1)
+    @Test fun heldUnselectedNoteRightEndChangesOnlyRelease()=checkHeldNoteZone(1)
+
+    @Test fun allTimeRulersPanBothWaysWithoutSeekingOrWritingMidi(){
+        val seed=MidiEditor(MidiProject.blank("Ruler directions"))
+        val track=seed.project.tracks.first().id
+        val cid=seed.createClip(track,0,7680)
+        seed.insertNote(track,0,60,960,1920,90);seed.moveClip(track,cid,3840)
+        val pedal=seed.ensureSustainTrack(0)
+        val pid=seed.createClip(pedal,0,7680);seed.moveClip(pedal,pid,3840)
+        val original=seed.project;val bytes=MidiCodec.write(original)
+        enter(initialFixture=original)
+        val timeline=desc("MIDI arrangement.")
+        fun marker()=arrangementRuler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
+        fun pan(surface:SemanticsNodeInteraction, geometry:SemanticsNodeInteraction, start:Float,end:Float,full:Boolean){
+            val v=visible(geometry)
+            surface.performTouchInput{
+                val g=if(full)v.gutter else 0f
+                val y=if(full)v.ruler-2f else height-2f
+                val a=Offset(g+(width-g)*start,y);val b=Offset(g+(width-g)*end,y)
+                down(a);moveTo((a+b)/2f);moveTo(b);up()
+            }
+        }
+        fun exercise(surface:SemanticsNodeInteraction, geometry:SemanticsNodeInteraction,full:Boolean){
+            val before=visible(geometry)
+            // For a moved clip, begin *inside* its editable range and off its
+            // playhead: the old editor already allowed panning from dim margins.
+            val grab=if(full)((9600.0-before.offset-before.left)/before.span).toFloat() else .79f
+            assertTrue("Fixture must start on the visible ruler: $before, grab=$grab",grab in .30f.. .95f)
+            pan(surface,geometry,grab,grab-.24f,full)
+            rule.waitUntil(5_000){visible(geometry).left>before.left+before.span*.10}
+            val later=visible(geometry)
+            assertEquals(before.span,later.span,.01)
+            // Larger movement the other way must reveal earlier bars and stop at project zero.
+            // Even where the shifted clip's hidden source begins at zero, display can pan
+            // to a negative source coordinate; project time is source + offset.
+            pan(surface,geometry,.42f,.95f,full)
+            rule.waitUntil(5_000){visible(geometry).left<later.left-later.span*.08}
+            val earlier=visible(geometry)
+            assertTrue("No negative project time: $earlier",earlier.left+earlier.offset>=-.01)
+            assertEquals(before.span,earlier.span,.01)
+        }
+        val initialMarker=marker()
+        exercise(arrangementRuler,timeline,false)
+        assertEquals(initialMarker,marker())
+        fun openRowAndCheck(row:Int,name:String,panel:SemanticsNodeInteraction){
+            val v=visible(timeline);val b=timeline.fetchSemanticsNode().boundsInRoot
+            val y=desc("Track $row: $name").fetchSemanticsNode().boundsInRoot.center.y-b.top
+            timeline.performTouchInput{click(Offset(((4800-v.left)/v.span*width).toFloat(),y))}
+            awaitDesc("Edit")
+            val beforeMarker=marker()
+            desc("Edit").performTouchInput{click(center)}
+            rule.waitUntil(10_000){runCatching{visible(panel).ruler>0f}.getOrDefault(false)}
+            val originalRange=panel.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
+            assertEquals("Project ticks 3840 to 11520, end exclusive",originalRange)
+            exercise(panel,panel,true)
+            assertEquals(originalRange,panel.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription])
+            val action=desc("Back to arrangement")
+            rule.onNodeWithText("Back",useUnmergedTree=true).assertIsDisplayed()
+            action.assertHasClickAction().performTouchInput{click(center)}
+            awaitDesc("MIDI arrangement.")
+            assertEquals(v,visible(timeline))
+            assertEquals("Ruler pan moved the playhead on $name",beforeMarker,marker())
+        }
+        openRowAndCheck(1,"Piano",roll)
+        openRowAndCheck(2,"Sustain Pedal",desc("Sustain Pedal CC64 automation."))
+        assertArrayEquals(bytes,MidiCodec.write(changed.get()));assertSame(original,changed.get())
+    }
+
+    @Test fun pianoRailHasShortBlackKeysWithoutBoxedOctaveBadgesAndTransportHasVisibleBack(){
+        enter(fontScale=1.5f)
+        val pane=roll.fetchSemanticsNode().boundsInRoot
+        val v=visible(roll)
+        val pm=roll.captureToImage().toPixelMap()
+        // Look at both ends of the usable rail, away from the first/last overlay
+        // and the middle of octave labels. A structural black key must end on
+        // white *within* the rail; drawing full-width stripes fails this test.
+        val xa=(v.gutter-48f*pxPerDp+4f*pxPerDp).roundToInt().coerceIn(0,pm.width-1)
+        val xb=(v.gutter-4f*pxPerDp).roundToInt().coerceIn(0,pm.width-1)
+        val different=(maxOf(v.ruler+1,pane.height*.18f).roundToInt() until (pane.height*.77f).roundToInt()).count{y->
+            val a=pm[xa,y];val b=pm[xb,y]
+            (a.red<.40f&&b.red>.65f)||(b.red<.40f&&a.red>.65f)
+        }
+        assertTrue("Expected physical short black keys, not full-width zebra bands: $different scan lines",different>=6)
+        rule.onNodeWithText("Piano ·",substring=true,useUnmergedTree=true).assertDoesNotExist()
+        rule.onNodeWithText("Back",useUnmergedTree=true).assertIsDisplayed()
+        val back=desc("Back to arrangement").assertHasClickAction()
+        assertTrue(back.fetchSemanticsNode().boundsInRoot.width>=47f*pxPerDp)
+        desc("Open settings drawer").assertHasClickAction()
+        visualEvidence("piano-rail-quiet-transport")
+        back.performTouchInput{click(center)}
+        awaitDesc("MIDI arrangement.")
+        desc("Back to projects").assertHasClickAction()
+    }
+
     @Test fun physicalBilateralNoteBracketsAndLastCommittedLength(){
         enter(duration=960L)
         val original=changed.get().notes().single()
@@ -1661,7 +1789,7 @@ class EditorProductionInteractionTest {
         assertTrue("Load test SoundFont: ${engine.lastError}",engine.loadDefaultSoundFont())
         assertTrue("Start emulator audio: ${engine.lastError}",engine.start())
         enter(initialFixture=initial)
-        val ruler=desc("Timeline ruler. Tap or drag to seek.")
+        val ruler=arrangementRuler
         ruler.performTouchInput{click(Offset(width*1920f/15360f+1f,height-2f))}
         rule.waitUntil(10_000){ruler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]=="Grid tick 1920"}
         desc("Live record MIDI").performClick()
@@ -1798,7 +1926,7 @@ class EditorProductionInteractionTest {
         desc("Copy").performClick()
         rule.waitUntil(10_000){rule.onAllNodesWithText("1 notes copied.",substring=true).fetchSemanticsNodes().isNotEmpty()}
         desc("Back to arrangement").performClick()
-        val ruler=desc("Timeline ruler. Tap or drag to seek.")
+        val ruler=arrangementRuler
         ruler.performTouchInput{click(Offset(width*5760f/15360f+1f,height-2f))}
         rule.waitUntil(10_000){ruler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]=="Grid tick 5760"}
         desc("Editing tools").performClick()

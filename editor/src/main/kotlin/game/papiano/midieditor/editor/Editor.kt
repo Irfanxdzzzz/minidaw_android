@@ -1080,6 +1080,7 @@ fun EditorScreen(
                             onChooseClip={selectedArrangementClip=it?.let{c->c.trackId to c.id}},
                             pasteVisual=pasteVisual,onPlacePaste={id,tick->relocatePaste(id,tick)},editGrid=grid,
                             onResizeExact={selectedTimelineClip()?.let{c->clipTarget=EditorContext(c.trackId,c.startTick,null,.5f,.5f,c);dialog=EditorDialog.CLIP_RESIZE}},
+                            onBeginRulerPan={follow=false},
                             onViewportChange={l,v->contextTarget=null;follow=false;changeArrangement(l,v)},
                             playheadProvider={playheadState.longValue}
                         )
@@ -1288,12 +1289,18 @@ fun EditorScreen(
                     Column{
                         Box(Modifier.width(26.dp).height(2.dp).background(TextMuted,RoundedCornerShape(1.dp)))
                         Spacer(Modifier.height(2.dp))
-                        Text(if(transportPending)"Preparing…" else if(editBusy)"Saving…" else if(recording)"Recording" else if(songView)model.name else if(automationView)"Sustain Pedal · Ch ${channel+1}"
-                            else activeClip()?.let{c->
-                                val range=remember(rollMeters,c.startTick,c.endTick){clipMusicalRange(rollMeters,c.startTick,c.endTick)}
-                                "${track.name.ifBlank{"Track ${trackIndex+1}"}} · $range"
-                            }?:track.name.ifBlank{"Track ${trackIndex+1}"},
-                            fontSize=12.sp,color=Color.White,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        // No permanent track + bar-range caption: the ruler owns
+                        // location. Keep real operation states and the project title.
+                        val status=when{
+                            transportPending->"Preparing…"
+                            editBusy->"Saving…"
+                            recording->"Recording"
+                            songView->model.name
+                            automationView->"Sustain Pedal · Ch ${channel+1}"
+                            else->null
+                        }
+                        if(status!=null)Text(status,fontSize=12.sp,color=Color.White,fontWeight=FontWeight.Medium,
+                            maxLines=1,overflow=TextOverflow.Ellipsis)
                     }
                 }
                 TransportAction(if(playing&&!recording)TransportIcon.PAUSE else TransportIcon.PLAY,
@@ -1391,8 +1398,8 @@ fun EditorScreen(
         EditorDialog.VIEW_MENU -> ActionMenu("View",buildList{
             add(MenuAction("Zoom in"){zoomTime(-1);dialog=null})
             add(MenuAction("Zoom out"){zoomTime(1);dialog=null})
-            add(MenuAction("Move timeline left"){if(songView)changeArrangement(arrangementLeft-arrangementSpan/2,arrangementSpan)else if(automationView)changeAutomation(automationViewport.value.copy(left=automationViewport.value.left-automationViewport.value.span/2)) else changeRoll(rollViewport.value.copy(left=rollViewport.value.left-rollViewport.value.span/2));dialog=null})
-            add(MenuAction("Move timeline right"){if(songView)changeArrangement(arrangementLeft+arrangementSpan/2,arrangementSpan)else if(automationView)changeAutomation(automationViewport.value.copy(left=automationViewport.value.left+automationViewport.value.span/2)) else changeRoll(rollViewport.value.copy(left=rollViewport.value.left+rollViewport.value.span/2));dialog=null})
+            add(MenuAction("Move timeline left"){follow=false;if(songView)changeArrangement(arrangementLeft-arrangementSpan/2,arrangementSpan)else if(automationView)changeAutomation(automationViewport.value.copy(left=automationViewport.value.left-automationViewport.value.span/2)) else changeRoll(rollViewport.value.copy(left=rollViewport.value.left-rollViewport.value.span/2));dialog=null})
+            add(MenuAction("Move timeline right"){follow=false;if(songView)changeArrangement(arrangementLeft+arrangementSpan/2,arrangementSpan)else if(automationView)changeAutomation(automationViewport.value.copy(left=automationViewport.value.left+automationViewport.value.span/2)) else changeRoll(rollViewport.value.copy(left=rollViewport.value.left+rollViewport.value.span/2));dialog=null})
             if(!songView&&!automationView){
                 add(MenuAction("Higher notes"){changeRoll(rollViewport.value.copy(top=rollViewport.value.top+12));dialog=null})
                 add(MenuAction("Lower notes"){changeRoll(rollViewport.value.copy(top=rollViewport.value.top-12));dialog=null})
@@ -1662,9 +1669,16 @@ internal fun Control(text:String,description:String=text,active:Boolean=false,en
 @Composable
 private fun TransportAction(icon:TransportIcon,description:String,active:Boolean=false,enabled:Boolean=true,status:String?=null,onClick:()->Unit){
     val tint=if(enabled)Color.White else TextMuted.copy(alpha=.42f)
-    Box(Modifier.width(48.dp).height(48.dp)
+    // A word, rather than a second anonymous left chevron near the drawer.
+    // Natural width lets a scaled font grow; all transport actions retain a 48dp target.
+    val breadth=if(icon==TransportIcon.BACK)Modifier.widthIn(min=48.dp)else Modifier.width(48.dp)
+    Box(breadth.height(48.dp)
         .semantics{contentDescription=description;if(status!=null)stateDescription=status else if(active)stateDescription="Active"}
         .clickable(enabled=enabled,role=Role.Button,onClick=onClick),contentAlignment=Alignment.Center){
+        if(icon==TransportIcon.BACK){
+            Text("Back",Modifier.padding(horizontal=6.dp),color=tint,fontSize=13.sp,fontWeight=FontWeight.SemiBold,maxLines=1)
+            return@Box
+        }
         if(active)Box(Modifier.size(30.dp).background(Color(0xFF28282A),RoundedCornerShape(6.dp)))
         val glyph=when(icon){
             TransportIcon.BACK->DawGlyph.CHEVRON_LEFT
