@@ -1,4 +1,4 @@
-# 12:00 audit: independently compare the pinned, previously verified optimized APKs [minidaw-ci].
+# Gesture editing and exact MIDI placement audit [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:

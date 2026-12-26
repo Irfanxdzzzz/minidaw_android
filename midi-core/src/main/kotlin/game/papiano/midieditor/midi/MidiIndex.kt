@@ -271,6 +271,7 @@ class MidiControlIndex internal constructor(timeline: List<TrackEvent>) {
         }
         return lo
     }
+    fun hasController(channel:Int,controller:Int):Boolean = list(channel,controller).isNotEmpty()
     private fun list(channel: Int, controller: Int): List<Item> {
         require(channel in 0..15 && controller in 0..127)
         return controls[channel][controller].orEmpty()

@@ -169,9 +169,13 @@ class EditorScreenSmoke {
             tools("Delete selection")
             rule.waitUntil(10_000){state.notes().isEmpty()}
             rule.runOnIdle { assertTrue(state.notes().isEmpty()) }
-            roll.performTouchInput { longClick(center) }
+            val viewport=roll.fetchSemanticsNode().config[EditorViewportKey]
+            roll.performTouchInput { longClick(Offset(viewport.gutter+((2400-viewport.left)/viewport.span*(width-viewport.gutter)).toFloat(),height*.65f)) }
             rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("Paste").fetchSemanticsNodes().isNotEmpty()}
             rule.onNodeWithContentDescription("Paste").performClick()
+            rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
+            assertTrue("Preview must not write MIDI",state.notes().isEmpty())
+            rule.onNodeWithContentDescription("Confirm paste").performClick()
             rule.waitUntil(10_000){state.notes().size==1}
             rule.runOnIdle {
                 val note=state.notes().single()

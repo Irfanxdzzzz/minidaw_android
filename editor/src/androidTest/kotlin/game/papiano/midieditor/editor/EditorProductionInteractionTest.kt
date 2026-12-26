@@ -388,7 +388,8 @@ class EditorProductionInteractionTest {
         val laneLeft = laneBounds.left
         val oldX = old.left + rollLeft - laneLeft
         val gutter=desc("Velocity options").fetchSemanticsNode().boundsInRoot.right-laneLeft
-        val cursorX=gutter+(laneBounds.width-gutter)*480f/7680f
+        val view=roll.fetchSemanticsNode().config[EditorViewportKey]
+        val cursorX=gutter+((480-view.offset-view.left)/view.span*(laneBounds.width-gutter)).toFloat()
         data class LaneInk(val above:Int,val below:Int,val fullHeight:Int,val bar:Int)
         fun laneInk(pm:androidx.compose.ui.graphics.PixelMap,x:Float):LaneInk {
             val top=(pm.height*.07f).toInt()
@@ -869,17 +870,21 @@ class EditorProductionInteractionTest {
         assertTrue(graph.fetchSemanticsNode().boundsInRoot.height >= 215f * pxPerDp)
         roll.assertDoesNotExist()
         desc("Velocity lane.").assertDoesNotExist()
-        graph.performTouchInput { click(Offset(width*.25f, height*.20f)) }
+        val graphView=visible(graph)
+        fun graphAction(tick:Long,vertical:Float){
+            graph.performTouchInput { click(Offset(graphView.gutter+((tick-graphView.offset-graphView.left)/graphView.span*(width-graphView.gutter)).toFloat(),height*vertical)) }
+        }
+        graphAction(480,.20f)
         fun events() = changed.get().timeline().mapNotNull {
             val m = it.event.message as? MidiMessage.Channel
             if (m?.command == 0xb0 && m.channel == 0 && m.data1 == 64) it.event.tick to m.data2 else null
         }
-        rule.waitUntil(10_000) { events().size == 1 && events().single().second >= 64 }
+        rule.waitUntil(10_000) { events().size == 1 && events().single().first==480L && events().single().second >= 64 }
         // Do not wait for a fresh rendered sample, or retry the touch: a legitimate
         // next point must survive asynchronously rebuilding the first revision.
-        graph.performTouchInput { click(Offset(width*.65f,height*.90f)) }
+        graphAction(1440,.90f)
         try {
-            rule.waitUntil(10_000) { events().size == 2 && events().last().second < 64 }
+            rule.waitUntil(10_000) { events().size == 2 && events().last().first==1440L && events().last().second < 64 }
         } catch(e:Throwable) {
             android.util.Log.e("MiniDawFrame","Second sustain point not committed; actual CC64 events=${events()}",e)
             runCatching { visualEvidence("sustain-second-point-failure") }
@@ -1305,6 +1310,156 @@ class EditorProductionInteractionTest {
         visualEvidence("collapsed-transport-ruler-seek")
     }
 
+    private fun visible(node:SemanticsNodeInteraction)=node.fetchSemanticsNode().config[EditorViewportKey]
+    private fun white(c:Color)=c.red>.83f&&c.green>.83f&&c.blue>.83f
+    private fun hasWhiteGrip(node:SemanticsNodeInteraction,x:Float,y:Float):Boolean{
+        val p=node.captureToImage().toPixelMap()
+        var n=0
+        val radius=(3f*pxPerDp).toInt().coerceAtLeast(2)
+        for(yy in (y.toInt()-radius).coerceAtLeast(0)..(y.toInt()+radius).coerceAtMost(p.height-1))
+            for(xx in (x.toInt()-radius).coerceAtLeast(0)..(x.toInt()+radius).coerceAtMost(p.width-1))
+                if(white(p[xx,yy]))n++
+        return n>=radius
+    }
+    @Test fun physicalBilateralNoteBracketsAndLastCommittedLength(){
+        enter(duration=960L)
+        val original=changed.get().notes().single()
+        val ink=waitForInk()
+        roll.performTouchInput{click(ink.middle)}
+        awaitDesc("Copy")
+        val leftGrip=ink.left-2f*pxPerDp
+        val rightGrip=ink.right+2f*pxPerDp
+        rule.waitUntil(5_000){hasWhiteGrip(roll,leftGrip,ink.middle.y)&&hasWhiteGrip(roll,rightGrip,ink.middle.y)}
+        visualEvidence("selected-note-bilateral-grips")
+        val view=visible(roll)
+        val width=roll.fetchSemanticsNode().boundsInRoot.width-view.gutter
+        val unit=(480/view.span*width).toFloat()
+        roll.performTouchInput{down(Offset(leftGrip,ink.middle.y));moveBy(Offset(unit,0f));up()}
+        rule.waitUntil(10_000){changed.get().notes().single().startTick>original.startTick}
+        val resized=changed.get().notes().single()
+        assertEquals(original.endTick,resized.endTick)
+        assertEquals(original.onEventId,resized.onEventId);assertEquals(original.velocity,resized.velocity);assertEquals(original.channel,resized.channel)
+        val grip=waitForInk()
+        roll.performTouchInput{down(Offset(grip.right+2f*pxPerDp,grip.middle.y));moveBy(Offset(unit,0f));up()}
+        rule.waitUntil(10_000){changed.get().notes().single().endTick>resized.endTick}
+        val final=changed.get().notes().single()
+        assertEquals(resized.startTick,final.startTick)
+        assertEquals(1 to 1,rawNoteCounts(MidiCodec.write(changed.get())))
+        val v=visible(roll)
+        roll.performTouchInput{click(Offset(v.gutter+((3840-v.left)/v.span*(this.width-v.gutter)).toFloat(),grip.middle.y))}
+        rule.waitUntil(10_000){changed.get().notes().size==2}
+        val added=changed.get().notes().maxBy{it.startTick}
+        assertEquals(final.endTick-final.startTick,added.endTick-added.startTick)
+        assertEquals(2 to 2,rawNoteCounts(MidiCodec.write(changed.get())))
+        visualEvidence("remembered-note-length")
+    }
+    @Test fun emptyClipSelectionHandlesAndInheritedTimelineScale(){
+        val seed=MidiEditor(MidiProject.blank("Short shifted clip"))
+        val id=seed.project.tracks.first().id
+        val clip=seed.createClip(id,0,1920)
+        seed.moveClip(id,clip,3840)
+        enter(initialFixture=seed.project)
+        val timeline=desc("MIDI arrangement.")
+        val v=visible(timeline);val r=timeline.fetchSemanticsNode().boundsInRoot
+        val y=desc("Track 1: Piano").fetchSemanticsNode().boundsInRoot.center.y-r.top
+        fun x(tick:Long)=((tick-v.left)/v.span*r.width).toFloat()
+        timeline.performTouchInput{click(Offset(x(4500L),y))}
+        awaitDesc("Edit")
+        rule.waitUntil(5_000){hasWhiteGrip(timeline,x(3840)-2f*pxPerDp,y)&&hasWhiteGrip(timeline,x(5760)+2f*pxPerDp,y)}
+        visualEvidence("empty-clip-selected-grips")
+        val before=changed.get()
+        timeline.performTouchInput{down(Offset(x(5760)+2f*pxPerDp,y));moveBy(Offset(x(0)-x(480),0f));up()}
+        rule.waitUntil(10_000){changed.get().clipsForTrack(id).single().endTick<5760}
+        assertEquals(3840L,changed.get().clipsForTrack(id).single().startTick)
+        assertTrue(changed.get().notes().isEmpty())
+        timeline.performTouchInput{down(Offset(x(3840)-2f*pxPerDp,y));moveBy(Offset(x(480)-x(0),0f));up()}
+        rule.waitUntil(10_000){changed.get().clipsForTrack(id).single().startTick>3840}
+        assertTrue(changed.get().clipsForTrack(id).single().endTick<5760)
+        val staged=changed.get()
+        timeline.performTouchInput{doubleClick(Offset(x(staged.clipsForTrack(id).single().startTick+120),y))}
+        awaitDesc("Piano roll.")
+        val rollV=visible(roll);val rollBounds=roll.fetchSemanticsNode().boundsInRoot
+        val ratio=v.span/r.width
+        assertEquals(ratio,rollV.span/(rollBounds.width-rollV.gutter),ratio*.025)
+        assertEquals("Visible clip is not forced to fit the full roll",true,rollV.span>staged.clipsForTrack(id).single().endTick-3840)
+        val outsideTick=1000L
+        roll.performTouchInput{click(Offset(rollV.gutter+((outsideTick-rollV.offset-rollV.left)/rollV.span*(width-rollV.gutter)).toFloat(),height*.55f))}
+        rule.waitForIdle()
+        assertEquals(staged,changed.get())
+        visualEvidence("inherited-roll-dim-noneditable-margin")
+        desc("Back to arrangement").performClick()
+        assertEquals(v,visible(timeline))
+        assertNotEquals(before,changed.get())
+    }
+
+    @Test fun realGhostCanMoveCancelAndCommitWithoutPrematureMidiWrites(){
+        enter(duration=240L)
+        val original=changed.get()
+        val body=waitForInk()
+        roll.performTouchInput{click(body.middle)}
+        awaitDesc("Copy");desc("Copy").performClick()
+        awaitFirstRow("1 notes copied.")
+        val v=visible(roll);val w=roll.fetchSemanticsNode().boundsInRoot.width-v.gutter
+        val x=(v.gutter+(3600-v.left)/v.span*w).toFloat()
+        fun stage(){
+            roll.performTouchInput{longClick(Offset(x,body.middle.y))}
+            awaitDesc("Paste");desc("Paste").performClick()
+            awaitDesc("Confirm paste")
+            rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
+            assertEquals(original,changed.get())
+        }
+        stage()
+        val distance=(960/v.span*w).toFloat()
+        roll.performTouchInput{down(Offset(x,body.middle.y));moveBy(Offset(distance,0f));up()}
+        rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
+        assertEquals(original,changed.get())
+        visualEvidence("movable-ghost-before-confirm")
+        desc("Cancel paste").performClick()
+        assertEquals(original,changed.get())
+        stage()
+        roll.performTouchInput{down(Offset(x,body.middle.y));moveBy(Offset(distance,0f));up()}
+        rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
+        desc("Confirm paste").performClick()
+        rule.waitUntil(10_000){changed.get().notes().size==2}
+        val copied=changed.get().notes().maxBy{it.startTick}
+        val source=original.notes().single()
+        assertEquals(4560L,copied.startTick)
+        assertEquals(source.channel,copied.channel);assertEquals(source.velocity,copied.velocity)
+        assertEquals(240L,copied.endTick-copied.startTick)
+        assertEquals(2 to 2,rawNoteCounts(MidiCodec.write(changed.get())))
+        desc("Project menu").performClick();rule.onNodeWithText("Undo").performScrollTo().performClick()
+        rule.waitUntil(10_000){changed.get().notes()==original.notes()}
+        assertEquals(1 to 1,rawNoteCounts(MidiCodec.write(changed.get())))
+    }
+
+    @Test fun importedMixedCc64OpensActualPedalWithoutCreatingTrack(){
+        val seed=MidiEditor(MidiProject.blank("Existing pedal"))
+        val id=seed.project.tracks.first().id
+        seed.createClip(id,0,7680);seed.insertNote(id,0,60,960,1200,77)
+        seed.setControl(id,0,960,64,51);seed.setControl(id,0,1440,64,0)
+        val initial=MidiCodec.read(MidiCodec.write(seed.project))
+        assertTrue(initial.controlIndex.hasController(0,64))
+        assertNull(initial.sustainTrackForChannel(0))
+        enter(initialFixture=initial)
+        awaitDesc("Existing Sustain CC64 on channel 1")
+        desc("Existing Sustain CC64 on channel 1").performClick()
+        awaitDesc("Sustain Pedal CC64 automation.")
+        assertEquals(initial,changed.get())
+        visualEvidence("detected-imported-channel-pedal")
+        desc("Back to arrangement").performClick()
+        openTimelineClip(960)
+        awaitDesc("Sustain track.")
+        assertEquals(initial,changed.get())
+        assertArrayEquals(MidiCodec.write(initial),MidiCodec.write(changed.get()))
+        desc("Sustain options").performClick()
+        rule.onNodeWithText("Hide sustain track").performScrollTo().performClick()
+        desc("Sustain track.").assertDoesNotExist()
+        desc("Back to arrangement").performClick()
+        openTimelineClip(960)
+        desc("Sustain track.").assertDoesNotExist()
+        assertEquals(initial.tracks.size,changed.get().tracks.size)
+    }
+
     @Test fun toolbarAndContextPasteUseTimelineDestinationOfMovedClip() {
         val seed=MidiEditor(MidiProject.blank("Moved clip paste"))
         val id=seed.project.tracks.first().id
@@ -1326,12 +1481,20 @@ class EditorProductionInteractionTest {
         rule.waitUntil(10_000){ruler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]=="Grid tick 5760"}
         desc("Editing tools").performClick()
         rule.onNode(hasText("Paste at cursor") and hasAnyAncestor(isDialog())).performScrollTo().performClick()
+        awaitDesc("Confirm paste")
+        rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
+        assertEquals(1,changed.get().notes().size);visualEvidence("moved-clip-paste-staged")
+        desc("Confirm paste").performClick()
         rule.waitUntil(10_000){changed.get().notes().size==2}
         fun onsets()=MidiCodec.read(MidiCodec.write(changed.get())).notes().map{it.startTick}.sorted()
         assertEquals(listOf(4800L,5760L),onsets())
         timeline.performTouchInput{click(Offset(width*6240f/15360f+1f,35f*pxPerDp))}
         awaitDesc("Paste")
         desc("Paste").performClick()
+        awaitDesc("Confirm paste")
+        rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
+        assertEquals(listOf(4800L,5760L),onsets())
+        desc("Confirm paste").performClick()
         rule.waitUntil(10_000){changed.get().notes().size==3}
         assertEquals(listOf(4800L,5760L,6240L),onsets())
         assertEquals("Paste must preserve the arrangement clip count",1,changed.get().clipsForTrack(id).size)
@@ -1424,7 +1587,8 @@ class EditorProductionInteractionTest {
         val gutter=desc("Swipe up to show velocity lane").fetchSemanticsNode().boundsInRoot.right-r.left
         // Visible clip is project 37..997. Touch on project tick 311 must snap to
         // 360, not the nearest source grid (277). The old test never exercised a real tap.
-        roll.performTouchInput{click(Offset(gutter+(width-gutter)*(311f-37f)/960f,height*.36f))}
+        val visible=roll.fetchSemanticsNode().config[EditorViewportKey]
+        roll.performTouchInput{click(Offset(gutter+((311-visible.offset-visible.left)/visible.span*(width-gutter)).toFloat(),height*.36f))}
         rule.waitUntil(10_000){changed.get().notes().size==3}
         val starts=MidiCodec.read(MidiCodec.write(changed.get())).notes().map{it.startTick}
         assertEquals(listOf(120L,360L),starts)
@@ -1455,6 +1619,32 @@ class EditorProductionInteractionTest {
         assertTrue(parts.all{it.key==62&&it.velocity==84})
     }
 
+    @Test fun inlineSustainExteriorBracketsResizeExistingHoldNeverCreateAnother(){
+        val seed=MidiEditor(MidiProject.blank("Sustain grips"));val id=seed.project.tracks.first().id
+        seed.createClip(id,0,7680);seed.insertNote(id,0,60,960,1200,77)
+        seed.setControl(id,0,960,64,110);seed.setControl(id,0,2880,64,0)
+        enter(initialFixture=seed.project);openTimelineClip(960)
+        val lane=desc("Sustain track.");awaitDesc("Sustain track.")
+        val view=visible(lane);val bounds=lane.fetchSemanticsNode().boundsInRoot
+        fun x(tick:Long)=(view.gutter+(tick-view.left)/view.span*(bounds.width-view.gutter)).toFloat()
+        val y=bounds.height*.5f
+        lane.performTouchInput{click(Offset(x(1920),y))}
+        rule.waitUntil(5_000){hasWhiteGrip(lane,x(960)-2f*pxPerDp,y)&&hasWhiteGrip(lane,x(2880)+2f*pxPerDp,y)}
+        visualEvidence("inline-sustain-bilateral-grips")
+        fun points()=changed.get().controlIndex.query(0,64,0,Long.MAX_VALUE).map{it.event.tick to (it.event.message as MidiMessage.Channel).data2}
+        lane.performTouchInput{down(Offset(x(960)-2f*pxPerDp,y));moveBy(Offset(x(480)-x(0),0f));up()}
+        rule.waitUntil(10_000){points()==listOf(1440L to 110,2880L to 0)}
+        lane.performTouchInput{click(Offset(x(2160),y))}
+        rule.waitUntil(5_000){hasWhiteGrip(lane,x(2880)+2f*pxPerDp,y)}
+        lane.performTouchInput{down(Offset(x(2880)+2f*pxPerDp,y));moveBy(Offset(x(0)-x(480),0f));up()}
+        rule.waitUntil(10_000){points()==listOf(1440L to 110,2400L to 0)}
+        val exported=MidiCodec.read(MidiCodec.write(changed.get()))
+        assertEquals(110,exported.controlIndex.valueAt(0,64,1440))
+        assertEquals(0,exported.controlIndex.valueAt(0,64,2400))
+        assertEquals(2,exported.controlIndex.query(0,64,0,Long.MAX_VALUE).size)
+        assertEquals(1,changed.get().tracks.size)
+    }
+
     @Test fun inlinePedalShowsMovedTakeAndNeverEditsItsSyntheticPlaybackEvents(){
         val seed=MidiEditor(MidiProject.blank("Pedal playback preview"));val id=seed.project.tracks.first().id
         seed.createClip(id,0,3840);seed.insertNote(id,0,60,600,840,77)
@@ -1463,24 +1653,32 @@ class EditorProductionInteractionTest {
             listOf(game.papiano.midieditor.midi.RecordedControl(id,0,240,64,110),game.papiano.midieditor.midi.RecordedControl(id,0,720,64,0))))
         seed.moveClip(take,seed.project.clipsForTrack(take).single().id,1920)
         val initial=seed.project;enter(initialFixture=initial)
-        openTimelineClip(1000);menuTool("Sustain")
+        openTimelineClip(1000)
         val lane=desc("Sustain track.")
         awaitDesc("Sustain track.")
         fun pixel(t:Long):Color{
             val bounds=lane.fetchSemanticsNode().boundsInRoot
-            val gutter=desc("Sustain options").fetchSemanticsNode().boundsInRoot.right-bounds.left
+            val v=visible(lane)
             val p=lane.captureToImage().toPixelMap()
-            val x=(gutter+(bounds.width-gutter)*t/3840f).toInt().coerceIn(0,p.width-1)
+            val x=(v.gutter+(t-v.left)/v.span*(bounds.width-v.gutter)).toInt().coerceIn(0,p.width-1)
             return p[x,p.height/2]
         }
         rule.waitUntil(10_000){isNote(pixel(2400))}
         assertFalse("Raw take was moved and its old position must be blank",isNote(pixel(480)))
-        lane.performTouchInput{click(Offset(width*.65f,height*.5f))}
+        val laneView=visible(lane)
+        lane.performTouchInput{click(Offset(laneView.gutter+((2400-laneView.left)/laneView.span*(width-laneView.gutter)).toFloat(),height*.5f))}
         rule.onNodeWithText("Sustain · playback view").assertIsDisplayed()
         assertSame(initial,changed.get())
         rule.onNodeWithText("Edit channel pedal").performScrollTo().performClick()
-        awaitDesc("MIDI arrangement.")
-        rule.waitUntil(10_000){changed.get().sustainTrackForChannel(0)!=null}
+        awaitDesc("Sustain Pedal CC64 automation.")
+        val graph=desc("Sustain Pedal CC64 automation.")
+        assertTrue(graph.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ContentDescription].any{it.contains("Playback view of channel pedal")})
+        val graphView=visible(graph)
+        graph.performTouchInput{click(Offset(graphView.gutter+((1200-graphView.offset-graphView.left)/graphView.span*(width-graphView.gutter)).toFloat(),height*.5f))}
+        rule.waitForIdle()
+        assertSame(initial,changed.get())
+        assertEquals(initial.tracks.size,changed.get().tracks.size)
+        assertArrayEquals(MidiCodec.write(initial),MidiCodec.write(changed.get()))
         val wire=MidiCodec.read(MidiCodec.write(changed.get()))
         assertEquals(0,wire.controlIndex.valueAt(0,64,480))
         assertEquals(110,wire.controlIndex.valueAt(0,64,2400))

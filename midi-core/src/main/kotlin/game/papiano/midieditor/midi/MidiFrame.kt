@@ -31,6 +31,17 @@ object MidiFrame {
         return selected
     }
 
+    /** Signed relative quantization: an off-grid anchor cannot jump opposite the gesture. */
+    fun snapDelta(delta:Long, grid:Long):Long {
+        require(grid >= 0)
+        if (grid == 0L || delta == 0L) return delta
+        val rem = delta % grid
+        val base = delta - rem
+        val magnitude = kotlin.math.abs(rem)
+        return if (magnitude < grid - magnitude) base
+            else Math.addExact(base, if (delta < 0L) -grid else grid)
+    }
+
     /** Nearest tick grid, halfway ties forward. Integer arithmetic avoids rounding drift. */
     fun snapTick(tick: Long, grid: Long): Long {
         require(tick >= 0 && grid > 0) { "Enable a positive snap grid" }
@@ -53,19 +64,39 @@ internal fun checkedAdd(a: Long, b: Long): Long {
  * are retained. Global tempo, controls (including sustain), and metadata are deliberately not
  * copied as part of a note rectangle, so channel-wide automation does not get silently changed.
  */
+data class MidiSelectionBounds(val tickA:Long,val tickB:Long,val keyA:Int?=null,val keyB:Int?=null,
+    val firstTrackId:Long?=null,val lastTrackId:Long?=null) {
+    init { require(tickA>=0 && tickB>=0 && listOfNotNull(keyA,keyB).all{it in 0..127}) }
+}
+
 class MidiClipboard private constructor(
+    val originTrackId: Long,
     val originTick: Long,
     val originKey: Int,
     val maxKey: Int,
-    internal val entries: List<Entry>
+    internal val entries: List<Entry>,
+    val bounds:MidiSelectionBounds?=null,
+    private val outerLastRowOffset:Int=0
 ) {
     val minKey: Int get() = originKey
     val size: Int get() = entries.size
-    val durationTicks:Long get() = entries.maxOfOrNull{it.endOffset} ?: 0L
+    val durationTicks:Long = maxOf(entries.maxOfOrNull{it.endOffset} ?: 0L,
+        bounds?.let{maxOf(it.tickA,it.tickB)-originTick}?:0L)
     val isEmpty: Boolean get() = entries.isEmpty()
     /** The minimum/maximum destination row offsets including any cross-track release endpoint. */
-    val minTrackOffset: Int get() = entries.minOfOrNull { minOf(it.onTrackOffset, it.offTrackOffset) } ?: 0
-    val maxTrackOffset: Int get() = entries.maxOfOrNull { maxOf(it.onTrackOffset, it.offTrackOffset) } ?: 0
+    val minTrackOffset: Int = entries.minOfOrNull { minOf(it.onTrackOffset, it.offTrackOffset) } ?: 0
+    val maxTrackOffset: Int = maxOf(outerLastRowOffset,entries.maxOfOrNull { maxOf(it.onTrackOffset, it.offTrackOffset) } ?: 0)
+
+    data class PreviewNote(val startOffset:Long,val endOffset:Long,val pitchOffset:Int,val onTrackOffset:Int)
+    /** Representative samples only; the full detached selection is always pasted. */
+    fun previewNotes(limit:Int):List<PreviewNote> {
+        require(limit >= 0)
+        val n=minOf(entries.size,limit)
+        return List(n){i ->
+            val e=entries[if(n==1)0 else (i.toLong()*(entries.size-1)/(n-1)).toInt()]
+            PreviewNote(e.startOffset,e.endOffset,e.pitchOffset,e.onTrackOffset)
+        }
+    }
 
     internal data class Entry(
         val startOffset: Long,
@@ -80,25 +111,49 @@ class MidiClipboard private constructor(
     )
 
     companion object {
-        fun empty(): MidiClipboard = MidiClipboard(0L, 0, 0, emptyList())
+        fun empty(): MidiClipboard = MidiClipboard(-1L, 0L, 0, 0, emptyList())
 
-        fun capture(project: MidiProject, selectedIds: Set<Long>, timeline:Boolean=false): MidiClipboard {
+        fun capture(project: MidiProject, selectedIds: Set<Long>, timeline:Boolean=false, bounds:MidiSelectionBounds?=null): MidiClipboard {
             if (selectedIds.isEmpty()) return empty()
-            val notes = selectedIds.map { id ->
-                requireNotNull(project.noteIndex.byId(id)) { "Selection changed; select notes again" }
-            }.flatMap{if(timeline)project.visibleParts(it)else listOf(it)}.sortedWith(compareBy<MidiNote> { it.startTick }.thenBy { it.onEventId })
+            val left=bounds?.let{minOf(it.tickA,it.tickB)}?:0L
+            val right=bounds?.let{maxOf(it.tickA,it.tickB)}?:Long.MAX_VALUE
+            val keys=listOfNotNull(bounds?.keyA,bounds?.keyB)
+            val rowBounds=listOfNotNull(bounds?.firstTrackId,bounds?.lastTrackId)
+                .map{id->project.tracks.indexOfFirst{it.id==id}.also{require(it>=0){"Selected track no longer exists"}}}
+            val eligibleRows=if(rowBounds.isEmpty())null else project.tracks
+                .subList(rowBounds.min(),rowBounds.max()+1).mapTo(HashSet()){it.id}
+            val notes=selectedIds.asSequence().map{id->
+                requireNotNull(project.noteIndex.byId(id)){"Selection changed; select notes again"}
+            }.flatMap{if(timeline)project.visibleParts(it).asSequence() else sequenceOf(it)}
+                .filter{n->bounds==null || ((keys.isEmpty() || n.key in keys.min()..keys.max()) &&
+                    (eligibleRows==null || n.trackId in eligibleRows) && when {
+                        n.startTick==n.endTick -> n.startTick>=left && (if(left==right)n.startTick==left else n.startTick<right)
+                        left==right -> n.startTick<=left && n.endTick>left
+                        else -> n.startTick<right && n.endTick>left
+                    })}
+                .sortedWith(compareBy<MidiNote>{it.startTick}.thenBy{it.onEventId}).toList()
             require(notes.isNotEmpty()){"No audible notes in the selected range"}
+            return fromNotes(project,notes,bounds)
+        }
+
+        internal fun fromNotes(project:MidiProject,notes:List<MidiNote>,bounds:MidiSelectionBounds?=null):MidiClipboard {
+            if(notes.isEmpty())return empty()
             val tracks = project.tracks.mapIndexed { index, track -> track.id to index }.toMap()
-            val firstRow = notes.minOf { tracks.getValue(it.trackId) }
-            val originTick = notes.minOf { it.startTick }
-            val originKey = notes.minOf { it.key }
+            val selectedRows=listOfNotNull(bounds?.firstTrackId,bounds?.lastTrackId).map{id->
+                requireNotNull(tracks[id]){"Selected track no longer exists"}
+            }
+            val firstRow = minOf(notes.minOf { tracks.getValue(it.trackId) },selectedRows.minOrNull()?:Int.MAX_VALUE)
+            val originTick = minOf(notes.minOf{it.startTick},bounds?.let{minOf(it.tickA,it.tickB)}?:Long.MAX_VALUE)
+            val selectedKeys=listOfNotNull(bounds?.keyA,bounds?.keyB)
+            val originKey=minOf(notes.minOf{it.key},selectedKeys.minOrNull()?:127)
             val entries = notes.map { n ->
                 val release = requireNotNull(project.eventById(n.offTrackId,n.offEventId)).message as MidiMessage.Channel
                 Entry(n.startTick - originTick, n.endTick - originTick, n.key - originKey,
                     tracks.getValue(n.trackId) - firstRow, tracks.getValue(n.offTrackId) - firstRow,
                     n.channel, n.velocity, release.command, release.data2)
             }
-            return MidiClipboard(originTick, originKey, notes.maxOf { it.key }, entries)
+            return MidiClipboard(project.tracks[firstRow].id, originTick, originKey, maxOf(notes.maxOf { it.key },selectedKeys.maxOrNull()?:0), entries,bounds,
+                (selectedRows.maxOrNull()?:firstRow)-firstRow)
         }
     }
 }

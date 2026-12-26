@@ -231,6 +231,7 @@ data class MidiProject(
     fun isDedicatedPedalTrack(id:Long):Boolean=pedalLaneForTrack(id)?.let { owner ->
         owner!=id || id in markedPedalRows || id in authoredRows
     } ?: false
+    internal val editRanges by lazy { ClipEditRanges(clipLayout) }
     private val arrangement by lazy { ClipArrangement(this) }
     private val audible by lazy { arrangement.render() }
     fun clipsForTrack(trackId: Long): List<MidiClip> = arrangement.clipsFor(trackId)

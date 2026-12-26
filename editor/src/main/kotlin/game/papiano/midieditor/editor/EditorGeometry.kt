@@ -3,6 +3,7 @@ package game.papiano.midieditor.editor
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToLong
+import game.papiano.midieditor.midi.MidiClip
 
 /** All editing locations are MIDI ticks, not seconds or screen pixels. */
 internal data class RollGeometry(
@@ -58,15 +59,15 @@ internal val gmInstruments = listOf(
 internal data class RollViewport(
     val left:Double,val span:Double,val top:Double,val pitches:Double
 ){
-    fun clamped(ppq:Int,duration:Long):RollViewport{
+    fun clamped(ppq:Int,duration:Long,minimumLeft:Double=0.0):RollViewport{
         val extent=maxOf(ppq*4096.0,duration.toDouble()+ppq*16.0)
         val time=span.coerceIn((ppq/2.0).coerceAtLeast(1.0),extent)
         val pitch=pitches.coerceIn(8.0,128.0)
-        return RollViewport(left.coerceIn(0.0,(extent-time).coerceAtLeast(0.0)),
+        return RollViewport(left.coerceIn(minimumLeft,(extent-time).coerceAtLeast(minimumLeft)),
             time,top.coerceIn(pitch-1.0,127.0),pitch)
     }
     fun transform(previousX:Double,previousY:Double,currentX:Double,currentY:Double,
-                  zoomX:Double,zoomY:Double,ppq:Int,duration:Long):RollViewport {
+                  zoomX:Double,zoomY:Double,ppq:Int,duration:Long,minimumLeft:Double=0.0):RollViewport {
         val extent=maxOf(ppq*4096.0,duration.toDouble()+ppq*16.0)
         val newSpan=(span/zoomX.coerceIn(.25,4.0)).coerceIn((ppq/2.0).coerceAtLeast(1.0),extent)
         val newPitches=(pitches/zoomY.coerceIn(.25,4.0)).coerceIn(8.0,128.0)
@@ -75,13 +76,44 @@ internal data class RollViewport(
         val tick=left+previousX*span
         val pitch=top-previousY*pitches
         return RollViewport(tick-currentX*newSpan,newSpan,pitch+currentY*newPitches,newPitches)
-            .clamped(ppq,duration)
+            .clamped(ppq,duration,minimumLeft)
     }
     val startTick:Long get()=kotlin.math.floor(left).toLong().coerceAtLeast(0)
     val endTick:Long get()=kotlin.math.ceil(left+span).toLong().coerceAtLeast(startTick)
     val lowKey:Int get()=(kotlin.math.floor(top-pitches).toInt()+1).coerceIn(0,127)
     val highKey:Int get()=kotlin.math.ceil(top).toInt().coerceIn(0,127)
 }
+
+/** Project-time viewport projected to the clip's source space. Preserve tick density
+ * and the focal tick's relative pixel location even if the two gutters differ. A short
+ * clip is shown with dim, non-editable margins instead of forcing a whole-clip zoom. */
+internal fun inheritClipViewport(
+    clip:MidiClip,arrangementLeft:Long,arrangementSpan:Long,arrangementWidth:Float,rollWidth:Float,
+    focusProjectTick:Long,vertical:RollViewport,ppq:Int,duration:Long
+):RollViewport {
+    val span=arrangementSpan.coerceAtLeast(1).toDouble()
+    val nextSpan=if(arrangementWidth>0f&&rollWidth>0f)span*rollWidth/arrangementWidth else span
+    val focus=focusProjectTick.coerceIn(clip.startTick,clip.endTick-1).toDouble()
+    val fraction=((focus-arrangementLeft)/span).coerceIn(0.0,1.0)
+    val sourceFocus=focus-clip.offset
+    return boundClipViewport(vertical.copy(left=sourceFocus-fraction*nextSpan,span=nextSpan),
+        clip.sourceAt(clip.startTick)..clip.sourceAt(clip.endTick),clip.offset,ppq,duration)
+}
+internal fun boundClipViewport(v:RollViewport,bounds:LongRange?,offset:Long,ppq:Int,duration:Long):RollViewport {
+    val minimum=if(bounds!=null)-offset.toDouble() else 0.0
+    val base=v.clamped(ppq,maxOf(duration,bounds?.last?:0L),minimum)
+    if(bounds==null)return base
+    // Keep a real editable intersection. Never clamp the span to the clip's duration.
+    val first=bounds.first.toDouble()
+    val last=bounds.last.toDouble()
+    val visibleMin=maxOf(minimum,first-base.span+minOf(1.0,last-first))
+    val visibleMax=maxOf(visibleMin,last-minOf(1.0,last-first))
+    return base.copy(left=base.left.coerceIn(visibleMin,visibleMax))
+}
+internal fun RollViewport.projectStart(offset:Long):Long =
+    kotlin.math.floor(left+offset).toLong().coerceAtLeast(0L)
+internal fun RollViewport.projectEnd(offset:Long):Long =
+    kotlin.math.ceil(left+span+offset).toLong().coerceAtLeast(projectStart(offset)+1L)
 
 /** Never draw sub-pixel grids/labels at very distant zoom. The step remains beat/subdivision aligned. */
 internal fun adaptiveGridStep(ppq:Int,grid:Long,span:Double,width:Float,minSpacing:Float):Long {

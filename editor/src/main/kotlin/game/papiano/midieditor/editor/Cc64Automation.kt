@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import game.papiano.midieditor.midi.*
@@ -49,7 +50,7 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
     editable:Boolean,cursor:()->Long,onSeek:(Long)->Unit,onSelect:(CcPoint?)->Unit,
     onEdit:(CcPoint?,Long,Int,(Boolean,Long)->Unit)->Unit,onViewportChanged:()->Unit,
     timeBounds:LongRange?=null,isPointEditable:(Long)->Boolean={true},
-    timelineOffset:Long=0L,initialValue:((Long)->Int)?=null
+    timelineOffset:Long=0L,initialValue:((Long)->Int)?=null,displayOnly:Boolean=false
 ){
     val den=LocalDensity.current;val direction=LocalLayoutDirection.current
     val safe=WindowInsets.displayCutout.union(WindowInsets.safeGestures)
@@ -68,18 +69,15 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
     val currentDuration by rememberUpdatedState(duration)
     val allowPoint by rememberUpdatedState(isPointEditable)
     val startValueAt by rememberUpdatedState(initialValue)
-    fun bounded(v:RollViewport):RollViewport {
-        val r=timeBounds?:return v
-        val span=v.span.coerceIn(1.0,(r.last-r.first).coerceAtLeast(1).toDouble())
-        return v.copy(span=span,left=v.left.coerceIn(r.first.toDouble(),r.last-span))
-    }
-    LaunchedEffect(index,publication,channel,timeBounds){
+    val minimumLeft=if(timeBounds!=null)-timelineOffset.toDouble() else 0.0
+    fun bounded(v:RollViewport)=boundClipViewport(v,timeBounds,timelineOffset,ppq,duration)
+    LaunchedEffect(index,publication,channel,timeBounds,displayOnly){
 
         snapshotFlow{viewport.value}.conflate().collectLatest{v->
             val next=withContext(Dispatchers.Default){
-                val points=index.query(channel,64,v.startTick,v.endTick).filter{allowPoint(it.trackId) && (timeBounds==null || it.event.tick in timeBounds.first until timeBounds.last)}.map{e->
+                val points=index.query(channel,64,v.startTick,v.endTick).filter{(displayOnly||allowPoint(it.trackId)) && (timeBounds==null || it.event.tick in timeBounds.first until timeBounds.last)}.map{e->
                     val m=e.event.message as MidiMessage.Channel
-                    AutomationPoint(e.event.tick,m.data2,CcPoint(e.trackId,e.event.id,e.event.tick,m.data2))
+                    AutomationPoint(e.event.tick,m.data2,if(displayOnly)null else CcPoint(e.trackId,e.event.id,e.event.tick,m.data2))
                 }
                 val resets=index.query(channel,121,v.startTick,v.endTick).map{AutomationPoint(it.event.tick,index.valueAt(channel,64,it.event.tick),null)}
                 val merged=(points+resets).sortedBy{it.tick}
@@ -96,7 +94,9 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
     }
     fun snap(t:Long)=projectGridSource(t,grid,timelineOffset).let{v->timeBounds?.let{v.coerceIn(it.first,it.last-1)}?:v}
     Box(modifier.background(SurfaceDark).semantics{
-        contentDescription="Sustain Pedal CC64 automation. Tap to add or select a point. Drag a point in time and value. Two fingers zoom; use Editing tools for exact values."
+        contentDescription=if(displayOnly)"Sustain Pedal CC64 automation. Playback view of channel pedal." else "Sustain Pedal CC64 automation. Tap to add or select a point. Drag a point in time and value. Two fingers zoom; use Editing tools for exact values."
+        editorViewport=EditorViewportEvidence(viewport.value.left,viewport.value.span,gutter,ruler,timelineOffset)
+        if(timeBounds!=null)stateDescription="Project ticks ${timeBounds.first+timelineOffset} to ${timeBounds.last+timelineOffset}, end exclusive"
     }.pointerInput(channel,ppq,grid,gutter,ruler,inset,timeBounds,timelineOffset){
         awaitEachGesture{
             val down=awaitFirstDown();val origin=down.position
@@ -105,14 +105,16 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
             val gestureDuration=currentDuration
             val width=(size.width-gutter).coerceAtLeast(1f)
             val h=(size.height-ruler-2*inset).coerceAtLeast(1f)
-            fun tick(x:Float)=(initial.left+(x-gutter)/width*initial.span).roundToLong().coerceAtLeast(0L)
+            fun rawTick(x:Float)=initial.left+(x-gutter)/width*initial.span
+            fun tick(x:Float)=rawTick(x).roundToLong().coerceAtLeast(0L)
+            fun inside(x:Float)=timeBounds?.let{rawTick(x)>=it.first&&rawTick(x)<it.last}?:true
             fun y(v:Int)=ruler+inset+h*(1f-v/127f)
             fun x(t:Long)=gutter+((t-initial.left)/initial.span*width).toFloat()
             fun value(y:Float)=((1f-(y-ruler-inset)/h)*127f).roundToInt().coerceIn(0,127)
             val radius=with(den){22.dp.toPx()}
             val targetTick=tick(origin.x)
             val tolerance=max(targetTick-tick(origin.x-radius),tick(origin.x+radius)-targetTick)
-            val hit=if(origin.y>=ruler && origin.x>=gutter && canEdit){
+            val hit=if(origin.y>=ruler && origin.x>=gutter && canEdit&&inside(origin.x)){
                 val drawn=sample.value?.takeIf{it.revision===authoritative&&it.viewport==initial}?.points
                     ?.asSequence()?.filter{it.real!=null}
                     ?.map{it.real!! to (Offset(x(it.tick),y(it.value))-origin).getDistance()}
@@ -124,7 +126,7 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
                 listOfNotNull(drawn,exact).minByOrNull{it.second}?.first
             }else null
             var last=down;var moved=false;var transformed=false;var pair:List<Offset>?=null
-            var cancelled=false;var gestureSeek=origin.x>=gutter&&origin.y<ruler
+            var cancelled=false;var gestureSeek=origin.x>=gutter&&origin.y<ruler&&inside(origin.x)
             try {
                 while(last.pressed||pair!=null){
                     val event=awaitPointerEvent();val fingers=event.changes.filter{it.pressed}
@@ -136,7 +138,7 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
                             val oldDist=abs(before[1].x-before[0].x)
                             val factor=if(oldDist>=24f)(abs(now[1].x-now[0].x)/oldDist).toDouble().coerceIn(.7,1.45)else 1.0
                             fun fx(px:Float)=((px-gutter)/width).toDouble().coerceIn(0.0,1.0)
-                            viewport.value=bounded(v.transform(fx(p),.5,fx(c),.5,factor,1.0,ppq,gestureDuration))
+                            viewport.value=bounded(v.transform(fx(p),.5,fx(c),.5,factor,1.0,ppq,gestureDuration,minimumLeft))
                         }
                         event.changes.forEach{it.consume()};continue
                     }
@@ -146,11 +148,12 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
                     last=change
                     if((change.position-origin).getDistance()>viewConfiguration.touchSlop)moved=true
                     if(moved&&hit!=null&&canEdit){
-                        val raw=(hit.tick+tick(change.position.x)-tick(origin.x)).coerceAtLeast(0)
-                        draft.value=AutomationDrag(hit,snap(raw),value(change.position.y))
+                        val raw=(hit.tick+(rawTick(change.position.x)-rawTick(origin.x)).roundToLong()).coerceAtLeast(0)
+                        val boundedTick=timeBounds?.let{raw.coerceIn(it.first,it.last-1)}?:raw
+                        draft.value=AutomationDrag(hit,boundedTick,value(change.position.y))
                     }else if(moved&&!gestureSeek&&origin.x>=gutter){
                         val delta=(-((change.position.x-origin.x)/width)*initial.span)
-                        viewport.value=bounded(initial.copy(left=(initial.left+delta).coerceAtLeast(0.0)).clamped(ppq,gestureDuration))
+                        viewport.value=bounded(initial.copy(left=initial.left+delta).clamped(ppq,gestureDuration,minimumLeft))
                     }
                     change.consume()
                 }
@@ -168,12 +171,17 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
                     }
                     when{
                         gestureSeek->seek(snap(tick(last.position.x)))
-                        d!=null&&canEdit->submit(d)
+                        d!=null&&canEdit->{
+                            val originPoint=d.original
+                            val snappedTick=if(originPoint!=null)(originPoint.tick+MidiFrame.snapDelta(d.tick-originPoint.tick,grid)).coerceAtLeast(0)else d.tick
+                            val target=timeBounds?.let{snappedTick.coerceIn(it.first,it.last-1)}?:snappedTick
+                            submit(d.copy(tick=target))
+                        }
                         hit!=null&&!moved->onChoose(hit)
                         // The render sample deliberately trails edits. Hit-testing above used
                         // the authoritative controller index; a valid blank tap must never
                         // disappear just because the asynchronous preview is catching up.
-                        !moved&&canEdit&&origin.x>=gutter&&origin.y>=ruler->{
+                        !moved&&canEdit&&origin.x>=gutter&&origin.y>=ruler&&inside(origin.x)->{
                             submit(AutomationDrag(null,snap(tick(origin.x)),value(origin.y)))
                         }
                     }
@@ -199,7 +207,7 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
                     if(baseline>=previousLabel+label.textSize){drawContext.canvas.nativeCanvas.drawText(level.toString(),safeLeft+4f,baseline,label);previousLabel=baseline}
                 }
             }
-            val marks=arrangementGrid(meters,v.startTick+timelineOffset,v.endTick+timelineOffset,w,with(den){48.dp.toPx()},
+            val marks=arrangementGrid(meters,v.projectStart(timelineOffset),v.projectEnd(timelineOffset),w,with(den){48.dp.toPx()},
                 labelWidth={label.measureText(it.toString())},labelInset=4f,labelGap=8f,labelStart=0f,labelEnd=w)
             for(mark in marks){
                 val px=x(mark.tick-timelineOffset)
@@ -235,6 +243,11 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
                 }
                 if(!inserted&&transient!=null)render(transient.tick,transient.value,null,true)
                 drawLine(color,Offset(lastX,y(prior)),Offset(size.width,y(prior)),strength)
+                if(timeBounds!=null){
+                    val l=x(timeBounds.first).coerceIn(gutter,size.width);val r=x(timeBounds.last).coerceIn(gutter,size.width)
+                    if(l>gutter)drawRect(Color.Black.copy(alpha=.68f),Offset(gutter,ruler),Size(l-gutter,size.height-ruler))
+                    if(r<size.width)drawRect(Color.Black.copy(alpha=.68f),Offset(r,ruler),Size(size.width-r,size.height-ruler))
+                }
             }
         }
         Canvas(Modifier.matchParentSize().graphicsLayer()){

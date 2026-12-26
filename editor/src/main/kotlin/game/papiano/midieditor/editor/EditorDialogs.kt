@@ -164,14 +164,14 @@ internal fun ValueDialog(title:String,initial:Int,min:Int,max:Int,description:St
     }
 }
 @Composable
-internal fun SnapDialog(initial:Int,length:Int,onDismiss:()->Unit,onSave:(Int,Int)->Unit){
-    var div by remember{mutableIntStateOf(initial)};var noteLength by remember{mutableIntStateOf(length)}
-    Modal("Grid & new notes",onDismiss,"Apply",true,{onSave(div,noteLength)}){
+internal fun SnapDialog(initial:Int,length:Int,onDismiss:()->Unit,onSave:(Int,Int,Boolean)->Unit){
+    var div by remember{mutableIntStateOf(initial)};var noteLength by remember{mutableIntStateOf(length)};var lengthTouched by remember{mutableStateOf(false)}
+    Modal("Grid & new notes",onDismiss,"Apply",true,{onSave(div,noteLength,lengthTouched)}){
         Text("Snap grid",color=TextMuted,fontSize=12.sp)
         val opts=listOf(0 to "Free",1 to "¼",2 to "⅛",4 to "1/16",8 to "1/32",16 to "1/64",3 to "⅛ triplet",6 to "1/16 triplet")
         Row(Modifier.horizontalScroll(rememberScrollState())){opts.forEach{(d,label)->Control(label,active=d==div,onClick={div=d})}}
         Text("Default note length",color=TextMuted,fontSize=12.sp)
-        Row(Modifier.horizontalScroll(rememberScrollState())){listOf(1 to "¼",2 to "⅛",4 to "1/16",8 to "1/32").forEach{(d,label)->Control(label,active=d==noteLength,onClick={noteLength=d})}}
+        Row(Modifier.horizontalScroll(rememberScrollState())){listOf(1 to "¼",2 to "⅛",4 to "1/16",8 to "1/32").forEach{(d,label)->Control(label,active=d==noteLength,onClick={noteLength=d;lengthTouched=true})}}
         Text("Live recording always keeps original timing. Snap selected notes explicitly after recording.",fontSize=12.sp,color=TextMuted)
     }
 }
@@ -189,7 +189,7 @@ internal fun RecordVelocityDialog(initialFixed:Boolean,initial:Int,onDismiss:()-
 @Composable
 internal fun NotesDialog(notes:List<MidiNote>,initial:MidiNote?,channel:Int,playhead:Long,defaultVelocity:Int,ppq:Int,onDismiss:()->Unit,
                          onSelect:(MidiNote)->Unit,onSave:(MidiNote?,Int,Long,Long,Int,Int,Boolean)->Unit,onDelete:(MidiNote)->Unit,
-                         onPreview:(Int,Int,Int)->Unit,bounds:LongRange?=null,offset:Long=0L) {
+                         onPreview:(Int,Int,Int)->Unit,bounds:LongRange?=null,offset:Long=0L,defaultDuration:Long=ppq/2L) {
     var chosenId by remember{mutableStateOf(initial?.onEventId)}
     val note=remember(notes,chosenId){chosenId?.let{id->notes.firstOrNull{it.onEventId==id}}}
     val partial=note!=null&&bounds!=null&&(note.startTick<bounds.first||note.endTick>bounds.last)
@@ -199,7 +199,8 @@ internal fun NotesDialog(notes:List<MidiNote>,initial:MidiNote?,channel:Int,play
     val timed=bounds?.let{(it.first+offset)..(it.last+offset)}
     var key by remember(note){mutableStateOf((note?.key?:60).toString())}
     var tick by remember(note){mutableStateOf(((note?.startTick?:playhead)+offset).toString())}
-    var end by remember(note){mutableStateOf(((note?.endTick?:bounds?.let{(playhead+ppq/2).coerceAtMost(it.last)}?:playhead+ppq/2)+offset).toString())}
+    val initialEnd=playhead+defaultDuration.coerceAtLeast(1L).coerceAtMost(Long.MAX_VALUE-playhead)
+    var end by remember(note){mutableStateOf(((note?.endTick?:bounds?.let{initialEnd.coerceAtMost(it.last)}?:initialEnd)+offset).toString())}
     var vel by remember(note){mutableStateOf((note?.velocity?:defaultVelocity).toString())}
     var ch by remember(note){mutableStateOf(((note?.channel?:channel)+1).toString())}
     val k=key.toIntOrNull();val v=vel.toIntOrNull();val c=ch.toIntOrNull()
@@ -310,6 +311,21 @@ internal fun SeekDialog(initial:Long,onDismiss:()->Unit,onSeek:(Long)->Unit) {
     val v=value.toLongOrNull();val valid=v!=null && v>=0
     Modal("Seek to MIDI tick",onDismiss,"Seek",valid,{onSeek(v!!)}) {
         NumberField(value,{value=it},"Tick",Modifier.fillMaxWidth(),!valid)
+    }
+}
+@Composable
+internal fun PastePositionDialog(initialTick:Long,initialKey:Int,initialRow:Int,rowCount:Int,
+    showRow:Boolean,showKey:Boolean,onDismiss:()->Unit,onSet:(Long,Int,Int)->Unit){
+    var tick by remember(initialTick){mutableStateOf(initialTick.coerceAtLeast(0).toString())}
+    var key by remember(initialKey){mutableStateOf(initialKey.toString())}
+    var row by remember(initialRow){mutableStateOf(initialRow.coerceAtLeast(1).toString())}
+    val t=tick.toLongOrNull();val k=key.toIntOrNull();val r=row.toIntOrNull()
+    val valid=t!=null&&t in 0L..0x0fffffffL&&k!=null&&k in 0..127&&r!=null&&r in 1..rowCount
+    Modal("Position copy",onDismiss,"Preview",valid,{onSet(t!!,k!!,r!!)}){
+        Text("Move the preview only. Place confirms the copy.",fontSize=12.sp,color=TextMuted)
+        NumberField(tick,{tick=it},"Project tick",Modifier.fillMaxWidth(),t==null||t !in 0L..0x0fffffffL)
+        if(showKey)NumberField(key,{key=it},"Pitch (0–127)",Modifier.fillMaxWidth(),k==null||k !in 0..127)
+        if(showRow)NumberField(row,{row=it},"Track row (1–$rowCount)",Modifier.fillMaxWidth(),r==null||r !in 1..rowCount)
     }
 }
 /** One selectable source voice can have several sounding ranges on the arrangement. */

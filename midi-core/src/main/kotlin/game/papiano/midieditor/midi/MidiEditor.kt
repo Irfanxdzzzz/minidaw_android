@@ -114,22 +114,23 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         return createClip(trackId,start,minOf(limit,end,0x0fffffffL))
     }
     fun createClip(trackId:Long,startTick:Long,endTick:Long):Long {
-        val t=track(trackId)
-        val pedal=pedalOwner(trackId)
-        require(startTick>=0 && endTick>startTick && endTick<=0x0fffffffL){"Enter a positive MIDI clip range within the supported tick limit"}
-        val row=project.clipLayout.filter{it.trackId==trackId}.ifEmpty{project.clipsForTrack(trackId)}
-        val id=if(row.isEmpty())0L else Math.addExact(row.maxOf{it.id},1L)
-        val span=endTick-startTick
-        val channelTail=project.sustainChannelForTrack(trackId)?.let{ch->
-            project.controlIndex.query(ch,64,0,Long.MAX_VALUE).lastOrNull{!project.isRecordedTake(it.trackId)}?.event?.tick?.let{shiftTick(it,1)}
-        }?:0L
-        val anchor=if(row.isEmpty())startTick else maxOf(startTick,shiftTick(t.summary.endTick,1),channelTail,
-            row.maxOf{it.sourceAt(it.endTick)},row.maxOf{it.sourceStart})
-        require(anchor<=0x0fffffffL-span){"Clip source exceeds MIDI time range"}
-        val window=MidiClip(id,trackId,if(row.isEmpty())0L else anchor,Long.MAX_VALUE,startTick,endTick,startTick-anchor)
-        val clips=(row.map{if(it.sourceEnd>anchor)it.copy(sourceEnd=anchor)else it}+window).map{if(pedal)it.copy(pedalOwner=true)else it}
-        validateClips(clips)
-        transact{p->p.copy(clipLayout=p.clipLayout.filterNot{it.trackId==trackId}+clips.sortedBy{it.startTick})}
+        val plan=project.planNewClip(trackId,startTick,endTick)
+        transact{p->p.copy(clipLayout=p.clipLayout.filterNot{it.trackId==trackId}+plan.row)}
+        return plan.window.id
+    }
+
+    /** Commit private source material and layout together. No user-visible intermediate clip,
+     * independent note endpoints, and exactly one undo including an empty clip's silence. */
+    fun pasteClip(clipboard:MidiClipClipboard,targetTrackId:Long,targetTick:Long):Long {
+        project.validateClipPaste(clipboard,targetTrackId,targetTick)
+        val stage=MidiEditor(project,1)
+        stage.nextEventId=nextEventId
+        val id=stage.createClip(targetTrackId,targetTick,checkedAdd(targetTick,clipboard.durationTicks))
+        if(!clipboard.notes.isEmpty) {
+            val onset=checkedAdd(targetTick,clipboard.notes.originTick-clipboard.originTick)
+            stage.pasteFrame(clipboard.notes,targetTrackId,onset,timeline=true)
+        }
+        transact{stage.project}
         return id
     }
 
@@ -181,14 +182,8 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
             channelEvent(endTick, 0x80, channel, key))
     }
 
-    private fun checkClipRange(trackId:Long,start:Long,end:Long) {
-        require(!project.isDedicatedPedalTrack(trackId)){"Notes cannot be placed on a Sustain Pedal row"}
-        if(project.clipLayout.isEmpty() || project.clipLayout.none{it.trackId==trackId})return
-        require(project.clipsForTrack(trackId).any{ c->
-            start>=maxOf(c.sourceStart,c.sourceAt(c.startTick)) && end<=minOf(c.sourceEnd,c.sourceAt(c.endTick)) &&
-                start<minOf(c.sourceEnd,c.sourceAt(c.endTick))
-        }){"Outside clip range: extend the clip or create another clip"}
-    }
+    private fun checkClipRange(trackId:Long,start:Long,end:Long) =
+        project.requireEditableNoteRange(trackId,start,end)
 
     /** Insert a note; never alters CC64 to simulate its length. */
     fun insertNote(trackId: Long, channel: Int, key: Int, startTick: Long, endTick: Long, velocity: Int): MidiNote {
@@ -444,6 +439,27 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         }
     }
 
+    /** Resize both ends independently; multi-note resize shares one delta and never crosses
+     * the opposite edge. Existing source/off pairing, channels and release velocity survive. */
+    fun transformFrame(ids:Set<Long>,tickDelta:Long,pitchDelta:Int,part:NoteTransform) {
+        if(part==NoteTransform.MOVE) return transformFrame(ids,tickDelta,pitchDelta,false)
+        if(ids.isEmpty() || tickDelta==0L)return
+        val notes=selectedNotes(ids)
+        val lo:Long;val hi:Long
+        if(part==NoteTransform.LEFT) {
+            lo=-notes.minOf{it.startTick}
+            hi=notes.minOf{(it.endTick-it.startTick-1L).coerceAtLeast(0L)}
+        } else {
+            lo=-notes.minOf{(it.endTick-it.startTick-1L).coerceAtLeast(0L)}
+            hi=0x0fffffffL-notes.maxOf{it.endTick}
+        }
+        require(lo<=hi){"No room to resize these notes"}
+        val d=tickDelta.coerceIn(lo,hi)
+        editNotesInternal(notes,verifyPairs=true){n->
+            if(part==NoteTransform.LEFT)n.copy(startTick=n.startTick+d) else n.copy(endTick=n.endTick+d)
+        }
+    }
+
     /** Non-gesture equivalent of dragging note ends: exact duration in MIDI ticks. */
     fun setFrameLength(ids: Set<Long>, duration: Long) {
         require(duration > 0) { "Note length must be at least one tick" }
@@ -537,38 +553,17 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
      */
     fun pasteFrame(clipboard: MidiClipboard, targetTrackId: Long, targetTick: Long,
         targetKey: Int? = null, timeline:Boolean=false): List<MidiNote> {
-        require(targetTick >= 0) { "Invalid paste tick" }
-        val row = project.tracks.indexOfFirst { it.id == targetTrackId }
-        require(row >= 0) { "Unknown paste track" }
-        if (clipboard.isEmpty) return emptyList()
-        val key = targetKey ?: clipboard.originKey
-        require(key in 0..127 && key + (clipboard.maxKey - clipboard.originKey) <= 127) {
-            "Copied pitches do not fit at this destination"
-        }
-        require(row + clipboard.minTrackOffset >= 0 && row + clipboard.maxTrackOffset < project.tracks.size) {
-            "Copied track rows do not fit at this destination"
-        }
-        // Validate all ticks before allocating any note events.
-        clipboard.entries.forEach { checkedAdd(targetTick, it.endOffset) }
-        val existingCount = project.tracks.sumOf { it.events.size.toLong() }
-        require(existingCount + clipboard.size.toLong() * 2 <= MidiCodec.MAX_EVENTS) {
-            "Copied notes exceed the MIDI event limit"
-        }
+        return pasteFrame(project.planPaste(clipboard,targetTrackId,targetTick,targetKey,timeline))
+    }
+
+    /** Commit only a plan made against this immutable snapshot. Cancel just discards the plan. */
+    fun pasteFrame(plan:MidiPastePlan):List<MidiNote> {
+        require(plan.snapshot === project){"Project changed; choose a paste position again"}
+        if(plan.notes.isEmpty())return emptyList()
         val additions = HashMap<Long, MutableList<MidiEvent>>()
-        val copies = clipboard.entries.map { e ->
-            val destStart = checkedAdd(targetTick, e.startOffset)
-            val destEnd = checkedAdd(targetTick, e.endOffset)
-            val pitch = key + e.pitchOffset
-            val onTrack = project.tracks[row + e.onTrackOffset].id
-            val offTrack = project.tracks[row + e.offTrackOffset].id
-            // A frame may span rows with entirely different private source offsets.
-            val clip = if(timeline && project.clipLayout.any{it.trackId==onTrack})
-                requireNotNull(project.clipsForTrack(onTrack).firstOrNull{
-                    destStart in it.startTick until it.endTick && destEnd<=it.endTick
-                }){"Paste inside a clip, or create/extend one at the destination"} else null
-            val start=clip?.sourceAt(destStart)?:destStart;val end=clip?.sourceAt(destEnd)?:destEnd
-            checkClipRange(onTrack,start,end)
-            require(!project.isDedicatedPedalTrack(offTrack)){"Note releases cannot be pasted on a Sustain Pedal row"}
+        val copies = plan.notes.map { note ->
+            val e=note.entry;val start=note.start;val end=note.end
+            val pitch=note.pitch;val onTrack=note.onTrack;val offTrack=note.offTrack
             val on = channelEvent(start, 0x90, e.channel, pitch, e.velocity)
             val off = channelEvent(end, e.offCommand, e.channel, pitch, e.releaseVelocity)
             additions.getOrPut(onTrack) { mutableListOf() }.add(on)
