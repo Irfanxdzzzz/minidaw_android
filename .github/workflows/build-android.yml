@@ -1,4 +1,4 @@
-# Verify bidirectional timeline drag, note grips, and compact keyboard rail [minidaw-ci].
+# Verify compact New action, shared-channel sustain dialog, and editor regression gates [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:

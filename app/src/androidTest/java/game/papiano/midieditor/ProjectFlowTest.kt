@@ -98,6 +98,70 @@ class ProjectFlowTest {
         assertTrue("No visible ink for '$text' ($bright pixels)",bright>=8)
     }
 
+    @Test fun homeNewIsACompactDarkControlAndCancelDoesNotCreateProject() {
+        awaitHome()
+        val model=compose.runOnIdle{ViewModelProvider(compose.activity)[AppModel::class.java]}
+        // Initialization loads the project list asynchronously independently of busy.
+        // Wait for the disk inventory to be represented, rather than assuming empty.
+        val directory=compose.runOnIdle{java.io.File(compose.activity.filesDir,"projects")}
+        fun inventory()=if(directory.isDirectory)ProjectStore(directory).list().associateBy{it.id} else emptyMap()
+        val diskBefore=inventory()
+        compose.waitUntil(10_000){compose.runOnIdle{
+            !model.busy && model.current==null && model.projects.associateBy{it.id}==diskBefore
+        }}
+        val original=compose.runOnIdle{model.projects.associateBy{it.id}}
+        val new=compose.onNodeWithContentDescription("New project")
+        val title=compose.onNodeWithText("Projects",useUnmergedTree=true)
+        val overflow=compose.onNodeWithContentDescription("Project actions")
+        val importAction=compose.onNodeWithText("Import MIDI")
+        compose.onAllNodesWithContentDescription("New project").assertCountEquals(1)
+        new.assertIsDisplayed().assertHasClickAction().assertIsEnabled()
+        title.assertIsDisplayed()
+        overflow.assertIsDisplayed().assertHasClickAction()
+        importAction.assertIsDisplayed().assertHasClickAction()
+        val hit=new.fetchSemanticsNode().boundsInRoot
+        val px48=with(compose.density){48.dp.toPx()}
+        assertTrue("New target must be at least 48dp: $hit",hit.width>=px48-1 && hit.height>=px48-1)
+        assertTrue("New collides with title or overflow: $hit",
+            title.fetchSemanticsNode().boundsInRoot.right<=hit.left+1 &&
+                hit.right<=overflow.fetchSemanticsNode().boundsInRoot.left+1)
+        assertTrue("New must not obstruct the Import action",
+            hit.bottom<=importAction.fetchSemanticsNode().boundsInRoot.top)
+        val pm=new.captureToImage().toPixelMap()
+        var dark=0;var bright=0
+        for(y in 0 until pm.height)for(x in 0 until pm.width){
+            val c=pm[x,y]
+            if(c.red<.30f&&c.green<.30f&&c.blue<.30f) dark++
+            if(c.red>.75f&&c.green>.75f&&c.blue>.75f) bright++
+        }
+        val area=pm.width*pm.height
+        assertTrue("New must have dark chrome rather than a white pill: dark=$dark bright=$bright area=$area",
+            dark>area*.55 && bright<area*.28)
+        assertTrue("New must retain visible action ink",bright>=10)
+        new.performTouchInput{click(center)}
+        val dialogTitle=compose.onNodeWithText("New project")
+        dialogTitle.assertIsDisplayed()
+        val field=compose.onNode(hasSetTextAction())
+        field.assertIsDisplayed()
+        compose.onNodeWithText("Cancel").performTouchInput{click(center)}
+        awaitHome()
+        compose.onAllNodes(isDialog()).assertCountEquals(0)
+        compose.runOnIdle{
+            assertEquals(original,model.projects.associateBy{it.id})
+            assertEquals(null,model.current)
+        }
+        assertEquals("Cancel must not write a project file",diskBefore,inventory())
+        // The overflow is still a distinct touch target next to New.
+        overflow.performTouchInput{click(center)}
+        compose.onNodeWithText("Use included SoundFont").assertIsDisplayed()
+        android.os.ParcelFileDescriptor.AutoCloseInputStream(
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().uiAutomation
+                .executeShellCommand("input keyevent KEYCODE_BACK")
+        ).use { it.readBytes() }
+        compose.waitUntil(5_000){compose.onAllNodesWithText("Use included SoundFont").fetchSemanticsNodes().isEmpty()}
+        new.assertIsEnabled()
+    }
+
     @Test fun createReopenRenameDeleteFromHome() {
         assertReadableTitle("Projects")
         val first = "Smoke ${System.currentTimeMillis()}"

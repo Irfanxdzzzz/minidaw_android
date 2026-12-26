@@ -195,6 +195,32 @@ class EditorScreenSmoke {
         val seed=MidiEditor(MidiProject.blank("CC64"))
         seed.addTrack("Left hand",0)
         var state=seed.project
+        var phase="enter editor"
+        fun mark(step:String){phase=step;android.util.Log.i("MiniDawInlinePedal",step)}
+        fun inDialog(label:String)=hasText(label) and hasAnyAncestor(isDialog())
+        fun awaitModal(title:String) {
+            mark("await modal $title")
+            rule.waitUntil(10_000){
+                rule.onAllNodes(inDialog(title)).fetchSemanticsNodes().size==1 &&
+                    rule.runOnIdle{
+                        val focus=android.view.inspector.WindowInspector.getGlobalWindowViews().singleOrNull{it.hasWindowFocus()}
+                        focus!=null && focus!==rule.activity.window.decorView
+                    }
+            }
+            rule.onNode(inDialog(title)).assertIsDisplayed()
+        }
+        fun awaitEditorFocus(){
+            mark("await editor focus and native dialog dismissal")
+            rule.waitUntil(10_000){
+                rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
+                    rule.runOnIdle{
+                        val decor=rule.activity.window.decorView
+                        decor.hasWindowFocus() &&
+                            androidx.core.view.ViewCompat.getRootWindowInsets(decor)
+                                ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime())==false
+                    }
+            }
+        }
         try {
             rule.setContent {
                 MaterialTheme(colorScheme=palette) {
@@ -218,19 +244,43 @@ class EditorScreenSmoke {
                 velocityBounds.right<=pedalBounds.left+1f || pedalBounds.right<=velocityBounds.left+1f)
             // Real tap, not direct SemanticsActions.OnClick: the visible pedal
             // control must win dispatch even with the adjacent velocity grip.
-            fun field()=rule.onNode(hasSetTextAction() and hasText("Tick"))
+            val tickMatcher=hasSetTextAction() and hasText("Tick") and hasAnyAncestor(isDialog())
+            fun field()=rule.onNode(tickMatcher)
+            fun openPedalMenu(){
+                awaitEditorFocus()
+                mark("single physical Sustain grip tap")
+                sustain.assertIsDisplayed().assertHasClickAction().performTouchInput{click(center)}
+                awaitModal("Sustain")
+            }
+            fun choosePedalAction(label:String){
+                mark("select actual Sustain menu action $label")
+                rule.onNode(inDialog(label)).performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+            }
             fun assertPedalCursor(expected:Long){
-                sustain.performTouchInput{click(center)}
-                rule.onNodeWithText("Edit CC64 values").performScrollTo().performClick()
-                rule.waitUntil(10_000){rule.onAllNodes(hasSetTextAction() and hasText("Tick")).fetchSemanticsNodes().isNotEmpty()}
-                field().assertTextContains(expected.toString())
-                rule.onNodeWithText("Cancel").performClick()
+                openPedalMenu()
+                choosePedalAction("Edit CC64 values")
+                awaitModal("Channel 1 • sustain CC64")
+                mark("await loaded CC64 Tick field, expected=$expected")
+                rule.waitUntil(10_000){
+                    rule.onAllNodes(tickMatcher).fetchSemanticsNodes().size==1 &&
+                        rule.onAllNodes(inDialog("Loading controller points…")).fetchSemanticsNodes().isEmpty()
+                }
+                field().assert(SemanticsMatcher.expectValue(
+                    androidx.compose.ui.semantics.SemanticsProperties.EditableText,
+                    androidx.compose.ui.text.AnnotatedString(expected.toString())
+                ))
+                rule.onNode(inDialog("Insert")).assertIsDisplayed().assertIsEnabled()
+                rule.onNode(inDialog("Cancel")).performClick()
+                awaitEditorFocus()
             }
             fun seekExact(tick:Long){
+                awaitEditorFocus()
                 tools("View")
-                rule.onNodeWithText("Seek to tick").performScrollTo().performClick()
+                rule.onNode(inDialog("Seek to tick")).performScrollTo().performClick()
+                rule.waitUntil(10_000){rule.onAllNodes(tickMatcher).fetchSemanticsNodes().size==1}
                 field().performTextClearance();field().performTextInput(tick.toString())
-                rule.onNodeWithText("Seek").performClick()
+                rule.onNode(inDialog("Seek")).performClick()
+                awaitEditorFocus()
                 rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Editing tools") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
             }
             fun events(project:MidiProject)=project.timeline().mapNotNull{
@@ -240,8 +290,8 @@ class EditorScreenSmoke {
             // Entering on the half-bar body must set the marker, even if the first
             // tap's background context lookup loses the race with the second tap.
             assertPedalCursor(960)
-            sustain.performTouchInput{click(center)}
-            rule.onNodeWithText("Pedal on at cursor").performScrollTo().performClick()
+            openPedalMenu()
+            choosePedalAction("Pedal on at cursor")
             rule.waitUntil(10_000){events(state)==listOf(960L to 127)}
             rule.runOnIdle {
                 assertEquals(0,state.channelStateAt(0)[0].sustain)
@@ -252,6 +302,7 @@ class EditorScreenSmoke {
             // Open velocity too, without closing sustain. Their two independent
             // hit targets must remain in their own visual lanes, rather than
             // expanding one target across the neighboring control.
+            awaitEditorFocus()
             v.performTouchInput{click(center)}
             val openVelocity=rule.onNodeWithContentDescription("Velocity options").assertIsDisplayed()
                 .fetchSemanticsNode().boundsInRoot
@@ -264,8 +315,8 @@ class EditorScreenSmoke {
                 openSustain.bottom<=openVelocity.top+1f && actualSustain.bottom<=actualVelocity.top+1f &&
                     openVelocity.top>=actualVelocity.top-1f)
             seekExact(1440);assertPedalCursor(1440)
-            sustain.performTouchInput{click(center)}
-            rule.onNodeWithText("Pedal off at cursor").performScrollTo().performClick()
+            openPedalMenu()
+            choosePedalAction("Pedal off at cursor")
             val expected=listOf(960L to 127,1440L to 0)
             rule.waitUntil(10_000){events(state)==expected}
             rule.runOnIdle{
@@ -275,6 +326,33 @@ class EditorScreenSmoke {
                 assertEquals(127,wire.channelStateAt(1439)[0].sustain)
                 assertEquals(0,wire.channelStateAt(1440)[0].sustain)
             }
+        }catch(t:Throwable){
+            android.util.Log.e("MiniDawInlinePedal","Failure at $phase",t)
+            runCatching{
+                val windows=rule.runOnIdle{android.view.inspector.WindowInspector.getGlobalWindowViews().map{
+                    "${it.javaClass.simpleName}:focus=${it.hasWindowFocus()},visibility=${it.visibility},size=${it.width}x${it.height}"
+                }}
+                android.util.Log.e("MiniDawInlinePedal","Native windows: $windows")
+                val roots=rule.onAllNodes(isRoot(),useUnmergedTree=true)
+                repeat(roots.fetchSemanticsNodes().size){i->roots[i].printToLog("MiniDawInlinePedal")}
+            }
+            runCatching{
+                if(InstrumentationRegistry.getArguments().getString("minidawEvidence")=="true"){
+                    val image=checkNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
+                    val resolver=InstrumentationRegistry.getInstrumentation().targetContext.contentResolver
+                    val uri=checkNotNull(resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,android.content.ContentValues().apply{
+                        put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,"inline-pedal-smoke-failure.png")
+                        put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"image/png")
+                        put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,"Download/minidaw-ui-evidence/")
+                        put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+                    }))
+                    try{
+                        checkNotNull(resolver.openOutputStream(uri)).use{check(image.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it))}
+                        resolver.update(uri,android.content.ContentValues().apply{put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)},null,null)
+                    }catch(e:Exception){resolver.delete(uri,null,null);throw e}
+                }
+            }
+            throw t
         } finally {engine.close()}
     }
 

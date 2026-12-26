@@ -16,6 +16,7 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -26,6 +27,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -50,8 +56,6 @@ import game.papiano.midieditor.editor.EditorScreen
 import game.papiano.midieditor.editor.DawChrome
 import game.papiano.midieditor.editor.DawGlyph
 import game.papiano.midieditor.editor.DawIcon
-import game.papiano.midieditor.editor.DawAction
-import game.papiano.midieditor.editor.DawActionKind
 import game.papiano.midieditor.editor.DawModal
 import game.papiano.midieditor.editor.DawTextField
 import kotlinx.coroutines.delay
@@ -305,34 +309,46 @@ private fun ProjectHome(
     var homeMenu by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().background(SurfaceBlack)) {
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 62.dp).padding(start = 18.dp, end = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("Projects", fontSize = 24.sp, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f).semantics { heading() })
-            DawAction("New",onClick={dialog=HomeDialog.New},enabled=!busy,
-                kind=DawActionKind.PRIMARY,description="New project",icon=DawGlyph.PLUS)
-            Box {
-                IconButton(
-                    onClick = { homeMenu = true },
-                    enabled = !busy,
-                    modifier = Modifier.size(48.dp).semantics { contentDescription = "Project actions" }
-                ) { MenuDots() }
-                DropdownMenu(expanded=homeMenu,onDismissRequest={homeMenu=false},
-                    shape=DawChrome.ActionShape,containerColor=SurfacePanel,
-                    tonalElevation=0.dp,border=BorderStroke(1.dp,SurfaceLine)) {
-                    DropdownMenuItem(text = {
-                        Column {
-                            Text("SoundFont")
-                            Text(soundFontStatus, style = MaterialTheme.typography.bodySmall,
-                                color = TextMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        }
-                    },leadingIcon={DawIcon(DawGlyph.PIANO)},onClick={
-                        homeMenu=false
-                        onPickSoundFont()
-                    })
-                    DropdownMenuItem(text={Text("Use included SoundFont")},leadingIcon={DawIcon(DawGlyph.DOWNLOAD)},onClick={homeMenu=false;onRestoreSoundFont()})
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(start=18.dp,end=6.dp)){
+            val density=LocalDensity.current
+            val measurer=rememberTextMeasurer()
+            // Measure rendered text rather than guessing a phone width or font scale.
+            // Title and overflow retain room before the optional action label.
+            val titleWidth=measurer.measure(AnnotatedString("Projects"),style=TextStyle(fontSize=24.sp,fontWeight=FontWeight.SemiBold),maxLines=1).size.width
+            val newWidth=measurer.measure(AnnotatedString("New"),style=TextStyle(fontSize=14.sp,fontWeight=FontWeight.SemiBold),maxLines=1).size.width
+            val showNewLabel=with(density){
+                maxWidth.toPx() >= titleWidth + 8.dp.toPx() + 48.dp.toPx() +
+                    maxOf(48.dp.toPx(),18.dp.toPx()+6.dp.toPx()+20.dp.toPx()+newWidth)
+            }
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 62.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Projects", fontSize = 24.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f).padding(end=8.dp).semantics { heading() },
+                    maxLines=1,overflow=TextOverflow.Ellipsis)
+                NewProjectAction(showNewLabel,enabled=!busy,onClick={dialog=HomeDialog.New})
+                Box {
+                    IconButton(
+                        onClick = { homeMenu = true },
+                        enabled = !busy,
+                        modifier = Modifier.size(48.dp).semantics { contentDescription = "Project actions" }
+                    ) { MenuDots() }
+                    DropdownMenu(expanded=homeMenu,onDismissRequest={homeMenu=false},
+                        shape=DawChrome.ActionShape,containerColor=SurfacePanel,
+                        tonalElevation=0.dp,border=BorderStroke(1.dp,SurfaceLine)) {
+                        DropdownMenuItem(text = {
+                            Column {
+                                Text("SoundFont")
+                                Text(soundFontStatus, style = MaterialTheme.typography.bodySmall,
+                                    color = TextMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        },leadingIcon={DawIcon(DawGlyph.PIANO)},onClick={
+                            homeMenu=false
+                            onPickSoundFont()
+                        })
+                        DropdownMenuItem(text={Text("Use included SoundFont")},leadingIcon={DawIcon(DawGlyph.DOWNLOAD)},onClick={homeMenu=false;onRestoreSoundFont()})
+                    }
                 }
             }
         }
@@ -397,6 +413,31 @@ private fun ProjectHome(
             Text("${modal.project.name} will be removed from this device. Exported MIDI files will not be affected.")
         }
         null -> Unit
+    }
+}
+
+/** Compact Home action, distinct from the bright primary button in confirmation
+ * dialogs. The real hit box is at least 48dp even though the surface is smaller. */
+@Composable
+private fun NewProjectAction(showLabel:Boolean,enabled:Boolean,onClick:()->Unit){
+    val ink=if(enabled)White else DawChrome.Disabled
+    Box(Modifier.widthIn(min=48.dp).heightIn(min=48.dp)
+        .clip(DawChrome.ActionShape)
+        .semantics{contentDescription="New project"}
+        .clickable(enabled=enabled,role=Role.Button,onClick=onClick)
+        .padding(vertical=5.dp),contentAlignment=Alignment.Center){
+        Row(Modifier.widthIn(min=36.dp).heightIn(min=36.dp)
+            .clip(DawChrome.ActionShape).background(SurfacePanel)
+            .border(1.dp,SurfaceLine,DawChrome.ActionShape)
+            .padding(horizontal=10.dp,vertical=5.dp),verticalAlignment=Alignment.CenterVertically,
+            horizontalArrangement=Arrangement.Center){
+            DawIcon(DawGlyph.PLUS,Modifier.size(18.dp),ink)
+            if(showLabel){
+                Spacer(Modifier.width(6.dp))
+                Text("New",fontSize=14.sp,fontWeight=FontWeight.SemiBold,color=ink,maxLines=1,
+                    overflow=TextOverflow.Ellipsis)
+            }
+        }
     }
 }
 

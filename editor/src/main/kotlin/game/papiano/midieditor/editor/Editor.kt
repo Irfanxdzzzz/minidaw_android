@@ -1601,10 +1601,22 @@ fun EditorScreen(
         EditorDialog.CC_LIST -> {
             val c=if(automationView)activeClip() else null
             val bounds=c?.let{it.sourceAt(it.startTick)..it.sourceAt(it.endTick)}
-            val points by produceState<List<CcPoint>?>(null,controlIndex,channel,c){value=null;value=withContext(Dispatchers.Default){controlIndex.query(channel,64,bounds?.first?:0,bounds?.let{it.last-1}?:model.durationTicks).filter{!model.isRecordedTake(it.trackId)}.map{entry->
-                val m=entry.event.message as MidiMessage.Channel
-                CcPoint(entry.trackId,entry.event.id,c?.timelineAt(entry.event.tick)?:entry.event.tick,m.data2)
-            }}}
+            // The immutable control index was already resolved at EditorScreen entry.
+            // An empty channel needs no worker request, loading-only dialog or hidden form.
+            // Keep non-empty controller filtering and projection on a worker.
+            val points:List<CcPoint>?=if(!controlIndex.hasController(channel,64))emptyList()else{
+                val loaded by produceState<List<CcPoint>?>(null,controlIndex,channel,c){
+                    value=null
+                    value=withContext(Dispatchers.Default){
+                        controlIndex.query(channel,64,bounds?.first?:0,bounds?.let{it.last-1}?:model.durationTicks)
+                            .filter{!model.isRecordedTake(it.trackId)}.map{entry->
+                                val m=entry.event.message as MidiMessage.Channel
+                                CcPoint(entry.trackId,entry.event.id,c?.timelineAt(entry.event.tick)?:entry.event.tick,m.data2)
+                            }
+                    }
+                }
+                loaded
+            }
             CcDialog(points.orEmpty(),ccSelected?.let{p->p.copy(tick=c?.timelineAt(p.tick)?:p.tick)},
                 c?.let{dialogTick.coerceIn(it.startTick,it.endTick-1)}?:dialogTick,channel,{dialog=null},onSave={p,t,v->
                     if(!recording){
