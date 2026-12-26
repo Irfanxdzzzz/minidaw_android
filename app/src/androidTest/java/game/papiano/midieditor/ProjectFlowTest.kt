@@ -3,6 +3,9 @@ package game.papiano.midieditor
 import android.content.pm.ActivityInfo
 import android.os.Build
 import android.view.WindowManager
+import game.papiano.midieditor.editor.EditorViewportKey
+import game.papiano.midieditor.midi.MidiCodec
+import org.junit.Assert.assertArrayEquals
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.*
@@ -191,11 +194,37 @@ class ProjectFlowTest {
             compose.onRoot().printToLog("MiniDawOpenFailure")
             throw e
         }
-        compose.onNodeWithContentDescription("Piano roll.",substring=true)
-            .performTouchInput { click(Offset(width*.5f,height*.5f)) }
+        val roll=compose.onNodeWithContentDescription("Piano roll.",substring=true)
         val before=compose.runOnIdle{ViewModelProvider(compose.activity)[AppModel::class.java]}
-        compose.waitUntil(10_000){compose.runOnIdle{before.editorSnapshot()?.notes()?.size==1}}
+        val initial=compose.runOnIdle{checkNotNull(before.editorSnapshot())}
+        val clip=initial.clipsForTrack(initial.tracks.first().id).single()
+        assertTrue(initial.notes().isEmpty())
+        val geometry=roll.fetchSemanticsNode().config[EditorViewportKey]
+        val bounds=roll.fetchSemanticsNode().boundsInRoot
+        fun xForProjectTick(tick:Long)=(geometry.gutter+
+            ((tick-geometry.offset-geometry.left)/geometry.span)*(bounds.width-geometry.gutter)).toFloat()
+        val y=geometry.ruler+(bounds.height-geometry.ruler)*.55f
+        val visibleEnd=geometry.left+geometry.span+geometry.offset
+        assertTrue("Expected an inherited viewport wider than the empty clip",visibleEnd>clip.endTick+initial.ppq)
+        val outside=((clip.endTick+visibleEnd)/2).toLong()
+        val middle=clip.startTick+(clip.endTick-clip.startTick)/2
+        for(t in listOf(outside,middle))assertTrue("tick $t is not visible in $geometry",xForProjectTick(t)>geometry.gutter && xForProjectTick(t)<bounds.width)
+        roll.performTouchInput{click(Offset(xForProjectTick(outside),y))}
+        compose.waitForIdle()
+        assertEquals(initial,compose.runOnIdle{before.editorSnapshot()})
+        roll.performTouchInput{click(Offset(xForProjectTick(middle),y))}
+        try{
+            compose.waitUntil(10_000){compose.runOnIdle{before.editorSnapshot()?.notes()?.size==1}}
+        }catch(t:Throwable){
+            compose.onRoot().printToLog("MiniDawRecreateInsert")
+            throw AssertionError("Expected one physical note at project tick $middle, viewport=$geometry, clip=$clip",t)
+        }
         val expected=compose.runOnIdle{checkNotNull(before.editorSnapshot())}
+        val newNote=expected.notes().single()
+        assertEquals(clip.sourceAt(middle),newNote.startTick)
+        assertEquals(initial.ppq/2L,newNote.endTick-newNote.startTick)
+        assertEquals(clip.trackId,newNote.trackId)
+        val expectedMidi=MidiCodec.write(expected)
         // Exercise flush/ON_STOP, Activity teardown and new Compose host. No claim
         // of crash-kill durability for an edit still queued in the old composition.
         compose.activityRule.scenario.recreate()
@@ -204,6 +233,7 @@ class ProjectFlowTest {
             val actual=checkNotNull(ViewModelProvider(compose.activity)[AppModel::class.java].editorSnapshot())
             assertEquals(expected.notes(),actual.notes())
             assertEquals(expected.clipLayout,actual.clipLayout)
+            assertArrayEquals(expectedMidi,MidiCodec.write(actual))
         }
         compose.onNodeWithContentDescription("Back to projects").performClick()
         awaitHome()

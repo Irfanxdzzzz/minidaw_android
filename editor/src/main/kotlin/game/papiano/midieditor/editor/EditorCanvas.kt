@@ -84,8 +84,10 @@ internal data class DragDraft(val group:DragGroup,val dt:Long,val dk:Int){
 internal data class GhostNote(val start:Long,val end:Long,val pitch:Int,val row:Int)
 internal data class PasteVisual(val trackId:Long,val tick:Long,val key:Int,val notes:List<GhostNote>,
                                 val duration:Long,val clip:Boolean,val valid:Boolean?,val frame:Boolean=false,val pitchSpan:Int=0,val rowSpan:Int=0)
-internal data class EditorViewportEvidence(val left:Double,val span:Double,val gutter:Float=0f,val ruler:Float=0f,val offset:Long=0L)
-internal val EditorViewportKey=SemanticsPropertyKey<EditorViewportEvidence>("Timeline viewport")
+/** Read-only geometry reported by the actual rendered pane. Module hosts can use this
+ * semantics value to aim physical interactions without assuming a zoom level or inset. */
+data class EditorViewportEvidence(val left:Double,val span:Double,val gutter:Float=0f,val ruler:Float=0f,val offset:Long=0L)
+val EditorViewportKey=SemanticsPropertyKey<EditorViewportEvidence>("Timeline viewport")
 internal var SemanticsPropertyReceiver.editorViewport by EditorViewportKey
 internal fun DrawScope.resizeBrackets(rect:Rect,ink:Color=Color.White){
     val stroke=1.5.dp.toPx();val arm=5.dp.toPx();val half=max(5.dp.toPx(),min(rect.height*.5f,12.dp.toPx()))
@@ -243,6 +245,9 @@ internal fun PianoRollCanvas(
     val ruler=safeTop+max(with(den){25.dp.toPx()},labelSize*1.45f+with(den){6.dp.toPx()})
     val labelPaint=remember(den){Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply{textSize=labelSize}}
     val bodyPaint=remember{Paint()}
+    // The reusable grid/body paint must retain Android's hairline stroke. Mutating
+    // its width for note selection changes every subsequent pitch and beat line.
+    val selectedOutlinePaint=remember{Paint().apply{color=android.graphics.Color.WHITE;style=Paint.Style.STROKE;strokeWidth=1.5f}}
     val budget=remember{mutableIntStateOf(480)}
     val ghostBudget=remember{derivedStateOf{(budget.intValue/3).coerceAtLeast(80)}}
     val ghostBudgetState=remember{mutableIntStateOf(160)}
@@ -635,10 +640,7 @@ internal fun PianoRollCanvas(
                     val chosen=n.onEventId in selected
                     bodyPaint.setColorAlpha(if(other)0xFFAAAAAA.toInt()else rgb,if(other)48 else if(chosen)255 else 145+n.velocity*110/127)
                     native.drawRect(r.left,r.top,r.right,r.bottom,bodyPaint)
-                    if(chosen&&!other){
-                        bodyPaint.color=android.graphics.Color.WHITE;bodyPaint.style=Paint.Style.STROKE;bodyPaint.strokeWidth=1.5f
-                        native.drawRect(r.left,r.top,r.right,r.bottom,bodyPaint);bodyPaint.style=Paint.Style.FILL
-                    }
+                    if(chosen&&!other)native.drawRect(r.left,r.top,r.right,r.bottom,selectedOutlinePaint)
                     if(!other&&notes.size<200&&r.width>with(den){32.dp.toPx()}&&r.height>labelSize+3f){
                         labelPaint.color=android.graphics.Color.BLACK
                         native.drawText(midiKeyName(n.key),r.left+3,r.top+r.height*.77f,labelPaint)

@@ -324,38 +324,74 @@ class EditorProductionInteractionTest {
 
     @Test fun movingMarkedAreaMovesItsEmptySpaceAndBothNotesAsOneUndo() {
         enter(duration = 240L, secondNote = true)
-        val original = changed.get().notes().sortedBy { it.startTick }
+        val originalProject=changed.get()
+        val original = originalProject.notes().sortedBy { it.startTick }
         val before = waitForInk()
         val pad = 7f * pxPerDp
         val a = Offset(before.left - pad, before.top - pad)
         val b = Offset(before.right + pad, before.bottom + pad)
         val center = before.middle // no note lives between the two pitches
-        fun centerRed(): Float = roll.captureToImage().toPixelMap()[center.x.toInt(), center.y.toInt()].red
-        val originalGrid = centerRed()
+        val delta = b.x - a.x + pad * 4
+        // Sample a patch of the actual empty space: preserve the original center pixel
+        // (which may sit on an antialiased key/beat line), plus eight nearby points.
+        // A moved marquee must disappear at its source AND appear at its destination.
+        val probes=listOf(-3f,0f,3f).flatMap{dx->listOf(-3f,0f,3f).map{dy->center+Offset(dx*pxPerDp,dy*pxPerDp)}}
+        val destinations=probes.map{it+Offset(delta,0f)}
+        fun sample(pixels:androidx.compose.ui.graphics.PixelMap,points:List<Offset>)=points.map{p->pixels[p.x.toInt(),p.y.toInt()].red}
+        val baseline=roll.captureToImage().toPixelMap()
+        val originalGrid=baseline[center.x.toInt(),center.y.toInt()].red
+        val originalSource=sample(baseline,probes)
+        val originalDestination=sample(baseline,destinations)
+        fun flat(v:Float)=kotlin.math.abs(v-21f/255f)<.001f||kotlin.math.abs(v-9f/255f)<.001f
+        assertTrue("fixture must contain actual flat source-grid pixels",originalSource.count(::flat)>=3)
+        assertTrue("fixture must contain actual flat destination-grid pixels",originalDestination.count(::flat)>=3)
+        fun tolerance(base:Float)=if(flat(base))2f/255f else .018f
         visualEvidence("frame-before")
         roll.performTouchInput {
             down(a); advanceEventTime(750); moveTo(b); up()
         }
         rule.waitUntil(10_000) { rule.onAllNodesWithContentDescription("Copy").fetchSemanticsNodes().isNotEmpty() }
+        try{
+            rule.waitUntil(5_000) {
+                val pixels=roll.captureToImage().toPixelMap()
+                sample(pixels,probes).zip(originalSource).all{(selected,base)->selected-base>.05f}
+            }
+            val selectedPixels=roll.captureToImage().toPixelMap()
+            sample(selectedPixels,destinations).zip(originalDestination).forEachIndexed{i,(actual,base)->
+                assertEquals("unselected destination sample $i",base,actual,tolerance(base))
+            }
+            visualEvidence("frame-selected-original")
+        }catch(e:Throwable){runCatching{visualEvidence("frame-selection-failure")};throw e}
         val dragStart = Offset(center.x, b.y - 1.5f * pad)
-        val delta = b.x - a.x + pad * 4
         roll.performTouchInput { down(dragStart); moveBy(Offset(delta * .5f, 0f)); moveBy(Offset(delta * .5f, 0f)) }
         try {
             rule.waitUntil(5_000) { ink()?.let { it.left > before.right } == true }
-            assertEquals("old gray selection fill must move too", originalGrid, centerRed(), .018f)
+            val pixels=roll.captureToImage().toPixelMap()
             visualEvidence("frame-during-drag")
-        } finally { roll.performTouchInput { up() } }
+            assertSame("Dragging is a preview until the finger is released",originalProject,changed.get())
+            assertEquals("old gray selection fill must move too",originalGrid,pixels[center.x.toInt(),center.y.toInt()].red,.018f)
+            sample(pixels,probes).zip(originalSource).forEachIndexed{i,(actual,base)->
+                assertEquals("old marquee sample $i must return to its original grid value",base,actual,tolerance(base))
+            }
+            sample(pixels,destinations).zip(originalDestination).forEachIndexed{i,(actual,base)->
+                assertTrue("translated empty selection sample $i has no marquee tint: $actual vs $base",actual-base>.05f)
+            }
+        } catch(e:Throwable){runCatching{visualEvidence("frame-during-drag-failure")};throw e}
+        finally { roll.performTouchInput { up() } }
         rule.waitUntil(10_000) { changed.get().notes().all { it.startTick > original.last().startTick } }
         val moved = changed.get().notes().sortedBy { it.startTick }
         assertEquals(2, moved.size)
         val offset = moved.first().startTick - original.first().startTick
         for ((n, m) in original.zip(moved)) {
             assertEquals(n.startTick + offset, m.startTick); assertEquals(n.endTick + offset, m.endTick)
-            assertEquals(n.onEventId, m.onEventId); assertEquals(n.key, m.key); assertEquals(n.velocity, m.velocity)
+            assertEquals(n.onEventId, m.onEventId);assertEquals(n.offEventId,m.offEventId);assertEquals(n.channel,m.channel)
+            assertEquals(n.key, m.key); assertEquals(n.velocity, m.velocity)
         }
+        assertEquals("no duplicate MIDI events after moving a marked frame",2 to 2,rawNoteCounts(MidiCodec.write(changed.get())))
         desc("Project menu").performClick()
         rule.onNodeWithText("Undo").performScrollTo().performClick()
         rule.waitUntil(10_000) { changed.get().notes().sortedBy { it.startTick } == original }
+        assertEquals(2 to 2,rawNoteCounts(MidiCodec.write(changed.get())))
     }
 
 

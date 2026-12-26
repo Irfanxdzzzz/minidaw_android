@@ -116,7 +116,9 @@ try:
     node('Back to projects')   # direct insertion must leave us on the arrangement
     l, t, r, b = bounds('MIDI arrangement.', prefix=True)
     _, y = node('Track 1:', prefix=True)
-    x = l + (r-l)*5//16  # middle of bar 3, not its resize handles
+    arrangement_width = r-l
+    clip_midpoint_offset = arrangement_width*5//16
+    x = l + clip_midpoint_offset  # middle of bar 3, not its resize handles
     evidence('performance-apk-direct-grid-clip')
     # Choose the clip physically. Edit appears only over a real clip, not empty grid.
     # Connected suites separately inject true double-taps with a single timed gesture.
@@ -144,7 +146,17 @@ try:
     # After all original performance samples, make the saved project identifiable by a
     # real piano-roll note in bar 3; the independent file oracle rejects an empty/default MIDI.
     pl,pt,pr,pb=bounds('Piano roll.',prefix=True)
-    command('shell','input','tap',str((pl+pr)//2),str((pt+pb)//2))
+    # Before opening the clip we measured the actual eight-bar ruler. The roll
+    # inherits its pixels/tick, but not its left rail. This project's viewport
+    # starts at project tick zero; bar 3 occupies [1/4,3/8) of the measured width.
+    _,_,gutter_right,_=bounds('Velocity options')
+    x_start=gutter_right+arrangement_width/4
+    x_end=gutter_right+arrangement_width*3/8
+    insert_x=gutter_right+clip_midpoint_offset
+    assert pl<gutter_right<x_start<insert_x<x_end<pr, (pl,pr,gutter_right,x_start,insert_x,x_end)
+    print(f'Physical one-note touch: roll {pl}..{pr}, measured bar 3 {x_start:.1f}..{x_end:.1f}, tap {insert_x}')
+    command('shell','input','tap',str(insert_x),str((pt+pb)//2))
+    evidence('performance-apk-bar3-note-tap')
     tap('Back to arrangement')
     node('Back to projects')
     tap('Back to projects')

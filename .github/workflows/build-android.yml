@@ -1,4 +1,4 @@
-# Verify arrangement bindings and gesture coverage [minidaw-ci].
+# Verify inherited clip hit targets and independent selection ink [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:
