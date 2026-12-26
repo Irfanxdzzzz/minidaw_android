@@ -1442,6 +1442,10 @@ class EditorProductionInteractionTest {
             awaitDesc("Paste");desc("Paste").performClick()
             awaitDesc("Confirm paste")
             rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
+            rule.onNodeWithText("notes copied",substring=true).assertDoesNotExist()
+            desc("Cancel paste").assertIsDisplayed()
+            desc("Set paste position").assertIsDisplayed()
+            desc("Confirm paste").assertIsDisplayed()
             assertEquals(original,changed.get())
         }
         stage()
@@ -1450,12 +1454,14 @@ class EditorProductionInteractionTest {
         rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
         assertEquals(original,changed.get())
         visualEvidence("movable-ghost-before-confirm")
-        desc("Cancel paste").performClick()
+        desc("Cancel paste").performTouchInput{click(center)}
+        desc("Confirm paste").assertDoesNotExist()
         assertEquals(original,changed.get())
         stage()
         roll.performTouchInput{down(Offset(x,body.middle.y));moveBy(Offset(distance,0f));up()}
         rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
-        desc("Confirm paste").performClick()
+        visualEvidence("movable-ghost-visible-confirm-controls")
+        desc("Confirm paste").performTouchInput{click(center)}
         rule.waitUntil(10_000){changed.get().notes().size==2}
         val copied=changed.get().notes().maxBy{it.startTick}
         val source=original.notes().single()
@@ -1466,6 +1472,113 @@ class EditorProductionInteractionTest {
         desc("Project menu").performClick();rule.onNodeWithText("Undo").performScrollTo().performClick()
         rule.waitUntil(10_000){changed.get().notes()==original.notes()}
         assertEquals(1 to 1,rawNoteCounts(MidiCodec.write(changed.get())))
+    }
+
+    @Test fun recordedNotesOnlyTakeLeavesImportedBackingPedalEditableAndOwnedByBacking(){
+        // Read actual Type-1 bytes first, not a fabricated CC lane. The imported
+        // track contains both notes and raw half-pedal/release messages.
+        val seed=MidiEditor(MidiProject.blank("Imported backing pedal"))
+        val seedId=seed.project.tracks.first().id
+        seed.createClip(seedId,0,7680);seed.insertNote(seedId,0,60,960,1200,77)
+        seed.setControl(seedId,0,480,64,51);seed.setControl(seedId,0,720,64,0)
+        val initial=MidiCodec.read(MidiCodec.write(seed.project))
+        val backing=initial.tracks.single().id
+        assertNull(initial.sustainTrackForChannel(0))
+        assertTrue(initial.controlIndex.hasController(0,64))
+        assertTrue("Load test SoundFont: ${engine.lastError}",engine.loadDefaultSoundFont())
+        assertTrue("Start emulator audio: ${engine.lastError}",engine.start())
+        enter(initialFixture=initial)
+        val ruler=desc("Timeline ruler. Tap or drag to seek.")
+        ruler.performTouchInput{click(Offset(width*1920f/15360f+1f,height-2f))}
+        rule.waitUntil(10_000){ruler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]=="Grid tick 1920"}
+        desc("Live record MIDI").performClick()
+        rule.onNodeWithText("Channel 1 ·",substring=true).performScrollTo().performClick()
+        rule.mainClock.autoAdvance=false
+        try{
+            rule.onNodeWithText("Start recording").performTouchInput{click(center)}
+            rule.waitUntil(15_000){rule.mainClock.advanceTimeByFrame();rule.onAllNodesWithContentDescription("Stop live recording").fetchSemanticsNodes().isNotEmpty()}
+            desc("Live piano keyboard.").performTouchInput{down(Offset(width*.55f,height*.88f))}
+            android.os.SystemClock.sleep(220)
+            rule.mainClock.advanceTimeByFrame()
+            desc("Live piano keyboard.").performTouchInput{up()}
+            // Leave room for a subsequent ordinary backing hold inside this take's view.
+            android.os.SystemClock.sleep(1300)
+            rule.mainClock.advanceTimeByFrame()
+            desc("Stop live recording").performTouchInput{click(center)}
+            rule.waitUntil(15_000){rule.mainClock.advanceTimeByFrame();changed.get().tracks.size==2&&changed.get().notes().size==2&&rule.onAllNodesWithContentDescription("Live record MIDI").fetchSemanticsNodes().isNotEmpty()}
+        }finally{rule.mainClock.autoAdvance=true}
+        val recorded=changed.get()
+        val take=recorded.tracks.single{recorded.isRecordedTake(it.id)}
+        val note=recorded.notes().single{it.trackId==take.id}
+        val clip=recorded.clipsForTrack(take.id).single()
+        assertFalse("Actual note-only recording must not own CC64",recorded.hasRecordedPedal(0))
+        assertEquals(initial.tracks.single(),recorded.tracks.single{it.id==backing})
+        // Put the real take before its backing track. The old shared-channel
+        // writer selected the earlier take if its note was at the requested tick.
+        desc("Track 2: ${take.name}").performClick()
+        awaitDesc("More");desc("More").performClick()
+        rule.onNodeWithText("Track properties").performScrollTo().performClick()
+        desc("Move track earlier").performClick()
+        rule.waitUntil(10_000){changed.get().tracks.first().id==take.id}
+        rule.onNodeWithText("Cancel").performClick()
+        awaitDesc("Existing Sustain CC64 on channel 1")
+        desc("Existing Sustain CC64 on channel 1").performTouchInput{click(center)}
+        awaitDesc("Sustain Pedal CC64 automation.")
+        val graph=desc("Sustain Pedal CC64 automation.")
+        assertTrue(graph.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ContentDescription].any{it.contains("Tap to add or select a point")})
+        visualEvidence("note-only-take-editable-backing-cc64")
+        fun points()=changed.get().controlIndex.query(0,64,0,Long.MAX_VALUE)
+        fun values()=points().map{it.event.tick to (it.event.message as MidiMessage.Channel).data2}
+        fun preservedTake(){assertEquals(take,changed.get().tracks.single{it.id==take.id});assertTrue(points().all{it.trackId==backing});assertFalse(changed.get().hasRecordedPedal(0))}
+        val originalPoint=points().first().event.id
+        menuTool("Edit CC64 values")
+        awaitFirstRow("Tick 480 • value 51 • OFF")
+        rule.onNodeWithText("Tick 480 • value 51 • OFF").performScrollTo().performClick()
+        exactField("Value (0–127)").performScrollTo().performTextClearance()
+        exactField("Value (0–127)").performTextInput("80")
+        rule.onNodeWithText("Save event").performClick()
+        rule.waitUntil(10_000){values()==listOf(480L to 80,720L to 0)}
+        assertEquals(originalPoint,points().first().event.id)
+        preservedTake()
+        menuTool("Add pedal point")
+        rule.waitUntil(10_000){rule.onAllNodes(hasSetTextAction() and hasText("Tick")).fetchSemanticsNodes().isNotEmpty()}
+        exactField("Tick").performScrollTo().performTextClearance();exactField("Tick").performTextInput(note.startTick.toString())
+        exactField("Value (0–127)").performScrollTo().performTextClearance();exactField("Value (0–127)").performTextInput("63")
+        rule.onNodeWithText("Insert").performClick()
+        rule.waitUntil(10_000){values()==listOf(480L to 80,720L to 0,note.startTick to 63)}
+        preservedTake()
+        desc("Back to arrangement").performClick()
+        val arrangement=desc("MIDI arrangement.")
+        val av=visible(arrangement);val ab=arrangement.fetchSemanticsNode().boundsInRoot
+        val rowY=desc("Track 1: ${take.name}").fetchSemanticsNode().boundsInRoot.center.y-ab.top
+        arrangement.performTouchInput{doubleClick(Offset(((note.startTick-av.left)/av.span*width).toFloat(),rowY))}
+        awaitDesc("Piano roll.")
+        awaitDesc("Sustain track.")
+        val lane=desc("Sustain track.")
+        assertTrue(lane.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ContentDescription].any{it.contains("Tap a gap")})
+        val holdStart=((note.endTick+239)/120)*120
+        val holdEnd=holdStart+480L
+        assertTrue("Recording fixture needs positive room for a complete CC64 hold: $clip / $note",holdEnd<=clip.endTick)
+        val lv=visible(lane)
+        lane.performTouchInput{click(Offset(lv.gutter+((holdStart-lv.left)/lv.span*(width-lv.gutter)).toFloat(),height*.5f))}
+        val expected=listOf(480L to 80,720L to 0,note.startTick to 63,holdStart to 127,holdEnd to 0)
+        rule.waitUntil(10_000){values()==expected}
+        preservedTake()
+        val result=changed.get()
+        assertEquals(2,result.tracks.size)
+        assertEquals(2 to 2,rawNoteCounts(MidiCodec.write(result)))
+        val wire=MidiCodec.read(MidiCodec.write(result))
+        assertEquals(expected,wire.controlIndex.query(0,64,0,Long.MAX_VALUE).map{it.event.tick to (it.event.message as MidiMessage.Channel).data2})
+        visualEvidence("note-only-take-inline-backing-hold")
+        // Moving this take must not drag the channel's newly authored backing pedal.
+        val moved=MidiEditor(result)
+        moved.moveClip(take.id,clip.id,clip.startTick+3840)
+        val afterMove=MidiCodec.read(MidiCodec.write(moved.project))
+        assertEquals(expected,afterMove.controlIndex.query(0,64,0,Long.MAX_VALUE).map{it.event.tick to (it.event.message as MidiMessage.Channel).data2})
+        moved.deleteTrack(take.id)
+        val afterDelete=MidiCodec.read(MidiCodec.write(moved.project))
+        assertEquals(expected,afterDelete.controlIndex.query(0,64,0,Long.MAX_VALUE).map{it.event.tick to (it.event.message as MidiMessage.Channel).data2})
+        assertEquals(1 to 1,rawNoteCounts(MidiCodec.write(moved.project)))
     }
 
     @Test fun importedMixedCc64OpensActualPedalWithoutCreatingTrack(){

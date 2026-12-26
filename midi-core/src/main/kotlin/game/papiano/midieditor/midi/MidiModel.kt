@@ -44,16 +44,17 @@ data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>
         var pedalMarker = false
         var takeMarker = false
         var channelMask = 0
+        var pedalMask = 0
         var prefix: Int? = null
         for ((i, e) in events.withIndex()) {
             when (val m = e.message) {
                 is MidiMessage.Channel -> {
                     channelMask = channelMask or (1 shl m.channel)
-                    if(m.command!=0xb0 || m.data1!=64)pedalOnly=false
+                    if(m.command==0xb0 && m.data1==64)pedalMask=pedalMask or (1 shl m.channel) else pedalOnly=false
                 }
                 is MidiMessage.Meta -> when(m.type){
                     0x20 -> if(prefix==null)prefix=m.data.singleOrNull()?.takeIf{it in 0..15}
-                    0x04 -> {if(m.data==PEDAL_INSTRUMENT)pedalMarker=true;if(m.data=="Recorded Take".map{it.code})takeMarker=true}
+                    0x04 -> {if(m.data==PEDAL_INSTRUMENT)pedalMarker=true;if(m.data==RECORDED_TAKE_INSTRUMENT)takeMarker=true}
                     else -> Unit
                 }
                 else -> Unit
@@ -65,7 +66,7 @@ data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>
         if (!sorted) ids.sort()
         for (i in 1 until ids.size) require(ids[i] != ids[i - 1]) { "Duplicate MIDI event ID" }
         val channels = if (channelMask != 0) (0 until 16).filter { channelMask and (1 shl it) != 0 } else listOfNotNull(prefix)
-        TrackSummary(ids, ids.firstOrNull() ?: Long.MAX_VALUE, ids.lastOrNull() ?: -1L, end, channels, channelMask != 0,
+        TrackSummary(ids, ids.firstOrNull() ?: Long.MAX_VALUE, ids.lastOrNull() ?: -1L, end, channels, channelMask != 0, pedalMask, takeMarker,
             channels.singleOrNull()?.takeIf{!takeMarker && (pedalMarker || (pedalOnly && channelMask!=0))})
     }
     private val byId by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { events.associateBy { it.id } }
@@ -118,7 +119,8 @@ data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>
     }
 }
 internal val PEDAL_INSTRUMENT=midiText("Sustain Pedal")
-internal data class TrackSummary(val ids: LongArray, val minId: Long, val maxId: Long, val endTick: Long, val channels: List<Int>, val hasChannelEvents: Boolean,val pedalChannel:Int?)
+internal val RECORDED_TAKE_INSTRUMENT=midiText("Recorded Take")
+internal data class TrackSummary(val ids: LongArray, val minId: Long, val maxId: Long, val endTick: Long, val channels: List<Int>, val hasChannelEvents: Boolean,val pedalMask:Int,val recorded:Boolean,val pedalChannel:Int?)
 data class TrackEvent(val trackId: Long, val event: MidiEvent)
 
 data class MidiNote(
@@ -199,10 +201,24 @@ data class MidiProject(
         }
     }
     // Take-local recorded CC64 always remains on the live timeline.
-    private val recordedRows by lazy { tracks.filter{t->t.metaEvents.any{e->
-        val m=e.message as? MidiMessage.Meta;m?.type==0x04 && m.data==midiText("Recorded Take")
-    }}.mapTo(HashSet()){it.id} }
-    fun isRecordedTake(id:Long):Boolean=id in recordedRows
+    fun isRecordedTake(id:Long):Boolean=tracksById[id]?.summary?.recorded==true
+    private val recordedPedals by lazy { tracks.fold(0){mask,t->if(t.summary.recorded)mask or t.summary.pedalMask else mask} }
+    /** Only actual take-owned CC64 can project synthetic boundaries; note-only takes cannot. */
+    fun hasRecordedPedal(channel:Int):Boolean {
+        require(channel in 0..15)
+        return recordedPedals and (1 shl channel)!=0
+    }
+    /** Find an existing raw backing owner. Never turn a recorded note row into a pedal take
+     * merely because its note shares an edit tick or it is first in the arrangement. */
+    fun backingPedalTrackId(preferredTrackId:Long,channel:Int):Long? {
+        require(channel in 0..15)
+        val preferred=tracksById[preferredTrackId]?.takeIf{!it.summary.recorded && channel in it.channelNumbers}
+        val bit=1 shl channel
+        return sustainTrackForChannel(channel)
+            ?: preferred?.takeIf{it.summary.pedalMask and bit!=0}?.id
+            ?: tracks.firstOrNull{!it.summary.recorded && it.summary.pedalMask and bit!=0}?.id
+            ?: preferred?.id ?: tracks.firstOrNull{!it.summary.recorded && channel in it.channelNumbers}?.id
+    }
     private val authoredRows by lazy { clipLayout.mapTo(HashSet()){it.trackId} }
     private val markedPedalRows by lazy { tracks.filter{t->t.metaEvents.any{e->
         val m=e.message as? MidiMessage.Meta;m?.type==0x04 && m.data==PEDAL_INSTRUMENT

@@ -243,7 +243,7 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         val name="Take $number"
         val base=listOf(MidiEvent(0,eventId(),MidiMessage.Meta(3,midiText(name))),
             MidiEvent(0,eventId(),MidiMessage.Meta(0x20,listOf(channel))),
-            MidiEvent(0,eventId(),MidiMessage.Meta(0x04,"Recorded Take".map{it.code})),
+            MidiEvent(0,eventId(),MidiMessage.Meta(0x04,RECORDED_TAKE_INSTRUMENT)),
             MidiEvent(rangeEnd,eventId(),MidiMessage.Meta(0x2f,emptyList())))
         val additions=ArrayList<MidiEvent>(notes.size*2+unique.size)
         unique.forEach{(k,v)->additions.add(channelEvent(k.first,0xb0,channel,k.second,v))}
@@ -654,6 +654,29 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         replaceTrack(t.copy(events = events))
     }
 
+    private fun backingPedalOwner(preferred:Long,channel:Int):Long {
+        track(preferred)
+        require(!project.hasRecordedPedal(channel)){"Recorded pedal stays attached to its take"}
+        val lane=project.sustainTrackForChannel(channel)
+        require(lane==null || project.clipLayout.none{it.trackId==lane}){"Edit the arranged pedal clip instead"}
+        return requireNotNull(project.backingPedalTrackId(preferred,channel)){"Add a backing track for this channel first"}
+    }
+
+    /** Timeline CC64: preserve the imported point's raw row and event ID. An ambiguous
+     * same-tick group is edited through the exact point list, never collapsed on insertion. */
+    fun setBackingPedalPoint(preferredTrackId:Long,channel:Int,tick:Long,value:Int){
+        require(tick in 0..0x0fffffffL && value in 0..127)
+        val owner=backingPedalOwner(preferredTrackId,channel)
+        val found=project.controlIndex.query(channel,64,tick,tick)
+        require(found.size<=1){"Several pedal points occupy this tick; choose an exact point"}
+        val point=found.singleOrNull()
+        if(point!=null)moveControlPoint(point.trackId,point.event.id,tick,value)
+        else {
+            require(project.tracks.sumOf{it.events.size.toLong()}<MidiCodec.MAX_EVENTS){"MIDI event limit reached"}
+            setControl(owner,channel,tick,64,value)
+        }
+    }
+
     /** In a pedal clip the editor uses private source coordinates. Recorded takes use
      * timeline coordinates, so a take at the same numerical tick is not an edit target. */
     fun setClipPedal(trackId:Long,clipId:Long,tick:Long,value:Int){
@@ -699,15 +722,18 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         onValue: Int = 127, offValue: Int = 0) {
         require(channel in 0..15 && startTick >= 0 && endTick > startTick)
         require(onValue in 64..127 && offValue in 0..63)
-        track(trackId)
+        require(endTick<=0x0fffffffL){"Sustain span exceeds MIDI time"}
+        val owner=track(backingPedalOwner(trackId,channel))
         val index = project.controlIndex
         require(index.valueAt(channel, 64, startTick) < 64 &&
             index.query(channel, 64, startTick, endTick).isEmpty() &&
             index.query(channel, 121, startTick, endTick).isEmpty()) {
             "Sustain span overlaps existing pedal points; edit those points instead"
         }
-        commitRecording(emptyList(), listOf(RecordedControl(trackId, channel, startTick, 64, onValue),
-            RecordedControl(trackId, channel, endTick, 64, offValue)))
+        require(project.tracks.sumOf{it.events.size.toLong()}+2<=MidiCodec.MAX_EVENTS){"MIDI event limit reached"}
+        // Both endpoints live on one raw backing row and commit in a single undo step.
+        val pair=listOf(channelEvent(startTick,0xb0,channel,64,onValue),channelEvent(endTick,0xb0,channel,64,offValue))
+        replaceTrack(owner.copy(events=mergeNewNotes(owner.events,pair)))
     }
 
     private fun verifiedHold(hold: SustainHold): SustainHold {
@@ -814,6 +840,12 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
     fun setChannelControl(trackId: Long, channel: Int, tick: Long, controller: Int, value: Int) {
         track(trackId)
         require(channel in 0..15 && tick >= 0 && controller in 0..127 && value in 0..127)
+        // A take is a separate automation owner. An ordinary channel control edit must not
+        // convert its notes into pedal data or rewrite a projected take boundary.
+        if(controller==64 && project.tracks.any{project.isRecordedTake(it.id) && channel in it.channelNumbers}){
+            setBackingPedalPoint(trackId,channel,tick,value)
+            return
+        }
         replaceChannelAtTick(trackId, channel, tick,
             { it.command == 0xb0 && it.data1 == controller },
             listOf(channelEvent(tick, 0xb0, channel, controller, value)))

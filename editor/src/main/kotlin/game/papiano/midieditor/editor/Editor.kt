@@ -548,7 +548,9 @@ fun EditorScreen(
         // Imported mixed note/controller tracks already own their raw CC64 messages.
         // Open the actual channel automation without inventing another SMF track.
         if(model.controlIndex.hasController(ch,64)){
-            val representative=model.tracks.firstOrNull{ch in it.channelNumbers&&model.pedalLaneForTrack(it.id)==null}?:return
+            val backing=model.backingPedalTrackId(track.id,ch)
+            val representative=model.tracks.firstOrNull{it.id==backing}
+                ?:model.tracks.firstOrNull{ch in it.channelNumbers&&model.pedalLaneForTrack(it.id)==null}?:return
             val previous=if(songView)RollViewport(arrangementLeft.toDouble(),arrangementSpan.toDouble(),74.0,24.0)
                 else if(automationView)automationViewport.value else rollViewport.value.copy(left=rollViewport.value.left+(activeClip()?.offset?:0L))
             val span=if(songView&&arrangementGridWidth>0f&&rollGridWidth>0f)previous.span*rollGridWidth/arrangementGridWidth else previous.span
@@ -625,15 +627,11 @@ fun EditorScreen(
         }else if(automationView)changeAutomation(automationViewport.value.transform(.5,.5,.5,.5,factor,1.0,model.ppq,model.geometryEndTicks,activeClip()?.let{-it.offset.toDouble()}?:0.0))
         else changeRoll(rollViewport.value.transform(.5,.5,.5,.5,factor,1.0,model.ppq,model.durationTicks,activeClip()?.let{-it.offset.toDouble()}?:0.0))
     }
-    val mixedHasTake=mixedPedalView&&remember(modelPublication,channel){model.tracks.any{t->model.isRecordedTake(t.id)&&channel in t.channelNumbers}}
-    val protectedInlinePedal=if(!sustainOpen)false else remember(modelPublication,channel){
+    val ownsRecordedPedal=remember(modelPublication,channel){model.hasRecordedPedal(channel)}
+    val mixedHasTake=mixedPedalView&&ownsRecordedPedal
+    val protectedInlinePedal=if(!sustainOpen)false else remember(modelPublication,channel,ownsRecordedPedal){
         val pedal=model.sustainTrackForChannel(channel)
-        (pedal!=null&&model.clipLayout.any{it.trackId==pedal})||model.tracks.any{t->
-            model.isRecordedTake(t.id)&&channel in t.channelNumbers&&t.events.any{e->
-                val m=e.message as? MidiMessage.Channel
-                m?.command==0xb0&&m.channel==channel&&m.data1==64
-            }
-        }
+        (pedal!=null&&model.clipLayout.any{it.trackId==pedal})||ownsRecordedPedal
     }
     LaunchedEffect(songView,automationView,channel,controlIndex){
         if(!songView&&!automationView)sustainOpen=sustainPreference[channel]?:controlIndex.hasController(channel,64)
@@ -801,7 +799,9 @@ fun EditorScreen(
         pastePending=PastePlacement(model,copiedClip,notes,songView,id,tick,mappedKey,visual,
             copiedClip?.durationTicks?:notes?.durationTicks?:0L,originalTick,
             copiedClip?.originTrackId?:notes?.originTrackId?:id,originKey,clipboardSourceIds)
-        contextTarget=null;follow=false
+        // The placement strip owns its own status. A recent "notes copied"
+        // snackbar must not obscure its visible Cancel / Position / Place controls.
+        message="";contextTarget=null;follow=false
     }
     fun beginPasteAtOrigin(){
         val id=if(songView)clipClipboard?.originTrackId?:clipboard.originTrackId else track.id
@@ -864,35 +864,48 @@ fun EditorScreen(
         update(after={ok->if(ok)selection=selection-ids}){checkClipNotes(editor.project,ids,bounds);editor.deleteFrame(ids,timeline=inArrangement)}
         contextTarget=null
     }
+    fun requireRawPedal(project:MidiProject,ch:Int){
+        require(!project.hasRecordedPedal(ch)){"Recorded pedal stays attached to its take"}
+        val pedal=project.sustainTrackForChannel(ch)
+        require(pedal==null||project.clipLayout.none{it.trackId==pedal}){"Edit the arranged sustain clip instead"}
+    }
     fun ccEdit(p:CcPoint?,tick:Long,v:Int,done:(Boolean)->Unit={}){
         val id=track.id;val ch=channel;val pedalClip=if(automationView)activeClip()else null;val bounds=if(pedalClip!=null)clipBounds() else null
         changed({ok->if(ok&&!playing&&channel==ch)engine.controlChange(ch,64,v);done(ok)}){
             require(bounds==null || (tick in bounds.first until bounds.last && (p==null || p.tick in bounds.first until bounds.last))){"Pedal point is outside this clip"}
             require(p==null || !editor.project.isRecordedTake(p.trackId)){"Recorded pedal belongs to its take"}
-            if(mixedHasTake)error("Recorded pedal stays attached to its take")
+            if(pedalClip==null)requireRawPedal(editor.project,ch)
             if(p==null&&pedalClip==null)require(editor.project.controlIndex.query(ch,64,tick,tick).none{editor.project.isRecordedTake(it.trackId)}){"A recorded pedal point already occupies this time"}
             if(p==null && pedalClip!=null)editor.setClipPedal(id,pedalClip.id,tick,v)
-            else if(p==null)editor.setChannelControl(id,ch,tick,64,v)
+            else if(p==null)editor.setBackingPedalPoint(id,ch,tick,v)
             else editor.moveControlPoint(p.trackId,p.id,tick,v)
         }
         ccSelected=null;sustainSelected=null
     }
-    fun deleteCc(p:CcPoint){update{require(!editor.project.isRecordedTake(p.trackId)){"Recorded pedal belongs to its take"};editor.deleteControlPoint(p.trackId,p.id)};ccSelected=null;sustainSelected=null}
+    fun deleteCc(p:CcPoint){
+        val ch=channel;val raw=(if(automationView)activeClip()else null)==null
+        update{
+            if(raw)requireRawPedal(editor.project,ch)
+            require(!editor.project.isRecordedTake(p.trackId)){"Recorded pedal belongs to its take"}
+            editor.deleteControlPoint(p.trackId,p.id)
+        }
+        ccSelected=null;sustainSelected=null
+    }
     fun addSustain(start:Long,end:Long,done:(Boolean)->Unit){
         if(recording||protectedInlinePedal){done(false);return}
         val id=track.id;val ch=channel
-        changed(done){editor.insertSustainSpan(id,ch,start,end)}
+        changed(done){requireRawPedal(editor.project,ch);editor.insertSustainSpan(id,ch,start,end)}
         sustainSelected=null
     }
     fun editSustain(hold:SustainHold,start:Long,end:Long,done:(Boolean)->Unit){
         if(recording||protectedInlinePedal){done(false);return}
-        changed(done){editor.moveSustainHold(hold,start,end)}
+        changed(done){requireRawPedal(editor.project,hold.channel);editor.moveSustainHold(hold,start,end)}
         sustainSelected=null
     }
     fun deleteSustain(){
         if(recording||protectedInlinePedal)return
         val hold=sustainSelected?:return
-        update(after={ok->if(ok)sustainSelected=null}){editor.deleteSustainHold(hold)}
+        update(after={ok->if(ok)sustainSelected=null}){requireRawPedal(editor.project,hold.channel);editor.deleteSustainHold(hold)}
     }
     fun applyLivePedal(owner:InputSource,value:Int,atNs:Long){
         pedalOwners.remove(owner);pedalOwners[owner]=value

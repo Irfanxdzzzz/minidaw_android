@@ -1,4 +1,4 @@
-# Verify explicit Android Paint receiver and the full physical gesture gate [minidaw-ci].
+# Verify mixed backing sustain ownership after live takes [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:
