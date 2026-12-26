@@ -1046,10 +1046,15 @@ fun EditorScreen(
                             onOpenTrack={id->openRoll(id)},onOpenTrackAt={id,tick->openRoll(id,tick)},
                             onSelectNotes={selection=it;selectionFrame=null},onSelectionFrame={selectionFrame=it},
                             onContext={target->
-                                if(!recording&&!transportPending&&!takeCommitPending&&!takeFailure){
+                                if(songView&&dialog==null&&pastePending==null&&!recording&&!transportPending&&!takeCommitPending&&!takeFailure){
                                     if(trackId!=target.trackId)selectTrack(target.trackId)
                                     if(playing)seek(target.tick)else setCursor(target.tick)
                                     selection=target.selection;selectedArrangementClip=target.clip?.let{it.trackId to it.id};contextTarget=EditorContext(target.trackId,target.tick,null,target.targetX,target.targetY,target.clip,target.pasteTick)
+                                }
+                            },
+                            onHydrateClipSelection={clip,ids->
+                                if(songView&&dialog==null&&pastePending==null&&contextTarget?.clip==clip&&selectedTimelineClip()==clip){
+                                    selection=ids;selectionFrame=null
                                 }
                             },
                             onSeek={tick->contextTarget=null;if(!recording)seek(tick)},
@@ -1144,18 +1149,26 @@ fun EditorScreen(
                             if(songView){
                                 val clip=target.clip
                                 if(clip!=null){
-                                    add(MenuAction("Edit",enabled=!recording){openRoll(target.trackId,model.sourceTickForTimeline(target.trackId,target.tick),preserveSelection=true,clip=clip)})
-                                    if(model.pedalLaneForTrack(clip.trackId)==null)add(MenuAction("Copy clip",enabled=!recording){copyTimelineClip(clip)})
+                                    add(MenuAction("Edit",enabled=!recording){
+                                        val current=selectedTimelineClip()
+                                        val latest=contextTarget
+                                        if(current!=null&&latest!=null&&latest.clip==current)openRoll(current.trackId,
+                                            current.sourceAt(latest.tick.coerceIn(current.startTick,current.endTick-1)),
+                                            preserveSelection=true,clip=current)
+                                    })
+                                    if(model.pedalLaneForTrack(clip.trackId)==null)add(MenuAction("Copy clip",enabled=!recording){
+                                        if(contextTarget==target&&selectedTimelineClip()==clip)copyTimelineClip(clip)
+                                    })
                                 }
                                 if(clip==null)
-                                    add(MenuAction("+ New clip",enabled=!recording&&!editBusy){createAt(target.trackId,target.tick,true)})
+                                    add(MenuAction("+ New clip",enabled=!recording&&!editBusy){if(contextTarget==target)createAt(target.trackId,target.tick,true)})
                                 if(clip!=null){
                                     if(target.tick>clip.startTick&&target.tick<clip.endTick)
-                                        add(MenuAction("Split here",enabled=!recording&&!editBusy){editClip(ClipEdit.Split(clip.trackId,clip.id,target.tick))})
-                                    add(MenuAction("Split clip",enabled=!recording&&!editBusy&&clip.endTick-clip.startTick>=2){clipTarget=target;contextTarget=null;dialog=EditorDialog.CLIP_SPLIT})
-                                    add(MenuAction("Resize clip",enabled=!recording&&!editBusy){clipTarget=target;contextTarget=null;dialog=EditorDialog.CLIP_RESIZE})
-                                    add(MenuAction("Delete clip",enabled=!recording&&!editBusy){contextTarget=null;update{editor.deleteClip(clip.trackId,clip.id)}})
-                                    add(MenuAction("Move clip",enabled=!recording&&!editBusy){clipTarget=target;contextTarget=null;dialog=EditorDialog.CLIP_MOVE})
+                                        add(MenuAction("Split here",enabled=!recording&&!editBusy){if(contextTarget==target&&selectedTimelineClip()==clip)editClip(ClipEdit.Split(clip.trackId,clip.id,target.tick))})
+                                    add(MenuAction("Split clip",enabled=!recording&&!editBusy&&clip.endTick-clip.startTick>=2){if(contextTarget==target&&selectedTimelineClip()==clip){clipTarget=target;contextTarget=null;dialog=EditorDialog.CLIP_SPLIT}})
+                                    add(MenuAction("Resize clip",enabled=!recording&&!editBusy){if(contextTarget==target&&selectedTimelineClip()==clip){clipTarget=target;contextTarget=null;dialog=EditorDialog.CLIP_RESIZE}})
+                                    add(MenuAction("Delete clip",enabled=!recording&&!editBusy){if(contextTarget==target&&selectedTimelineClip()==clip){contextTarget=null;update{editor.deleteClip(clip.trackId,clip.id)}}})
+                                    add(MenuAction("Move clip",enabled=!recording&&!editBusy){if(contextTarget==target&&selectedTimelineClip()==clip){clipTarget=target;contextTarget=null;dialog=EditorDialog.CLIP_MOVE}})
                                 }
                                 if(clip!=null && selection.isNotEmpty())add(MenuAction("Notes",enabled=!recording){contextTarget=null;dialog=EditorDialog.TOOLS_MENU})
                                 add(MenuAction("More",enabled=!recording){contextTarget=null;dialog=EditorDialog.TRACK_MENU})

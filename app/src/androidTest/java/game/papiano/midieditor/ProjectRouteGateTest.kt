@@ -23,6 +23,14 @@ class ProjectRouteGateTest {
         var landscape by mutableStateOf(false)
         var keyboardShort by mutableStateOf(false)
         var mounts=0;var disposals=0
+        fun notMounted(phase:String){
+            try{rule.onNodeWithText("Live editor marker").assertDoesNotExist()}
+            catch(t:AssertionError){
+                val f=rule.onAllNodes(SemanticsMatcher.keyIsDefined(RouteFirstFrameKey),useUnmergedTree=true)
+                    .fetchSemanticsNodes().map{it.config[RouteFirstFrameKey]}
+                throw AssertionError("Mounted during $phase; observed first placed frame=$f, mounts=$mounts",t)
+            }
+        }
         rule.setContent{
             val real=LocalConfiguration.current
             val config=Configuration(real).apply{orientation=if(landscape)Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT;screenWidthDp=if(landscape)220 else 110;smallestScreenWidthDp=320}
@@ -35,13 +43,14 @@ class ProjectRouteGateTest {
                 }
             }
         }
-        rule.onNodeWithText("Live editor marker").assertDoesNotExist()
+        notMounted("portrait")
         rule.runOnIdle{horizontal=true} // physical window arrives first, config is still portrait
-        rule.onNodeWithText("Live editor marker").assertDoesNotExist()
-        rule.runOnIdle{horizontal=false;landscape=true} // configuration arrives first
-        rule.onNodeWithText("Live editor marker").assertDoesNotExist()
+        notMounted("landscape measurement / portrait configuration")
+        // Swap both at once: transient previous geometry must not admit the editor.
+        rule.runOnIdle{horizontal=false;landscape=true}
+        notMounted("landscape configuration / portrait measurement")
         rule.runOnIdle{keyboardShort=true} // stale portrait width, now w>h due to the IME
-        rule.onNodeWithText("Live editor marker").assertDoesNotExist()
+        notMounted("IME-shortened portrait width")
         rule.runOnIdle{horizontal=true}
         rule.onNodeWithText("Live editor marker").assertIsDisplayed()
         rule.runOnIdle{horizontal=false;landscape=false}

@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
@@ -402,7 +403,8 @@ internal fun ArrangementScreen(
     accessibleMarker:()->Long={playhead},
     selectedClip:MidiClip?=null,onChooseClip:(MidiClip?)->Unit={},
     pasteVisual:PasteVisual?=null,onPlacePaste:(Long,Long)->Unit={_,_->},
-    onResizeExact:()->Unit={},onSelectionFrame:(MidiSelectionBounds?)->Unit={},editGrid:Long=0L
+    onResizeExact:()->Unit={},onSelectionFrame:(MidiSelectionBounds?)->Unit={},editGrid:Long=0L,
+    onHydrateClipSelection:(MidiClip,Set<Long>)->Unit={_,_->}
 ) {
     // Expensive content projection and exact note index are tied to project revision, not playhead.
     val projection=remember(model.noteIndex,cache){cache.read(model)}
@@ -422,6 +424,7 @@ internal fun ArrangementScreen(
     val placement by rememberUpdatedState(pasteVisual)
     val place by rememberUpdatedState(onPlacePaste)
     val frameChosen by rememberUpdatedState(onSelectionFrame)
+    val hydrateClip by rememberUpdatedState(onHydrateClipSelection)
     var ghostDrag by remember{mutableStateOf<PasteVisual?>(null)}
     var dragClip by remember{mutableStateOf<ClipGesture?>(null)}
     val currentPlayhead by rememberUpdatedState(playheadProvider)
@@ -442,6 +445,11 @@ internal fun ArrangementScreen(
     val currentRecording by rememberUpdatedState(recordingPreview)
 
     val density=LocalDensity.current
+    val contextForDiagnostics=LocalContext.current
+    val traceTaps=remember(contextForDiagnostics){
+        (contextForDiagnostics.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)!=0&&
+            (android.os.Build.FINGERPRINT.contains("generic")||android.os.Build.FINGERPRINT.contains("emulator")||android.os.Build.HARDWARE.contains("ranchu"))
+    }
     val direction=LocalLayoutDirection.current
     val cutout=WindowInsets.displayCutout
     val gestures=WindowInsets.safeGestures
@@ -752,6 +760,7 @@ internal fun ArrangementScreen(
                             .semantics {
                                 contentDescription="MIDI arrangement. Double tap a track to edit. Hold and drag a selection frame."
                                 editorViewport=EditorViewportEvidence(viewport.value.left.toDouble(),viewport.value.visible.toDouble())
+                                selectedClip?.let{stateDescription="Selected clip ticks ${it.startTick} to ${it.endTick}, end exclusive"}
                                 customActions=listOf(
                                     CustomAccessibilityAction("Zoom timeline in"){zoom(-1);true},
                                     CustomAccessibilityAction("Zoom timeline out"){zoom(1);true},
@@ -829,6 +838,7 @@ internal fun ArrangementScreen(
                                         val doubleCandidate=sameTarget && exactClip!=null && lastTap!=null &&
                                             down.uptimeMillis-lastTap.upTime<=viewConfiguration.doubleTapTimeoutMillis &&
                                             (lastTap.position-from).getDistance()<=tapDistance
+                                        if(traceTaps)android.util.Log.d("MiniDawClipTarget","down g=$generation x=${from.x} y=${from.y} tick=$rawTick row=$rowIndex clip=${directClip?.id} range=${directClip?.startTick}..${directClip?.endTick} grip=$selectedPart double=$doubleCandidate")
                                         if(!sameTarget)dismissContext()
                                         previousTap=null
                                         var last=down
@@ -837,7 +847,7 @@ internal fun ArrangementScreen(
                                         var pinching=false
                                         var zoomAccum=1f
 
-                                        fun showContextAt(p:Offset) {
+                                        fun showContextAt(p:Offset,directHint:MidiClip?=null) {
                                             if(input.model!==now.model||isLocked)return
                                             val i=g.rowAt(p.y) ?: return
                                             val id=now.model.tracks[i].id
@@ -851,14 +861,30 @@ internal fun ArrangementScreen(
                                                 context(anchor(firstId,frame.startTick,frame.ids,p).copy(pasteTick=tick))
                                                 return
                                             }
+                                            val marker=lineAt(tick)
+                                            val direct=directHint?.takeIf{it.trackId==id&&tick in it.startTick until it.endTick}
+                                                ?:now.model.clipsForTrack(id).firstOrNull{tick in it.startTick until it.endTick}
+                                            // Exact clip bodies have immutable ownership at UP. Publish the
+                                            // real target synchronously before worker note hydration; otherwise a
+                                            // rapid adjacent tap may leave the previous clip's Edit/Delete visible.
+                                            if(direct!=null){
+                                                fixedFrame=null;if(now.trackId!=id)choose(id);select(emptySet());chooseClip(direct)
+                                                context(anchor(id,marker,emptySet(),p).copy(clip=direct,pasteTick=tick))
+                                                if(traceTaps)android.util.Log.d("MiniDawClipTarget","context g=$generation tick=$tick marker=$marker clip=${direct.id} range=${direct.startTick}..${direct.endTick}")
+                                            }
                                             val tolerance=(3.dp.toPx()/g.scale).roundToLong().coerceAtLeast(1L)
                                             selectScope.launch {
                                                 val (block,ids)=withContext(Dispatchers.Default){
-                                                    val b=now.projection.row(id).blockAt(tick,tolerance)
+                                                    val b=now.projection.row(id).blockAt(tick,if(direct==null)tolerance else 0L)
                                                     b to (b?.noteIds?:emptySet())
                                                 }
                                                 if(input.projection===now.projection && ticket[0]==generation) {
-                                                    fixedFrame=null;if(now.trackId!=id)choose(id);select(ids);chooseClip(block?.clip);context(anchor(id,lineAt(tick),ids,p).copy(clip=block?.clip,pasteTick=tick))
+                                                    if(direct!=null){
+                                                        if(block?.clip==direct&&ids.isNotEmpty())hydrateClip(direct,ids)
+                                                    }else{
+                                                        fixedFrame=null;if(now.trackId!=id)choose(id);select(ids);chooseClip(block?.clip)
+                                                        context(anchor(id,marker,ids,p).copy(clip=block?.clip,pasteTick=tick))
+                                                    }
                                                 }
                                             }
                                         }
@@ -893,7 +919,7 @@ internal fun ArrangementScreen(
                                                     val record=TapRecord(from,now.model.tracks[rowIndex].id,now.projection,lineAt(rawTick),exactClip?.id,last.uptimeMillis)
                                                     previousTap=record
                                                     chooseClip(exactClip)
-                                                    if(selectedPart==null)showContextAt(record.position)
+                                                    if(selectedPart==null)showContextAt(record.position,directClip)
                                                 }
                                             }
                                             return@awaitEachGesture
@@ -1029,7 +1055,7 @@ internal fun ArrangementScreen(
                                                             context(anchor(firstId,start,ids,endPoint))
                                                         }
                                                     }
-                                                } else if(held) showContextAt(from)
+                                                } else if(held) showContextAt(from,directClip)
                                             }
                                         } finally {
                                             liveFrame=null

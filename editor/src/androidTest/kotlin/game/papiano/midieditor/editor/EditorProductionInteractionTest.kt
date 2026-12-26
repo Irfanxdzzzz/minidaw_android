@@ -106,6 +106,15 @@ class EditorProductionInteractionTest {
         val image=checkNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
         saveEvidence(label,image)
     }
+    // Editor fixtures override LocalDensity in the 640dp stage; an Android Dialog
+    // is a separate native window and measures in its actual display density.
+    private fun dialogDensity():Float=rule.runOnIdle{
+        val window=checkNotNull(android.view.inspector.WindowInspector.getGlobalWindowViews().singleOrNull{it.hasWindowFocus()}){"No focused dialog window for touch-target measurement"}
+        window.resources.displayMetrics.density.also{
+            check(it.isFinite()&&it>0f)
+            android.util.Log.i("MiniDawFrame","Actual dialog density=$it nativeFontScale=${window.resources.configuration.fontScale}, syntheticStageDensity=$pxPerDp")
+        }
+    }
     private fun saveEvidence(label:String,image:Bitmap) {
         val resolver = InstrumentationRegistry.getInstrumentation().targetContext.contentResolver
         val uri = checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
@@ -999,10 +1008,12 @@ class EditorProductionInteractionTest {
         val channelCancel=rule.onNodeWithText("Cancel").assertIsDisplayed()
         val createBounds=channelCreate.fetchSemanticsNode().boundsInRoot
         val cancelBounds=channelCancel.fetchSemanticsNode().boundsInRoot
-        assertTrue("Channel footer actions must have real separate 48dp targets: $createBounds / $cancelBounds",
-            createBounds.height>=48*pxPerDp-1f&&cancelBounds.height>=48*pxPerDp-1f&&
-            (cancelBounds.right<=createBounds.left+1f||createBounds.right<=cancelBounds.left+1f))
+        val channelMin=48f*dialogDensity()
         dialogEvidence("channel-chooser-visible-fields-and-footer")
+        assertTrue("Channel footer actions must have separate 48dp targets ($channelMin real px): $createBounds / $cancelBounds",
+            createBounds.height>=channelMin-1f&&cancelBounds.height>=channelMin-1f&&
+            createBounds.width>=channelMin-1f&&cancelBounds.width>=channelMin-1f&&
+            (cancelBounds.right<=createBounds.left+1f||createBounds.right<=cancelBounds.left+1f))
         val search=rule.onNode(hasSetTextAction() and hasText("Find instrument"))
         // The landscape chooser now keeps the search box fixed above its own result list.
         search.assertIsDisplayed().performTextInput("Viola")
@@ -1175,10 +1186,12 @@ class EditorProductionInteractionTest {
         val cancelPreview=rule.onNodeWithText("Cancel").assertIsDisplayed()
         val applyBounds=applyPreview.fetchSemanticsNode().boundsInRoot
         val cancelBounds=cancelPreview.fetchSemanticsNode().boundsInRoot
-        assertTrue("Large-text short dialog footer must fit separate 48dp controls: $applyBounds / $cancelBounds",
-            applyBounds.height>=48*pxPerDp-1f&&cancelBounds.height>=48*pxPerDp-1f&&
-            (cancelBounds.right<=applyBounds.left+1f||applyBounds.right<=cancelBounds.left+1f))
+        val footerMin=48f*dialogDensity()
         dialogEvidence("neutral-slider-physical-preview-large-text")
+        assertTrue("Large-text short dialog footer must fit separate 48dp controls ($footerMin actual px): $applyBounds / $cancelBounds",
+            applyBounds.height>=footerMin-1f&&cancelBounds.height>=footerMin-1f&&
+            applyBounds.width>=footerMin-1f&&cancelBounds.width>=footerMin-1f&&
+            (cancelBounds.right<=applyBounds.left+1f||applyBounds.right<=cancelBounds.left+1f))
         assertSame(original,changed.get())
         cancelPreview.performTouchInput{click(center)}
         rule.waitUntil(5_000){rule.onAllNodesWithText("Channel 1 volume • CC7").fetchSemanticsNodes().isEmpty()}
@@ -1340,19 +1353,39 @@ class EditorProductionInteractionTest {
         val original=seed.project
         enter(initialFixture=original)
         val timeline=desc("MIDI arrangement.")
-        timeline.performTouchInput {
-            val first=Offset(width*1680f/15360f,35f*pxPerDp)
-            val second=Offset(width*2160f/15360f,35f*pxPerDp)
-            click(first);advanceEventTime(50);click(second)
-        }
-        awaitDesc("Edit")
-        timeline.assertIsDisplayed();roll.assertDoesNotExist()
-        assertEquals(original,changed.get())
-        desc("Edit").performClick()
-        awaitDesc("Piano roll.")
+        val view=visible(timeline)
+        val bounds=timeline.fetchSemanticsNode().boundsInRoot
+        val rowY=desc("Track 1: Piano").fetchSemanticsNode().boundsInRoot.center.y-bounds.top
+        val first=Offset(((1680-view.left)/view.span*bounds.width).toFloat(),rowY)
+        val second=Offset(((2160-view.left)/view.span*bounds.width).toFloat(),rowY)
+        assertTrue("Rapid adjacent touches must really hit the current canvas: $first / $second / $bounds",first.x>0&&second.x<bounds.width&&rowY in 0f..bounds.height)
+        android.util.Log.i("MiniDawClipTarget","Adjacent test exact viewport=$view first=$first second=$second bounds=$bounds")
+        visualEvidence("adjacent-clip-before-rapid-taps")
+        timeline.performTouchInput{click(first);advanceEventTime(50);click(second)}
         val c=original.clipsForTrack(id).last()
-        assertEquals("Project ticks ${c.startTick} to ${c.endTick}, end exclusive",
-            roll.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription])
+        try{
+            rule.waitUntil(10_000){
+                rule.onAllNodesWithContentDescription("Edit").fetchSemanticsNodes().isNotEmpty()&&
+                    timeline.fetchSemanticsNode().config.let{configuration->
+                        val key=androidx.compose.ui.semantics.SemanticsProperties.StateDescription
+                        configuration.contains(key)&&configuration[key]=="Selected clip ticks ${c.startTick} to ${c.endTick}, end exclusive"
+                    }
+            }
+            timeline.assertIsDisplayed();roll.assertDoesNotExist()
+            assertEquals(original,changed.get())
+            val marker=desc("Timeline ruler. Tap or drag to seek.").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
+            assertTrue("Context marker must also belong to the second clip: $marker",marker.removePrefix("Grid tick ").toLongOrNull()?.let{it in c.startTick until c.endTick}==true)
+            visualEvidence("adjacent-clip-second-context-before-edit")
+            desc("Edit").performTouchInput{click(center)}
+            awaitDesc("Piano roll.")
+            assertEquals("Project ticks ${c.startTick} to ${c.endTick}, end exclusive",
+                roll.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription])
+            visualEvidence("adjacent-clip-second-editor")
+        }catch(e:Throwable){
+            runCatching{visualEvidence("adjacent-clip-ownership-failure")}
+            runCatching{android.util.Log.e("MiniDawClipTarget",rule.onRoot().printToString(),e)}
+            throw e
+        }
         desc("Back to arrangement").performClick()
         timeline.performTouchInput { doubleClick(Offset(width*.52f,35f*pxPerDp)) }
         rule.waitForIdle()

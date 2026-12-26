@@ -11,6 +11,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.*
@@ -34,7 +36,12 @@ internal fun ProjectRouteSurface(editor:Boolean,inMultiWindow:()->Boolean,onCanc
     var keepCurrent by remember{mutableStateOf(false)}
     var first by remember{mutableStateOf<RouteFirstFrame?>(null)}
     val flexible=inMultiWindow() || (Build.VERSION.SDK_INT>=36 && configuration.smallestScreenWidthDp>=600)
-    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)){
+    var actual by remember{mutableStateOf(IntSize.Zero)}
+    val placed=remember{arrayOfNulls<LayoutCoordinates>(1)}
+    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black).onGloballyPositioned{coordinates->
+        placed[0]=coordinates
+        if(actual!=coordinates.size)actual=coordinates.size
+    }){
         val measured=constraints.maxWidth>0 && constraints.maxHeight>0 && constraints.hasBoundedWidth && constraints.hasBoundedHeight
         // An old portrait body shortened by a keyboard can already look horizontal.
         // Check its width against the new configuration as well, allowing side insets
@@ -42,8 +49,23 @@ internal fun ProjectRouteSurface(editor:Boolean,inMultiWindow:()->Boolean,onCanc
         val expectedWidth=configuration.screenWidthDp
         val widthAgrees=expectedWidth<=0 || kotlin.math.abs(maxWidth.value-expectedWidth)<=maxOf(24f,expectedWidth*.10f)
         val matches=configuration.orientation==requested && widthAgrees && (if(editor)constraints.maxWidth>constraints.maxHeight else constraints.maxHeight>constraints.maxWidth)
-        if(admitted || measured && (matches || flexible || keepCurrent)){
-            SideEffect{if(!admitted)admitted=true}
+        val target=IntSize(constraints.maxWidth,constraints.maxHeight)
+        val eligible=measured && actual==target && (matches || flexible || keepCurrent)
+        val latestEligible by rememberUpdatedState(eligible)
+        // BoxWithConstraints can recompose once with its previous measure during rotation.
+        // Do not permanently latch that intermediate state. Validate the placed coordinates
+        // on successive display frames; any new measurement/config cancels pending admission.
+        LaunchedEffect(eligible,target,actual,configuration.orientation,expectedWidth,flexible,keepCurrent){
+            if(eligible && !admitted){
+                repeat(2){
+                    withFrameNanos { }
+                    val live=placed[0]
+                    if(!latestEligible || live==null || !live.isAttached || live.size!=target)return@LaunchedEffect
+                }
+                admitted=true
+            }
+        }
+        if(admitted){
             Box(Modifier.fillMaxSize().onSizeChanged{size->
                 if(first==null && size.width>0 && size.height>0)first=RouteFirstFrame(size,configuration.orientation,editor)
             }.semantics{first?.let{this[RouteFirstFrameKey]=it}}){content()}

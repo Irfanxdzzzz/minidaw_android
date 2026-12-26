@@ -1,4 +1,4 @@
-# Verify short-window controls with an explicit physical slider tap [minidaw-ci].
+# Verify placed route frames, exact clip ownership and real dialog dimensions [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:
