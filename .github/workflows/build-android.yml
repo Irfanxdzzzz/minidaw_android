@@ -1,4 +1,4 @@
-# Gesture editing and exact MIDI placement audit [minidaw-ci].
+# Verify arrangement bindings and gesture coverage [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:

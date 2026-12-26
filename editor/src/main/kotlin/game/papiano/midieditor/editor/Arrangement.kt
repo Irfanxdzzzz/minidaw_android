@@ -48,6 +48,9 @@ import game.papiano.midieditor.midi.MidiClip
 import game.papiano.midieditor.midi.NewMidiNote
 import game.papiano.midieditor.midi.MidiNote
 import game.papiano.midieditor.midi.MidiProject
+import game.papiano.midieditor.midi.MidiSelectionBounds
+import game.papiano.midieditor.midi.MidiFrame
+import game.papiano.midieditor.midi.NoteTransform
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -806,14 +809,14 @@ internal fun ArrangementScreen(
                                                         dt=((next.position.x-from.x)/g.scale).roundToLong()
                                                         val r=(originRow+g.clampedRow(next.position.y)-rowIndex).coerceIn(0,now.model.tracks.lastIndex)
                                                         target=now.model.tracks[r].id
-                                                        ghostDrag=p.copy(trackId=target,tick=safeAdd(p.tick,maxOf(0L,dt)).let{if(dt<0)(p.tick+dt).coerceAtLeast(0)else it},valid=null)
+                                                        ghostDrag=p.copy(trackId=target,tick=safeAdd(p.tick,maxOf(0L,dt)).let{if(dt<0)(p.tick+dt).coerceAtLeast(0L)else it},valid=null)
                                                     }
                                                     next.consume()
                                                 }
                                                 if(pinched){
                                                     val v=viewport.value;if(v!=initialViewport)viewportChange?.invoke(v.left,v.visible)
                                                 }else if(!cancelled){
-                                                    if(moved)place(target,(p.tick+MidiFrame.snapDelta(dt,editGrid)).coerceAtLeast(0))
+                                                    if(moved)place(target,(p.tick+MidiFrame.snapDelta(dt,editGrid)).coerceAtLeast(0L))
                                                     else place(checkNotNull(rowId),if(editGrid>0)MidiFrame.snapTick(rawTick,editGrid)else rawTick)
                                                 }
                                             }finally{ghostDrag=null;viewportGesture.active=false}
