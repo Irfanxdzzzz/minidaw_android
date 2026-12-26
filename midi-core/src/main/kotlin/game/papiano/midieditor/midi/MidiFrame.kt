@@ -12,7 +12,7 @@ object MidiFrame {
         notes: Iterable<MidiNote>, tickA: Long, tickB: Long,
         keyA: Int = 0, keyB: Int = 127, trackIds: Set<Long>? = null
     ): Set<Long> {
-        require(tickA >= 0 && tickB >= 0 && keyA in 0..127 && keyB in 0..127)
+        require(tickA >= -MAX_TICK && tickB >= -MAX_TICK && keyA in 0..127 && keyB in 0..127)
         val start = minOf(tickA, tickB)
         val end = maxOf(tickA, tickB)
         val lowKey = minOf(keyA, keyB)
@@ -66,7 +66,7 @@ internal fun checkedAdd(a: Long, b: Long): Long {
  */
 data class MidiSelectionBounds(val tickA:Long,val tickB:Long,val keyA:Int?=null,val keyB:Int?=null,
     val firstTrackId:Long?=null,val lastTrackId:Long?=null) {
-    init { require(tickA>=0 && tickB>=0 && listOfNotNull(keyA,keyB).all{it in 0..127}) }
+    init { require(tickA>=-MAX_TICK && tickB>=-MAX_TICK && listOfNotNull(keyA,keyB).all{it in 0..127}) }
 }
 
 class MidiClipboard private constructor(

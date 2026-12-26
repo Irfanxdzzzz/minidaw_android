@@ -35,7 +35,7 @@ class MidiNoteIndex internal constructor(
 
     /** Binary search by onset only: velocity bars attach to starts, not sustained tails. */
     fun nearestOnset(trackId: Long, tick: Long, tolerance: Long): MidiNote? {
-        require(tick >= 0 && tolerance >= 0)
+        require(tick >= -MAX_TICK && tolerance >= 0)
         val list = notesForTrack(trackId)
         var lo = 0; var hi = list.size
         while (lo < hi) {
@@ -116,7 +116,7 @@ class MidiNoteIndex internal constructor(
     }
 
     private fun checkRange(start: Long, end: Long, low: Int, high: Int) {
-        require(start >= 0 && end >= start && low in 0..127 && high in low..127) { "Invalid MIDI viewport" }
+        require(start >= -MAX_TICK && end >= start && low in 0..127 && high in low..127) { "Invalid MIDI viewport" }
     }
 
     /** Per-pitch sorted onsets and a max-release segment tree for long-note overlap. */

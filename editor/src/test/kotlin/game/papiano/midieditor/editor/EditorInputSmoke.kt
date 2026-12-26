@@ -36,12 +36,15 @@ object EditorInputSmoke {
             check(v.highKey-v.lowKey+1<=64){"Extra pitch at ${v.top}/$span"}
         }
         for(k in 0..127){
-            // Grid-side black tips and white rows always line up with the note grid.
-            check(railPitch(k,.25f,.9f)==k&&railPitch(k,.75f,RailBlackStart)==k)
+            // Black keys are on the physical left (including just inside their tip).
+            // At that same row the white face continues to the note grid on the right.
+            check(railPitch(k,.25f,.1f)==k && railPitch(k,.75f,.569f)==k)
             if(isBlack(k)){
-                check(railPitch(k,.25f,.1f)==k+1&&railPitch(k,.75f,.1f)==k-1)
-                check(!isBlack(railPitch(k,.25f,.1f))&&!isBlack(railPitch(k,.75f,.1f)))
-            }else check(railPitch(k,.5f,.1f)==k)
+                for(face in listOf(.571f,.9f)){
+                    check(railPitch(k,.25f,face)==k+1&&railPitch(k,.75f,face)==k-1)
+                    check(!isBlack(railPitch(k,.25f,face))&&!isBlack(railPitch(k,.75f,face)))
+                }
+            }else check(railPitch(k,.5f,.9f)==k)
         }
         // Bounded grid line density at narrow/large screens and extreme overview zoom.
         for(width in listOf(320f,480f,920f))for(span in listOf(240.0,7680.0,100_000.0,20_000_000.0)){

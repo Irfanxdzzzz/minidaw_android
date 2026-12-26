@@ -130,7 +130,7 @@ data class MidiNote(
 ) {
     init {
         require(channel in 0..15 && key in 0..127 && velocity in 1..127)
-        require(startTick >= 0 && endTick >= startTick)
+        require(startTick>=-MAX_TICK && endTick >= startTick)
     }
 }
 
@@ -163,7 +163,8 @@ data class MidiProject(
     val tracks: List<MidiTrack>,
     val headerExtra: List<Int> = emptyList(),
     val clipLayout: List<MidiClip> = emptyList(),
-    val committedTakeId:String?=null
+    val committedTakeId:String?=null,
+    val ownedNotes:List<OwnedMidiNote> = emptyList()
 ) {
     init {
         require(clipLayout.size<=65536){"Too many arrangement clips"}
@@ -194,6 +195,21 @@ data class MidiProject(
                 require(smaller.none { larger.binarySearch(it) >= 0 }) { "Duplicate MIDI event ID" }
             }
             active.add(next)
+        }
+        if(ownedNotes.isNotEmpty()){
+            require(ownedNotes.size.toLong()*2+total<=MidiCodec.MAX_EVENTS){"Project exceeds MIDI event limit"}
+            val oids=HashSet<Long>()
+            val owners=clipLayout.mapTo(HashSet()){it.trackId to it.id}
+            val tids=tracks.mapTo(HashSet()){it.id}
+            require(ownedNotes.sumOf{it.spans.size.toLong()}<=MidiCodec.MAX_EVENTS)
+            for(n in ownedNotes){
+                require(n.note.trackId in tids && n.note.offTrackId in tids && n.spans.all{n.note.trackId to it.clipId in owners})
+                require(n.spans.zipWithNext().all{(a,b)->a.until<=b.from} && n.spans.distinctBy{it.clipId}.size==n.spans.size)
+                for(id in listOf(n.note.onEventId,n.note.offEventId))
+                    require(id>=0 && oids.add(id)){"Duplicate private note ID"}
+            }
+            val lo=oids.min();val hi=oids.max()
+            require(ranges.none{r->r.maxId>=lo && r.minId<=hi && r.ids.any{it in oids}}){"Private note ID collides with source MIDI"}
         }
         if (fallback) {
             val ids = HashSet<Long>()
@@ -248,6 +264,59 @@ data class MidiProject(
         owner!=id || id in markedPedalRows || id in authoredRows
     } ?: false
     internal val editRanges by lazy { ClipEditRanges(clipLayout) }
+    internal val clipsByKey by lazy { clipLayout.associateBy{it.trackId to it.id} }
+    internal val ownedByOn by lazy { ownedNotes.associateBy{it.note.onEventId} }
+    private val ownedByOff by lazy { ownedNotes.associateBy{it.note.offEventId} }
+    private val rollIndexes=java.util.concurrent.ConcurrentHashMap<Pair<Long,Long>,MidiNoteIndex>()
+    fun rollNoteIndex(trackId:Long,clipId:Long):MidiNoteIndex {
+        val row=clipsForTrack(trackId); val c=row.firstOrNull{it.id==clipId}?:return noteIndex
+        if(row.size==1 && ownedNotes.isEmpty() && c.sourceStart==0L && c.sourceEnd==Long.MAX_VALUE)return noteIndex
+        return rollIndexes.computeIfAbsent(trackId to clipId){
+            val raw=if(c.sourceStart<c.sourceEnd)rawNoteIndex.query(trackId,c.sourceStart,c.sourceEnd) else emptyList()
+            val privateNotes=ownedByClip[trackId to clipId].orEmpty().mapNotNull{(o,s)->
+                o.note.takeIf{n->n.startTick<s.until && (n.endTick>s.from || n.startTick==n.endTick && n.startTick>=s.from)}
+            }
+            MidiNoteIndex(if(privateNotes.isEmpty())raw else (raw+privateNotes).sortedWith(compareBy<MidiNote>{it.startTick}.thenBy{it.onEventId}))
+        }
+    }
+    private val ownedByClip by lazy {
+        ownedNotes.flatMap{o->o.spans.map{s->(o.note.trackId to s.clipId) to (o to s)}}.groupBy({it.first},{it.second})
+    }
+    /** Exact source-local slices used to paint/select a single audible arrangement block. */
+    fun isClipOwnedNote(trackId:Long,clipId:Long,noteId:Long):Boolean = ownedByOn[noteId]?.let{o->
+        o.note.trackId==trackId && o.spans.any{it.clipId==clipId}
+    }==true
+    fun visibleClipNotes(trackId:Long,clipId:Long,projectStart:Long=0,projectEnd:Long=MAX_TICK+1):List<MidiNote>{
+        val c=clipsByKey[trackId to clipId]?.takeUnless{it.deleted}?:clipsForTrack(trackId).firstOrNull{it.id==clipId}?:return emptyList()
+        val lo=maxOf(c.startTick,projectStart)-c.offset;val hi=minOf(c.endTick,projectEnd)-c.offset
+        val a=maxOf(c.sourceStart,lo);val b=minOf(c.sourceEnd,hi)
+        fun clip(n:MidiNote,x:Long,y:Long):MidiNote?{
+            val st=maxOf(n.startTick,x);val en=minOf(n.endTick,y)
+            if(st<en || n.startTick==n.endTick && n.startTick in x until y)
+                return if(st==n.startTick && en==n.endTick)n else n.copy(startTick=st,endTick=en)
+            return null
+        }
+        val point=projectStart==projectEnd && projectStart in c.startTick until c.endTick
+        if(point){
+            val t=projectStart-c.offset
+            val raw=if(t in c.sourceStart until c.sourceEnd)rawNoteIndex.query(trackId,t,t) else emptyList()
+            val own=ownedByClip[trackId to clipId].orEmpty().mapNotNull{(o,s)->o.note.takeIf{n->t in s.from until s.until &&
+                (t in n.startTick until n.endTick || n.startTick==t && n.endTick==t)}}
+            return raw+own
+        }
+        val ordinary=if(a<b)rawNoteIndex.query(trackId,a,b).mapNotNull{n->clip(n,a,b)} else emptyList()
+        val own=ownedByClip[trackId to clipId].orEmpty().mapNotNull{(o,s)->clip(o.note,maxOf(lo,s.from),minOf(hi,s.until))}
+        return if(own.isEmpty())ordinary else (ordinary+own).sortedWith(compareBy<MidiNote>{it.startTick}.thenBy{it.onEventId})
+    }
+    fun rollNotes(trackId:Long,clipId:Long):List<MidiNote> = rollNoteIndex(trackId,clipId).notesForTrack(trackId)
+    fun rollBounds(trackId:Long,clipId:Long):LongRange? {
+        val c=clipsForTrack(trackId).firstOrNull{it.id==clipId}?:return null
+        var lo=c.startTick-c.offset;var hi=c.endTick-c.offset
+        for((o,s) in ownedByClip[trackId to clipId].orEmpty()) {
+            lo=minOf(lo,maxOf(s.from,o.note.startTick));hi=maxOf(hi,minOf(s.until,o.note.endTick))
+        }
+        return lo..hi
+    }
     private val arrangement by lazy { ClipArrangement(this) }
     private val audible by lazy { arrangement.render() }
     fun clipsForTrack(trackId: Long): List<MidiClip> = arrangement.clipsFor(trackId)
@@ -257,7 +326,8 @@ data class MidiProject(
     val geometryEndTicks: Long by lazy { maxOf(durationTicks,clipLayout.maxOfOrNull{it.endTick} ?: 0L) }
     fun sourceTickForTimeline(trackId: Long, tick: Long): Long = arrangement.toSource(trackId,tick)
     /** Audible timeline slices. These retain raw event IDs for selection; not new mutable events. */
-    fun visibleParts(n:MidiNote):List<MidiNote> = arrangement.visibleParts(n)
+    fun visibleParts(n:MidiNote):List<MidiNote> = ownedByOn[n.onEventId]?.pieces(clipsByKey)
+        ?.map{n.copy(startTick=it[0],endTick=it[1])} ?: arrangement.visibleParts(n)
     /** Whole-source destructive edits from arrangement must never remove a hidden slice. */
     fun requireWholeTimelineNotes(ids:Set<Long>) {
         for(id in ids) wholeTimelineClip(requireNotNull(noteIndex.byId(id)){"Note no longer exists"})
@@ -266,14 +336,20 @@ data class MidiProject(
      * unarranged track. Materialized splits may be edited only with explicit source intent. */
     internal fun wholeTimelineClip(note:MidiNote):MidiClip? {
         if(note.trackId !in authoredRows)return null
-        val clip=arrangement.wholeClip(note)
+        val o=ownedByOn[note.onEventId]
+        val clip=if(o==null)arrangement.wholeClip(note) else o.spans.firstNotNullOfOrNull{s->
+            clipsByKey[note.trackId to s.clipId]?.takeIf{c->!c.deleted && note.startTick>=s.from && note.endTick<=s.until &&
+                note.startTick+c.offset in c.startTick until c.endTick && note.endTick+c.offset<=c.endTick}
+        }
         require(clip!=null){"This note is hidden, trimmed or crosses clips. Inspect the source note before changing it."}
         return clip
     }
     fun timelineTickForSource(trackId: Long, tick: Long): Long = arrangement.toTimeline(trackId,tick)
     private val tracksById by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { tracks.associateBy { it.id } }
     internal fun eventById(trackId: Long, eventId: Long): MidiEvent? = tracksById[trackId]?.eventById(eventId)
-    internal val maxEventId: Long get() = tracks.maxOf { it.summary.maxId }
+        ?: ownedByOff[eventId]?.takeIf{it.note.offTrackId==trackId}?.let{MidiEvent(it.note.endTick.coerceAtLeast(0),eventId,it.release())}
+        ?: ownedByOn[eventId]?.takeIf{it.note.trackId==trackId}?.note?.let{MidiEvent(it.startTick.coerceAtLeast(0),eventId,MidiMessage.Channel(0x90 or it.channel,it.key,it.velocity))}
+    internal val maxEventId: Long by lazy { maxOf(tracks.maxOf { it.summary.maxId },ownedNotes.maxOfOrNull{maxOf(it.note.onEventId,it.note.offEventId)}?:-1L) }
     val durationTicks: Long by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { tracks.maxOf { it.summary.endTick } }
     private fun mergedTimeline(selector: (MidiTrack)->List<MidiEvent>): List<TrackEvent> {
         // K-way merge filtered or complete sorted immutable source tracks. Tie-breaking by
@@ -371,11 +447,13 @@ data class MidiProject(
         NoteAnalysis(result.sortedWith(compareBy<MidiNote> { it.startTick }.thenBy { it.onEventId }),
             unmatched.sortedWith(compareBy<TrackEvent> { it.event.tick }.thenBy { it.event.id }))
     }
-    fun notes(): List<MidiNote> = analysis.notes
-    val noteIndex: MidiNoteIndex by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        if (!locallyPaired) MidiNoteIndex(notes())
+    private val sourceAndOwned by lazy { if(ownedNotes.isEmpty())analysis.notes else (analysis.notes+ownedNotes.map{it.note}).sortedWith(compareBy<MidiNote>{it.startTick}.thenBy{it.onEventId}) }
+    fun notes(): List<MidiNote> = sourceAndOwned
+    val noteIndex:MidiNoteIndex by lazy { if(ownedNotes.isEmpty())rawNoteIndex else MidiNoteIndex(notes()) }
+    internal val rawNoteIndex: MidiNoteIndex by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        if (!locallyPaired) MidiNoteIndex(analysis.notes)
         else MidiNoteIndex(null, tracks.associate { it.id to it.localNotes.notes },
-            tracks.associate { it.id to it.noteBuckets }, deferredNotes = ::notes) { onsetId ->
+            tracks.associate { it.id to it.noteBuckets }, deferredNotes = {analysis.notes}) { onsetId ->
             val track = tracks.firstOrNull { t ->
                 val summary = t.summary
                 onsetId in summary.minId..summary.maxId && summary.ids.binarySearch(onsetId) >= 0

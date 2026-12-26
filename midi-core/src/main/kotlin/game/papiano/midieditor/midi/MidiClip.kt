@@ -123,8 +123,8 @@ internal class ClipArrangement(private val project:MidiProject) {
         fun add(track:Long,event:MidiEvent){added.getOrPut(track){ArrayList()}.add(event)}
         for((track,row) in bySource){
             for(n in project.noteIndex.notesForTrack(track)){
-                val pieces=notePieces(n,row)
-                if(pieces.size==1 && pieces[0][0]==n.startTick && pieces[0][1]==n.endTick){expected.add(n);if(n.endTick>n.startTick)releaseIds.add(n.offEventId);continue}
+                val pieces=project.ownedByOn[n.onEventId]?.pieces(project.clipsByKey) ?: notePieces(n,row)
+                if(n.onEventId !in project.ownedByOn && pieces.size==1 && pieces[0][0]==n.startTick && pieces[0][1]==n.endTick){expected.add(n);if(n.endTick>n.startTick)releaseIds.add(n.offEventId);continue}
                 changed.getOrPut(track){HashSet()}.add(n.onEventId)
                 changed.getOrPut(n.offTrackId){HashSet()}.add(n.offEventId)
                 val on=checkNotNull(project.eventById(track,n.onEventId));val off=checkNotNull(project.eventById(n.offTrackId,n.offEventId))
@@ -185,11 +185,16 @@ internal class ClipArrangement(private val project:MidiProject) {
             if(end>=0)releaseAt(end)
         }
         expected.addAll(project.notes().filter{it.trackId !in bySource})
+        // Freezing inferred geometry to park a note is not an edit of the imported
+        // track's EOT. In Type 1 the actual release can be in a later/other track.
+        val implicitSource by lazy { project.copy(clipLayout=emptyList(),ownedNotes=emptyList()) }
         val out=project.tracks.map{t->
             val removed=changed[t.id]
             val events=if(removed==null)t.events else t.events.filterNot{it.id in removed}
             // Save actual clip length including extended silence in the standard EOT timestamp.
-            val declared=explicit[t.id]?.let{r->r.maxOfOrNull{it.endTick}?:0L}
+            val declared=explicit[t.id]?.let{r->r.maxOfOrNull{it.endTick}?:0L}?.takeUnless{end->
+                end>t.summary.endTick && explicit.getValue(t.id)==implicitSource.clipsForTrack(t.id)
+            }
             val merged=events.filterNot{declared!=null && (it.message as? MidiMessage.Meta)?.type==0x2f}.toMutableList()
             merged.addAll(added[t.id].orEmpty())
             if(declared!=null)merged.add(MidiEvent(maxOf(declared,merged.maxOfOrNull{it.tick}?:0L),fresh(),MidiMessage.Meta(0x2f,emptyList())))
@@ -214,7 +219,7 @@ internal class ClipArrangement(private val project:MidiProject) {
                 };result
             })
         }
-        val flat=project.copy(tracks=out,clipLayout=emptyList())
+        val flat=project.copy(tracks=out,clipLayout=emptyList(),ownedNotes=emptyList())
         val rendered=projectRecordedPedal(project,flat,explicit,::fresh)
         val actual=rendered.notes().associateBy{it.onEventId}
         require(actual.size==expected.size && expected.all{actual[it.onEventId]==it}){"Clip edit would create ambiguous MIDI note pairing"}

@@ -13,7 +13,6 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
 import game.papiano.midieditor.midi.MidiCodec
-import game.papiano.midieditor.midi.MidiEditor
 import game.papiano.midieditor.midi.MidiProject
 import org.junit.After
 import org.junit.Assert.*
@@ -132,14 +131,17 @@ class ImportContractTest {
 
     @Test fun importedDocumentOpensFromDashboardAndExportsTheSameChannelData() {
         val stem = "Import-${System.nanoTime()}"
-        val seed = MidiEditor(MidiProject.blank(stem))
-        val track = seed.project.tracks.first().id
+        // Three isolated test notes. The fixed external-style SMF includes running status,
+        // two hands sharing channel 3, a separate piano on 6, and a late silent bank switch.
+        // Do not generate the import with the same writer that is being verified.
         val ch = 2
-        seed.setProgram(track, ch, 0, 41)
-        seed.insertNote(track, ch, 60, 120, 420, 93)
-        seed.setControl(track, ch, 200, 64, 111)
-        seed.setControl(track, ch, 480, 64, 0)
-        val source = MidiCodec.write(seed.project)
+        val source = listOf(
+            "4d546864000000060001000401e0",
+            "4d54726b0000002900ff0309436f6e647563746f7200ff510307a12000ff5804040218088360ff5103061a808120ff2f00",
+            "4d54726b0000002a00ff030756696f6c61204c00b2000000200000c22900b2075778923c5d50b2406f815c823c2f3cff2f00",
+            "4d54726b0000001f00ff030756696f6c61205210924865821c82480d7db2402637400000ff2f00",
+            "4d54726b0000002c00ff03055069616e6f00b5000000200000c5008120953057817a85301f813eb5000200200300c52f28ff2f00"
+        ).joinToString("").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         val input = document("$stem.mid", source)
         val output = document("$stem-out.mid", byteArrayOf())
         home()
@@ -156,13 +158,35 @@ class ImportContractTest {
             exported != null
         }
         val restored = checkNotNull(exported)
-        val note = restored.notes().single()
+        val note = restored.notes().single { it.channel == ch && it.key == 60 }
         assertEquals(60, note.key); assertEquals(ch, note.channel); assertEquals(93, note.velocity)
         assertEquals(120L, note.startTick); assertEquals(420L, note.endTick)
         assertEquals(41, restored.channelStateAt(ch, 120L).program)
         assertEquals(111, restored.channelStateAt(ch, 220L).sustain)
         assertEquals(0, restored.channelStateAt(ch, 500L).sustain)
+        assertEquals(listOf("Conductor", "Viola L", "Viola R", "Piano"), restored.tracks.map { it.name })
+        assertEquals(3, restored.notes().size)
+        assertEquals(38, restored.channelStateAt(ch, 450L).sustain)
+        assertEquals(0, restored.channelStateAt(5, 420L).program)
         assertArrayEquals(source, resolver.openInputStream(input)?.use { it.readBytes() })
+        if (InstrumentationRegistry.getArguments().getString("minidawEvidence") == "true") {
+            // A copy FROM the document written by the app, not from the input/model/test writer.
+            val evidence = checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "interop-export.mid")
+                put(MediaStore.MediaColumns.MIME_TYPE, "audio/midi")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/minidaw-ui-evidence/")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }))
+            try {
+                checkNotNull(resolver.openInputStream(output)).use { inputStream ->
+                    checkNotNull(resolver.openOutputStream(evidence)).use { inputStream.copyTo(it) }
+                }
+                check(resolver.update(evidence, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) == 1)
+            } catch (failure: Throwable) {
+                resolver.delete(evidence, null, null)
+                throw failure
+            }
+        }
         // Fully readable bytes do not guarantee finishExport() has released its operation.
         // Use Back once when the app can actually honor it; do not retry while rotating.
         rule.waitUntil(10_000){rule.runOnIdle{!androidx.lifecycle.ViewModelProvider(rule.activity)[AppModel::class.java].busy}}

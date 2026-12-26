@@ -67,9 +67,9 @@ internal class DomainFrame(val a:Long,val b:Long,val high:Int,val low:Int,val id
                           val minDuration:Long=1L){
     fun contains(t:Long,k:Int)=t in a..b&&k in low..high
     fun moved(dt:Long,dk:Int,part:NoteTransform)=when(part){
-        NoteTransform.LEFT->DomainFrame((a+dt).coerceAtLeast(0L).coerceAtMost(b),b,high,low,ids,minStart+dt,maxEnd,minPitch,maxPitch,(minDuration-dt).coerceAtLeast(1))
+        NoteTransform.LEFT->DomainFrame((a+dt).coerceAtMost(b),b,high,low,ids,minStart+dt,maxEnd,minPitch,maxPitch,(minDuration-dt).coerceAtLeast(1))
         NoteTransform.RIGHT->DomainFrame(a,(b+dt).coerceAtLeast(a),high,low,ids,minStart,(maxEnd+dt).coerceAtLeast(minStart+1),minPitch,maxPitch,(minDuration+dt).coerceAtLeast(1))
-        NoteTransform.MOVE->DomainFrame((a+dt).coerceAtLeast(0L),(b+dt).coerceAtLeast(0L),(high+dk).coerceIn(0,127),
+        NoteTransform.MOVE->DomainFrame(a+dt,b+dt,(high+dk).coerceIn(0,127),
             (low+dk).coerceIn(0,127),ids,minStart+dt,maxEnd+dt,minPitch+dk,maxPitch+dk,minDuration)
     }
 }
@@ -89,17 +89,17 @@ internal data class PasteVisual(val trackId:Long,val tick:Long,val key:Int,val n
 data class EditorViewportEvidence(val left:Double,val span:Double,val gutter:Float=0f,val ruler:Float=0f,val offset:Long=0L)
 val EditorViewportKey=SemanticsPropertyKey<EditorViewportEvidence>("Timeline viewport")
 internal var SemanticsPropertyReceiver.editorViewport by EditorViewportKey
-internal fun DrawScope.resizeBrackets(rect:Rect,ink:Color=Color.White){
-    val stroke=1.5.dp.toPx();val arm=5.dp.toPx();val half=max(5.dp.toPx(),min(rect.height*.5f,12.dp.toPx()))
+/** Selection affordance only: a compact edge notch, without changing the hit target. */
+internal fun DrawScope.resizeGrips(rect:Rect,ink:Color=Color.White){
+    if(rect.width<=0f||rect.height<=0f)return
     val cy=rect.center.y
-    // The brackets sit on the outside of narrow blocks, so both endpoints stay distinct.
-    val l=rect.left-2.dp.toPx();val r=rect.right+2.dp.toPx()
-    drawLine(ink,Offset(l,cy-half),Offset(l,cy+half),stroke)
-    drawLine(ink,Offset(l,cy-half),Offset(l+arm,cy-half),stroke)
-    drawLine(ink,Offset(l,cy+half),Offset(l+arm,cy+half),stroke)
-    drawLine(ink,Offset(r,cy-half),Offset(r,cy+half),stroke)
-    drawLine(ink,Offset(r-arm,cy-half),Offset(r,cy-half),stroke)
-    drawLine(ink,Offset(r-arm,cy+half),Offset(r,cy+half),stroke)
+    val half=(rect.height*.28f).coerceIn(.8.dp.toPx(),5.dp.toPx())
+    val weight=min(2.dp.toPx(),max(.8.dp.toPx(),rect.width*.32f))
+    for(x in floatArrayOf(rect.left,rect.right)){
+        val a=Offset(x,cy-half);val b=Offset(x,cy+half)
+        drawLine(Color(0xDD202326),a,b,weight+1.4.dp.toPx(),cap=androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(ink,a,b,weight,cap=androidx.compose.ui.graphics.StrokeCap.Round)
+    }
 }
 internal fun hitResizeBracket(rect:Rect,p:Offset,radius:Float):NoteTransform?{
     val center=rect.center.y
@@ -152,6 +152,7 @@ private class Metrics(val view:RollViewport,val width:Float,val height:Float,val
     fun y(key:Int)=ruler+((view.displayTop-key)*row).toFloat()
     fun rawTickAt(x:Float)=view.left+(x-gutter)/gridWidth*view.span
     fun tickAt(x:Float)=rawTickAt(x).roundToLong().coerceAtLeast(0)
+    fun sourceTickAt(x:Float,offset:Long)=rawTickAt(x).roundToLong().coerceAtLeast(-offset)
     fun keyAt(y:Float)=ceil(view.displayTop-(y-ruler)/row).toInt().coerceIn(0,127)
     fun railKeyAt(x:Float,yp:Float,left:Float):Int{
         val pitch=keyAt(yp)
@@ -190,7 +191,9 @@ private fun rememberNotePreview(index:MidiNoteIndex,trackId:Long?,viewport:State
                 sample.value=cached;if(slot==2)store.velocityRevision.value=index;return@collectLatest
             }
             val prepared=withContext(Dispatchers.Default){
-                index.preview(trackId,v.startTick,v.endTick,if(pitches)v.lowKey else 0,
+                // Cc/SMF remain nonnegative; a moved clip's owned source can begin before its
+                // raw origin while the actual project tick is still entirely valid.
+                index.preview(trackId,floor(v.left).toLong(),ceil(v.left+v.span).toLong(),if(pitches)v.lowKey else 0,
                     if(pitches)v.highKey else 127,maxItems.coerceAtLeast(1))
             }
             if(currentIndex===index&&viewport.value==v&&budget.intValue==maxItems){val next=RollInteraction.Sample(index,trackId,v,maxItems,prepared);store.samples[slot]=next;sample.value=next;if(slot==2)store.velocityRevision.value=index}
@@ -238,7 +241,7 @@ internal fun PianoRollCanvas(
     onTransform:(Set<Long>,Long,Int,NoteTransform,(Boolean)->Unit)->Unit,onManipulate:()->Unit,onHold:(Long,Int,Float,Float)->Unit,
     onPreview:(Int)->Unit,onViewportChanged:()->Unit,meters:List<Meter>,recordedPreview:()->List<NewMidiNote>,timelineOffset:Long=0L,velocityVisible:Boolean=false,
     pasteVisual:PasteVisual?=null,onPlacePaste:(Long,Int)->Unit={_,_->},
-    onResizeExact:()->Unit={},onSelectionFrame:(MidiSelectionBounds?)->Unit={}
+    onResizeExact:()->Unit={},onSelectionFrame:(MidiSelectionBounds?)->Unit={},sourceOwner:LongRange?=null,isOwnedCopy:(MidiNote)->Boolean={false},otherTrackPlayback:MidiNoteIndex?=null
 ){
     val den=LocalDensity.current
     val insets=WindowInsets.displayCutout.union(WindowInsets.safeGestures)
@@ -257,11 +260,15 @@ internal fun PianoRollCanvas(
     val ghostBudgetState=remember{mutableIntStateOf(160)}
     LaunchedEffect(budget){snapshotFlow{ghostBudget.value}.collectLatest{ghostBudgetState.intValue=it}}
     val noteSample=rememberNotePreview(index,trackId,viewport,budget,true,interaction,0)
-    val ghostSample=rememberNotePreview(index,null,viewport,ghostBudgetState,true,interaction,1,ghost)
+    // Ghosts from other rows are sounded in project time, not this clip's private source domain.
+    // Always read the projected playback index so another clip's parked material cannot leak.
+    val otherView=remember(viewport,timelineOffset){derivedStateOf{val v=viewport.value;v.copy(left=v.left+timelineOffset)}}
+    val ghostSample=rememberNotePreview(otherTrackPlayback?:index,null,otherView,ghostBudgetState,true,interaction,1,ghost&&otherTrackPlayback!=null)
     val frameScope=rememberCoroutineScope()
     val frameGeneration=remember{longArrayOf(0)}
     val currentIndex by rememberUpdatedState(index)
     val currentTrack by rememberUpdatedState(trackId)
+    val ownerPredicate by rememberUpdatedState(isOwnedCopy)
     val currentSelection by rememberUpdatedState(selected)
     val placement by rememberUpdatedState(pasteVisual)
     val place by rememberUpdatedState(onPlacePaste)
@@ -305,21 +312,21 @@ internal fun PianoRollCanvas(
         if(selected.size==1&&editable&&pasteVisual==null)customActions=listOf(
             CustomAccessibilityAction("Resize selected note (exact values)"){onResizeExact();true})
     }.pointerInput(index,trackId,grid,gutter,ruler,ppq,duration,timeBounds,timelineOffset){
-        fun onGrid(t:Long,step:Long):Long=projectGridSource(t,step,timelineOffset)
+        fun onGrid(t:Long,step:Long):Long=snapTo((t+timelineOffset).coerceAtLeast(0),step)-timelineOffset
         fun onClipGrid(t:Long):Long=onGrid(t,grid).let{n->timeBounds?.let{n.coerceIn(it.first,it.last-1)}?:n}
         val minimumLeft=if(timeBounds!=null)-timelineOffset.toDouble() else 0.0
-        fun bounded(v:RollViewport)=boundClipViewport(v,timeBounds,timelineOffset,ppq,duration)
+        fun bounded(v:RollViewport)=sourceWorkspaceViewport(v,timelineOffset,ppq,duration)
         fun inside(g:Metrics,x:Float)=timeBounds?.let{g.rawTickAt(x)>=it.first&&g.rawTickAt(x)<it.last}?:true
         fun metrics()=Metrics(viewport.value,size.width.toFloat(),size.height.toFloat(),gutter,ruler)
         fun hit(g:Metrics,p:Offset):MidiNote?{
-            if(p.x<gutter||p.y<ruler||!writable||!inside(g,p.x))return null
+            if(p.x<gutter||p.y<ruler||!writable)return null
             val key=g.keyAt(p.y)
             val tolerance=with(den){4.dp.toPx()}
-            val a=g.tickAt(p.x-tolerance);val b=g.tickAt(p.x+tolerance).coerceAtLeast(a+1)
+            val a=g.sourceTickAt(p.x-tolerance,timelineOffset);val b=g.sourceTickAt(p.x+tolerance,timelineOffset).coerceAtLeast(a+1)
             // A nearby, later note must not steal a direct hit on this note's body.
             // Only expand to the touch tolerance when there was no real body hit.
-            val t=g.tickAt(p.x)
-            return (index.hitNote(trackId,t,t+1,key)?:index.hitNote(trackId,a,b,key))?.takeIf{val r=g.rect(it);p.x>=r.left-tolerance&&p.x<=r.right+tolerance&&p.y>=r.top-1&&p.y<=r.bottom+1}
+            val t=g.sourceTickAt(p.x,timelineOffset)
+            return (index.hitNote(trackId,t,t+1,key)?:index.hitNote(trackId,a,b,key))?.takeIf{inside(g,p.x)||ownerPredicate(it)}?.takeIf{val r=g.rect(it);p.x>=r.left-tolerance&&p.x<=r.right+tolerance&&p.y>=r.top-1&&p.y<=r.bottom+1}
         }
         fun showContext(g:Metrics,tick:Long,key:Int,p:Offset){
             hold(tick,key,(p.x/g.width.coerceAtLeast(1f)).coerceIn(0f,1f),(p.y/g.height.coerceAtLeast(1f)).coerceIn(0f,1f))
@@ -339,6 +346,8 @@ internal fun PianoRollCanvas(
                 var pair:List<Offset>?=null
                 val anchorTick=base.rawTickAt(origin.x)
                 val anchorKey=base.keyAt(origin.y)
+                val minTick=-timelineOffset
+                val maxTick=0x0fffffffL-timelineOffset
                 var targetTick=paste.tick;var targetKey=paste.key
                 try{
                     while(last.pressed||pinched){
@@ -353,7 +362,7 @@ internal fun PianoRollCanvas(
                                 val floor=with(den){28.dp.toPx()}
                                 val zx=if(abs(previous.x)>=floor)(abs(current.x)/abs(previous.x)).toDouble().coerceIn(.65,1.55)else 1.0
                                 val zy=if(abs(previous.y)>=floor)(abs(current.y)/abs(previous.y)).toDouble().coerceIn(.65,1.55)else 1.0
-                                viewport.value=bounded(g.view.transform(g.fx(pc.x),g.fy(pc.y),g.fx(nc.x),g.fy(nc.y),zx,zy,ppq,duration,minimumLeft))
+                                viewport.value=bounded(g.view.transform(g.fx(pc.x),g.fy(pc.y),g.fx(nc.x),g.fy(nc.y),zx,zy,ppq,maxOf(duration,(g.view.left+g.view.span*2).toLong()),minimumLeft))
                             }
                             pair=now;event.changes.forEach{it.consume()};continue
                         }
@@ -366,7 +375,7 @@ internal fun PianoRollCanvas(
                         last=p
                         if((p.position-origin).getDistance()>viewConfiguration.touchSlop)moved=true
                         if(moved){
-                            targetTick=(paste.tick+ (base.rawTickAt(p.position.x)-anchorTick).roundToLong()).coerceAtLeast(0)
+                            targetTick=(paste.tick+ (base.rawTickAt(p.position.x)-anchorTick).roundToLong()).coerceIn(minTick,maxTick)
                             targetKey=(paste.key+base.keyAt(p.position.y)-anchorKey).coerceIn(0,127)
                             ghostDrag.value=paste.copy(tick=targetTick,key=targetKey,valid=null)
                         }
@@ -374,8 +383,11 @@ internal fun PianoRollCanvas(
                     }
                     if(pinched)viewportChanged()
                     else if(!cancelled){
-                        if(moved)place((paste.tick+MidiFrame.snapDelta(targetTick-paste.tick,grid)).coerceAtLeast(0),targetKey)
-                        else if(inside(base,origin.x))place(onClipGrid(base.tickAt(origin.x)),anchorKey)
+                        if(moved)place((paste.tick+MidiFrame.snapDelta(targetTick-paste.tick,grid)).coerceIn(minTick,maxTick),targetKey)
+                        else {
+                            val projectTick=(base.rawTickAt(origin.x)+timelineOffset).roundToLong().coerceIn(0L,0x0fffffffL)
+                            place(snapTo(projectTick,grid).coerceAtMost(0x0fffffffL)-timelineOffset,anchorKey)
+                        }
                     }
                 }finally{ghostDrag.value=null}
                 return@awaitEachGesture
@@ -386,7 +398,7 @@ internal fun PianoRollCanvas(
             val initialNote=if(handlePart!=null)single else directHit
             val priorFrame=marked.value?.takeIf{it.ids.isNotEmpty()&&writable&&inGrid}
             val priorFramePart=priorFrame?.let{f->hitResizeBracket(Rect(base.x(f.a),base.y(f.high),base.x(f.b),base.y(f.low)+base.row.toFloat()),origin,with(den){14.dp.toPx()})}
-            val existing=priorFrame?.takeIf{priorFramePart!=null||it.contains(base.tickAt(origin.x),base.keyAt(origin.y))}
+            val existing=priorFrame?.takeIf{priorFramePart!=null||it.contains(base.sourceTickAt(origin.x,timelineOffset),base.keyAt(origin.y))}
             val editableGrid=inGrid&&inside(base,origin.x)
             var last=first;var moved=false;var released=false;var initialCancelled=false
             var pair:List<Offset>?=null
@@ -412,10 +424,10 @@ internal fun PianoRollCanvas(
                 if(existing==null)marked.value=null
                 when{
                     origin.x in safeLeft..gutter && origin.y>=ruler->audition(base.railKeyAt(origin.x,origin.y,safeLeft))
-                    origin.x>=gutter && origin.y<ruler&&inside(base,origin.x)->seek(onClipGrid(base.tickAt(origin.x)))
-                    existing!=null->{select(existing.ids);frameChosen(MidiSelectionBounds(existing.a,existing.b,existing.low,existing.high,trackId,trackId));showContext(base,onClipGrid(base.tickAt(origin.x)),base.keyAt(origin.y),origin)}
-                    initialNote!=null->{select(setOf(initialNote.onEventId));showContext(base,onClipGrid(base.tickAt(origin.x)),initialNote.key,origin)}
-                    editableGrid&&!selectMode&&writable->add(base.keyAt(origin.y),onClipGrid(base.tickAt(origin.x)))
+                    origin.x>=gutter && origin.y<ruler&&inside(base,origin.x)->seek(onClipGrid(base.sourceTickAt(origin.x,timelineOffset)))
+                    existing!=null->{select(existing.ids);frameChosen(MidiSelectionBounds(existing.a,existing.b,existing.low,existing.high,trackId,trackId));showContext(base,onClipGrid(base.sourceTickAt(origin.x,timelineOffset)),base.keyAt(origin.y),origin)}
+                    initialNote!=null->{select(setOf(initialNote.onEventId));showContext(base,onClipGrid(base.sourceTickAt(origin.x,timelineOffset)),initialNote.key,origin)}
+                    editableGrid&&!selectMode&&writable->add(base.keyAt(origin.y),onClipGrid(base.sourceTickAt(origin.x,timelineOffset)))
                     else->select(emptySet())
                 }
                 return@awaitEachGesture
@@ -445,6 +457,9 @@ internal fun PianoRollCanvas(
                     existingFrame?.maxEnd?:initialNote!!.endTick,existingFrame?.minPitch?:initialNote!!.key,existingFrame?.maxPitch?:initialNote!!.key,
                     existingFrame?.minDuration?:requireNotNull(initialNote).let{(it.endTick-it.startTick).coerceAtLeast(0L)},part)
             }else null
+            val allOwned=group!=null&&(group.ids.size==1&&group.preview.singleOrNull()?.let(ownerPredicate)==true||
+                    group.ids.size>1&&group.ids.all{id->index.byId(id)?.let(ownerPredicate)==true})
+            val gestureBounds=if(allOwned)(-timelineOffset)..(0x0fffffffL-timelineOffset) else timeBounds
             fun moveTo(p:Offset,snapDrop:Boolean=false){
                 val groupNow=group?:return
                 // Keep the initial grab offset and follow the finger continuously. Snap a
@@ -452,7 +467,7 @@ internal fun PianoRollCanvas(
                 val raw=(base.rawTickAt(p.x)-base.rawTickAt(origin.x)).roundToLong()
                 val delta=if(snapDrop)MidiFrame.snapDelta(raw,grid) else raw
                 val pitch=if(groupNow.part!=NoteTransform.MOVE)0 else (-((p.y-origin.y)/base.row).roundToInt()).coerceIn(-groupNow.minPitch,127-groupNow.maxPitch)
-                val bounds=timeBounds
+                val bounds=gestureBounds
                 if(bounds!=null&&(groupNow.minTick<bounds.first||groupNow.maxTick>bounds.last))return
                 val minDelta=if(groupNow.part==NoteTransform.RIGHT)-maxOf(0L,groupNow.minDuration-1L) else (bounds?.first?:0L)-groupNow.minTick
                 val maxDelta=if(groupNow.part==NoteTransform.LEFT)maxOf(0L,groupNow.minDuration-1L) else (bounds?.last?:Long.MAX_VALUE)-groupNow.maxTick
@@ -473,13 +488,13 @@ internal fun PianoRollCanvas(
             try{
                 // A first motion beyond touch slop must be reflected immediately, not only at UP.
                 if(moved&&pair==null&&group!=null){begin();moveTo(end)}
-                if(moved&&seeking){begin();draftSeek.value=onClipGrid(base.tickAt(end.x))}
+                if(moved&&seeking){begin();draftSeek.value=onClipGrid(base.sourceTickAt(end.x,timelineOffset))}
                 if(moved&&pair==null&&!rectangle&&group==null&&!seeking){
                     begin()
                     if(onRuler)rulerPan(end.x)
                     else {
                         val g=metrics()
-                        viewport.value=bounded(g.view.transform(g.fx(origin.x),g.fy(origin.y),g.fx(end.x),g.fy(end.y),1.0,1.0,ppq,duration,minimumLeft))
+                        viewport.value=bounded(g.view.transform(g.fx(origin.x),g.fy(origin.y),g.fx(end.x),g.fy(end.y),1.0,1.0,ppq,maxOf(duration,(g.view.left+g.view.span*2).toLong()),minimumLeft))
                     }
                     previous=end;panned=true
                 }
@@ -500,7 +515,7 @@ internal fun PianoRollCanvas(
                             val zx=if(abs(before.x)>=floorPx)(abs(after.x)/abs(before.x)).toDouble().coerceIn(.65,1.55)
                                 else if(abs(before.y)<floorPx)uniform else 1.0
                             val zy=if(abs(before.y)>=floorPx)(abs(after.y)/abs(before.y)).toDouble().coerceIn(.65,1.55)else 1.0
-                            viewport.value=bounded(g.view.transform(g.fx(pc.x),g.fy(pc.y),g.fx(nc.x),g.fy(nc.y),zx,zy,ppq,duration,minimumLeft))
+                            viewport.value=bounded(g.view.transform(g.fx(pc.x),g.fy(pc.y),g.fx(nc.x),g.fy(nc.y),zx,zy,ppq,maxOf(duration,(g.view.left+g.view.span*2).toLong()),minimumLeft))
                         }
                         pair=now;fingers.forEach{it.consume()};continue
                     }
@@ -518,13 +533,13 @@ internal fun PianoRollCanvas(
                     when{
                         rectangle->liveFrame.value=Rect(min(origin.x,end.x),min(origin.y,end.y),max(origin.x,end.x),max(origin.y,end.y))
                         group!=null&&moved->{begin();moveTo(end)}
-                        seeking&&moved->{begin();draftSeek.value=onClipGrid(base.tickAt(end.x))}
+                        seeking&&moved->{begin();draftSeek.value=onClipGrid(base.sourceTickAt(end.x,timelineOffset))}
                         moved->{
                             begin()
                             if(onRuler)rulerPan(end.x)
                             else {
                                 val g=metrics()
-                                viewport.value=bounded(g.view.transform(g.fx(previous.x),g.fy(previous.y),g.fx(end.x),g.fy(end.y),1.0,1.0,ppq,duration,minimumLeft))
+                                viewport.value=bounded(g.view.transform(g.fx(previous.x),g.fy(previous.y),g.fx(end.x),g.fy(end.y),1.0,1.0,ppq,maxOf(duration,(g.view.left+g.view.span*2).toLong()),minimumLeft))
                             }
                             previous=end;panned=true
                         }
@@ -536,7 +551,7 @@ internal fun PianoRollCanvas(
                         transformed||panned->viewportChanged()
                         rectangle&&moved->{
                             val r=liveFrame.value?:Rect(min(origin.x,end.x),min(origin.y,end.y),max(origin.x,end.x),max(origin.y,end.y))
-                            val a=base.tickAt(r.left);val b=base.tickAt(r.right)
+                            val a=base.sourceTickAt(r.left,timelineOffset);val b=base.sourceTickAt(r.right,timelineOffset)
                             val k1=base.keyAt(r.top);val k2=base.keyAt(r.bottom)
                             val request=++frameGeneration[0]
                             frameScope.launch{
@@ -559,7 +574,7 @@ internal fun PianoRollCanvas(
                             if(existingFrame==null)marked.value=null
                             select(existingFrame?.ids?:if(initialNote!=null)setOf(initialNote.onEventId)else emptySet())
                             if(existingFrame!=null)frameChosen(MidiSelectionBounds(existingFrame.a,existingFrame.b,existingFrame.low,existingFrame.high,trackId,trackId))
-                            showContext(base,onClipGrid(base.tickAt(origin.x)),base.keyAt(origin.y),origin)
+                            showContext(base,onClipGrid(base.sourceTickAt(origin.x,timelineOffset)),base.keyAt(origin.y),origin)
                         }
                         group!=null&&moved->{
                             moveTo(end,snapDrop=true)
@@ -578,7 +593,7 @@ internal fun PianoRollCanvas(
                             }
                             }
                         }
-                        seeking||onRuler&&!moved&&inside(base,origin.x)->seek(draftSeek.value?:onClipGrid(base.tickAt(origin.x)))
+                        seeking||onRuler&&!moved&&inside(base,origin.x)->seek(draftSeek.value?:onClipGrid(base.sourceTickAt(origin.x,timelineOffset)))
                     }
                 }
             } finally{
@@ -594,8 +609,8 @@ internal fun PianoRollCanvas(
             val first=v.highKey;val last=v.lowKey
             val row=g.row.toFloat()
             // This rail is a rotated keyboard, not chromatic stripes. Naturals meet
-            // halfway under accidentals; short black keys meet their row at the grid.
-            val blackStart=safeLeft+(gutter-safeLeft)*RailBlackStart
+            // halfway under accidentals; short black keys start at the left (back), with natural faces next to the grid.
+            val blackEnd=safeLeft+(gutter-safeLeft)*RailBlackEnd
             val rule=min(1.dp.toPx(),row*.12f)
             native.save()
             native.clipRect(safeLeft,ruler,gutter,size.height)
@@ -611,7 +626,7 @@ internal fun PianoRollCanvas(
                 if(!isBlack(key))continue
                 val y=g.y(key)
                 bodyPaint.color=0xFF242629.toInt()
-                native.drawRect(blackStart,y,gutter,y+row,bodyPaint)
+                native.drawRect(safeLeft,y,blackEnd,y+row,bodyPaint)
             }
             // Label only the C keys that can contain the entire glyph. No floating
             // white chips when zoomed out, no collision with the velocity handle.
@@ -622,10 +637,10 @@ internal fun PianoRollCanvas(
                 val y=g.y(key);val top=y-if(key<127&&isBlack(key+1))row*.5f else 0f
                 val bottom=y+row;val label=midiKeyName(key);val width=labelPaint.measureText(label)
                 val baseline=(top+bottom-ascent-descent)*.5f
-                if(width+2*pad>blackStart-safeLeft||baseline+ascent<max(ruler,top+rule)+pad||
+                if(width+2*pad>gutter-blackEnd||baseline+ascent<max(ruler,top+rule)+pad||
                     baseline+descent>min(limitY,bottom)-pad)continue
                 labelPaint.color=0xFF292C30.toInt()
-                native.drawText(label,(safeLeft+blackStart-width)*.5f,baseline,labelPaint)
+                native.drawText(label,(blackEnd+gutter-width)*.5f,baseline,labelPaint)
             }
             native.restore()
             for(key in first downTo last){
@@ -672,8 +687,17 @@ internal fun PianoRollCanvas(
             val rgb=color.toArgb()
             clipRect(gutter,ruler,size.width,size.height){
                 fun render(n:MidiNote,other:Boolean){
-                    if(timeBounds!=null && (n.startTick>=timeBounds.last||n.endTick<=timeBounds.first))return
-                    val r=g.rect(if(timeBounds!=null)max(n.startTick,timeBounds.first)else n.startTick,if(timeBounds!=null)min(n.endTick,timeBounds.last)else n.endTick,n.key);if(r.right<gutter||r.left>size.width||r.bottom<ruler||r.top>size.height)return
+                    // Draw only this clip's source slice outside its audible window.
+                    // The dim overlay below identifies saved material awaiting manual trim.
+                    val range=when{
+                        other->timeBounds
+                        ownerPredicate(n)->null
+                        timeBounds!=null&&sourceOwner!=null->max(timeBounds.first,sourceOwner.first)..min(timeBounds.last,sourceOwner.last)
+                        else->timeBounds
+                    }
+                    val start=if(other)n.startTick-timelineOffset else n.startTick;val end=if(other)n.endTick-timelineOffset else n.endTick
+                    if(range!=null && (range.last<=range.first||start>=range.last||end<range.first))return
+                    val r=g.rect(if(range!=null)max(start,range.first)else start,if(range!=null)min(end,range.last)else end,n.key);if(r.right<gutter||r.left>size.width||r.bottom<ruler||r.top>size.height)return
                     val chosen=n.onEventId in selected
                     bodyPaint.setColorAlpha(if(other)0xFFAAAAAA.toInt()else rgb,if(other)48 else if(chosen)255 else 145+n.velocity*110/127)
                     native.drawRect(r.left,r.top,r.right,r.bottom,bodyPaint)
@@ -683,7 +707,7 @@ internal fun PianoRollCanvas(
                         native.drawText(midiKeyName(n.key),r.left+3,r.top+r.height*.77f,labelPaint)
                     }
                 }
-                if(ghost)ghostSample.value?.list.orEmpty().forEach{if(it.trackId!=trackId)render(it,true)}
+                if(ghost&&otherTrackPlayback!=null)ghostSample.value?.takeIf{it.index===otherTrackPlayback}?.list.orEmpty().forEach{if(it.trackId!=trackId)render(it,true)}
                 notes.forEach{if(masked?.contains(it.onEventId)!=true)render(it,false)}
                 if(timeBounds!=null){
                     val l=g.x(timeBounds.first).coerceIn(gutter,size.width);val r=g.x(timeBounds.last).coerceIn(gutter,size.width)
@@ -719,13 +743,13 @@ internal fun PianoRollCanvas(
                 d?.group?.preview?.forEach{n->
                     val r=g.rect(d.start(n),d.end(n),n.key+d.dk)
                     drawRect(color,r.topLeft,r.size);drawRect(Color.White,r.topLeft,r.size,style=Stroke(1.5f))
-                    if(d.group.ids.size==1)resizeBrackets(r)
+                    if(d.group.ids.size==1)resizeGrips(r)
                 }
                 // Exact selected note remains visible even if overview sampling omitted it.
                 if(d==null&&pasteVisual==null){
-                    selected.singleOrNull()?.let(index::byId)?.takeIf{n->n.trackId==trackId&&(timeBounds==null||n.startTick>=timeBounds.first&&n.endTick<=timeBounds.last)}?.let{n->
+                    selected.singleOrNull()?.let(index::byId)?.takeIf{n->n.trackId==trackId&&(timeBounds==null||ownerPredicate(n)||n.startTick>=timeBounds.first&&n.endTick<=timeBounds.last)}?.let{n->
                         val r=g.rect(n);if(r.right>=gutter&&r.left<=size.width){
-                            drawRect(color,r.topLeft,r.size);drawRect(Color.White,r.topLeft,r.size,style=Stroke(1.5f));resizeBrackets(r)
+                            drawRect(color,r.topLeft,r.size);drawRect(Color.White,r.topLeft,r.size,style=Stroke(1.5f));resizeGrips(r)
                         }
                     }
                 }
@@ -750,7 +774,7 @@ internal fun PianoRollCanvas(
                     if(right>l&&bottom>t){
                         drawRect(Color.White.copy(alpha=.09f),Offset(l,t),Size(right-l,bottom-t))
                         drawRect(Color.White.copy(alpha=.9f),Offset(l,t),Size(right-l,bottom-t),style=Stroke(with(den){1.dp.toPx()}))
-                        if(liveFrame.value==null&&r.left>=gutter&&r.right<=size.width)resizeBrackets(Rect(l,t,right,bottom))
+                        if(liveFrame.value==null&&r.left>=gutter&&r.right<=size.width)resizeGrips(Rect(l,t,right,bottom))
                     }
                 }
             }
@@ -761,7 +785,7 @@ internal fun PianoRollCanvas(
 @Composable
 internal fun VelocityCanvas(
     modifier:Modifier,index:MidiNoteIndex,trackId:Long,selected:Set<Long>,color:Color,
-    viewport:State<RollViewport>,ppq:Int,playheadProvider:()->Long,interaction:RollInteraction,editable:Boolean,onEdit:(Set<Long>,Int,(Boolean)->Unit)->Unit,onSelect:(Set<Long>)->Unit,timelineOffset:Long=0L,timeBounds:LongRange?=null
+    viewport:State<RollViewport>,ppq:Int,playheadProvider:()->Long,interaction:RollInteraction,editable:Boolean,onEdit:(Set<Long>,Int,(Boolean)->Unit)->Unit,onSelect:(Set<Long>)->Unit,timelineOffset:Long=0L,timeBounds:LongRange?=null,isOwnedCopy:(MidiNote)->Boolean={false}
 ){
     val den=LocalDensity.current
     val safeLeft=WindowInsets.displayCutout.union(WindowInsets.safeGestures).getLeft(den,LocalLayoutDirection.current).toFloat()
@@ -770,6 +794,7 @@ internal fun VelocityCanvas(
     val noteSample=rememberNotePreview(index,trackId,viewport,budget,false,interaction,2)
     val laneLabel=remember(den){Paint(Paint.ANTI_ALIAS_FLAG).apply{textSize=with(den){9.sp.toPx()};this.color=0xFFB0B0B0.toInt()}}
     val selection by rememberUpdatedState(selected)
+    val ownerPredicate by rememberUpdatedState(isOwnedCopy)
     val edit by rememberUpdatedState(onEdit);val select by rememberUpdatedState(onSelect);val cursor by rememberUpdatedState(playheadProvider)
     val writable by rememberUpdatedState(editable)
     val draft=remember(trackId){mutableStateOf<VelocityDraft?>(null)}
@@ -788,14 +813,13 @@ internal fun VelocityCanvas(
                 val down=awaitFirstDown(requireUnconsumed=false)
                 if(!writable||down.position.x<gutter)return@awaitEachGesture
                 val g=Metrics(viewport.value,size.width.toFloat(),size.height.toFloat(),gutter,0f)
-                if(timeBounds!=null&&(g.rawTickAt(down.position.x)<timeBounds.first||g.rawTickAt(down.position.x)>=timeBounds.last))return@awaitEachGesture
                 val radius=with(den){14.dp.toPx()}
-                val a=g.tickAt(down.position.x-radius);val b=g.tickAt(down.position.x+radius).coerceAtLeast(a+1)
-                val tick=g.tickAt(down.position.x)
+                val a=g.sourceTickAt(down.position.x-radius,timelineOffset);val b=g.sourceTickAt(down.position.x+radius,timelineOffset).coerceAtLeast(a+1)
+                val tick=g.sourceTickAt(down.position.x,timelineOffset)
                 val selectedOne=if(selection.size==1)selection.firstOrNull()?.let(index::byId)else null
                 val n=selectedOne?.takeIf{it.trackId==trackId && abs(g.x(it.startTick)-down.position.x)<=radius}
                     ?:index.nearestOnset(trackId,tick,max(tick-a,b-tick))?:return@awaitEachGesture
-                if(timeBounds!=null&&(n.startTick<timeBounds.first||n.endTick>timeBounds.last))return@awaitEachGesture
+                if(timeBounds!=null&&!ownerPredicate(n)&&(n.startTick<timeBounds.first||n.endTick>timeBounds.last))return@awaitEachGesture
                 val ids=if(n.onEventId in selection)selection else setOf(n.onEventId)
                 val affected=if(ids.size==1)listOf(n)else noteSample.value?.list.orEmpty().filter{it.onEventId in ids}
                 fun value(y:Float)=((1f-y/size.height.coerceAtLeast(1))*127).roundToInt().coerceIn(1,127)
@@ -822,7 +846,7 @@ internal fun VelocityCanvas(
             drawRect(Panel,Offset.Zero,Size(gutter,size.height))
             drawLine(Line,Offset(gutter,size.height*.5f),Offset(size.width,size.height*.5f))
             val step=adaptiveGridStep(ppq,ppq.toLong(),v.span,g.gridWidth,with(den){15.dp.toPx()})
-            var tick=tickGridStart((v.startTick+timelineOffset).coerceAtLeast(0),step)-timelineOffset
+            var tick=tickGridStart(v.projectStart(timelineOffset),step)-timelineOffset
             while(tick<=v.endTick){val x=g.x(tick);if(x>=gutter)drawLine(Line,Offset(x,0f),Offset(x,size.height));if(tick>Long.MAX_VALUE-step)break;tick+=step}
             // The resize thumb occupies the middle of the gutter; do not overlap it when
             // the lane is shallow or text is enlarged. Edit notes always has exact values.
@@ -833,7 +857,7 @@ internal fun VelocityCanvas(
             clipRect(gutter,0f,size.width,size.height){
                 val hiddenIds=hidden.value
                 noteSample.value?.list.orEmpty().forEach{n->
-                    if(hiddenIds?.contains(n.onEventId)==true||timeBounds!=null&&(n.startTick<timeBounds.first||n.startTick>=timeBounds.last))return@forEach
+                    if(hiddenIds?.contains(n.onEventId)==true||timeBounds!=null&&!ownerPredicate(n)&&(n.startTick<timeBounds.first||n.startTick>=timeBounds.last))return@forEach
                     val x=g.x(n.startTick);if(x<gutter||x>size.width)return@forEach
                     val y=size.height*(1f-n.velocity/127f)
                     drawLine(if(n.onEventId in selected)Color.White else color,Offset(x,y),Offset(x,size.height),with(den){1.6.dp.toPx()})
@@ -1012,7 +1036,7 @@ internal fun SustainCanvas(
                     if(b>a){
                         val chosen=hold.id!=null&&hold.id==selectedId
                         drawRect(color.copy(alpha=if(chosen).95f else .70f),Offset(a,top),Size(b-a,bottom-top))
-                        if(chosen){drawRect(Color.White,Offset(a,top),Size(b-a,bottom-top),style=Stroke(1.4f));if(g.x(hold.start)>=gutter&&g.x(hold.end)<=size.width)resizeBrackets(Rect(g.x(hold.start),top,g.x(hold.end),bottom))}
+                        if(chosen){drawRect(Color.White,Offset(a,top),Size(b-a,bottom-top),style=Stroke(1.4f));if(g.x(hold.start)>=gutter&&g.x(hold.end)<=size.width)resizeGrips(Rect(g.x(hold.start),top,g.x(hold.end),bottom))}
                     }
                 }
                 if(timeBounds!=null){

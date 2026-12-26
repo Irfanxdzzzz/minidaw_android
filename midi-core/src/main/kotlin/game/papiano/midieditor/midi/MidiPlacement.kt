@@ -36,32 +36,48 @@ internal fun MidiProject.requireEditableNoteRange(trackId:Long,start:Long,end:Lo
 class MidiPastePlan internal constructor(internal val snapshot:MidiProject,
     val targetTrackId:Long,val targetTick:Long,val targetKey:Int,internal val notes:List<Note>) {
     internal data class Note(val onTrack:Long,val offTrack:Long,val pitch:Int,val start:Long,
-        val end:Long,val entry:MidiClipboard.Entry)
+        val end:Long,val entry:MidiClipboard.Entry,val owner:MidiClip?=null)
 }
 
 fun MidiProject.planPaste(clipboard:MidiClipboard,targetTrackId:Long,targetTick:Long,
-    targetKey:Int?=null,timeline:Boolean=false):MidiPastePlan {
-    require(targetTick in 0..0x0fffffffL){"Invalid paste tick"}
+    targetKey:Int?=null,timeline:Boolean=false,ownerClipId:Long?=null):MidiPastePlan {
+    val selected=ownerClipId?.let{id->requireNotNull(clipsForTrack(targetTrackId).firstOrNull{it.id==id}){"Choose the clip again"}}
+    require(targetTick in (if(selected!=null && !timeline)-MAX_TICK else 0L)..MAX_TICK){"Invalid paste tick"}
     require(clipboard.durationTicks<=0x0fffffffL-targetTick){"Copied selection exceeds supported MIDI time range"}
     val row=tracks.indexOfFirst{it.id==targetTrackId}
     require(row>=0){"Unknown paste track"}
     val key=targetKey?:clipboard.originKey
     require(key in 0..127 && key+clipboard.maxKey-clipboard.originKey<=127){"Copied pitches do not fit at this destination"}
     require(row+clipboard.minTrackOffset>=0 && row+clipboard.maxTrackOffset<tracks.size){"Copied track rows do not fit at this destination"}
-    require(tracks.sumOf{it.events.size.toLong()}+2L*clipboard.size<=MidiCodec.MAX_EVENTS){"Copied notes exceed the MIDI event limit"}
+    require(tracks.sumOf{it.events.size.toLong()}+2L*ownedNotes.size+2L*clipboard.size<=MidiCodec.MAX_EVENTS){"Copied notes exceed the MIDI event limit"}
+    val rows=HashMap<Long,List<MidiClip>>()
+    fun ownerAt(id:Long,tick:Long):MidiClip? {
+        if(selected!=null && selected.trackId==id)return selected
+        if(!timeline)return null
+        val clips=rows.getOrPut(id){clipsForTrack(id).sortedBy{it.startTick}}
+        // At an exact shared boundary pick the clip opening there. A gap after an
+        // existing clip belongs to the previous one; a leading gap to the first.
+        var lo=0;var hi=clips.size
+        while(lo<hi){val m=(lo+hi) ushr 1;if(clips[m].startTick<=tick)lo=m+1 else hi=m}
+        return clips.getOrNull(lo-1)?:clips.firstOrNull()
+    }
     val notes=clipboard.entries.map{e->
-        val destStart=checkedAdd(targetTick,e.startOffset);val destEnd=checkedAdd(targetTick,e.endOffset)
+        val destStart=Math.addExact(targetTick,e.startOffset);val destEnd=Math.addExact(targetTick,e.endOffset)
         require(destEnd<=0x0fffffffL){"Paste exceeds supported MIDI time range"}
         val onTrack=tracks[row+e.onTrackOffset].id;val offTrack=tracks[row+e.offTrackOffset].id
         require(pedalLaneForTrack(onTrack)==null && pedalLaneForTrack(offTrack)==null){"Notes cannot be pasted on a Sustain Pedal row"}
         var start=destStart;var end=destEnd
-        val clip=editRanges.clip(onTrack,destStart,destEnd,timeline)
-        if(clip!=null && timeline){
-            start=clip.sourceAt(destStart);end=clip.sourceAt(destEnd)
-            require(clip.timelineAt(start)==destStart && clip.timelineAt(end)==destEnd &&
-                start>=clip.sourceStart && start<clip.sourceEnd && end<=clip.sourceEnd){"Outside clip source"}
-        }
-        MidiPastePlan.Note(onTrack,offTrack,key+e.pitchOffset,start,end,e)
+        val clip=ownerAt(onTrack,destStart)
+        var privateOwner:MidiClip?=null
+        if(clip!=null){
+            if(timeline){start=Math.subtractExact(start,clip.offset);end=Math.subtractExact(end,clip.offset)}
+            val projectStart=Math.addExact(start,clip.offset);val projectEnd=Math.addExact(end,clip.offset)
+            require(projectStart in 0..MAX_TICK && projectEnd in projectStart..MAX_TICK){"Paste must fit within supported project time"}
+            require(start in -MAX_TICK..MAX_TICK && end in start..MAX_TICK){"Paste exceeds supported clip time"}
+            if(projectStart !in clip.startTick until clip.endTick || projectEnd>clip.endTick ||
+                start !in clip.sourceStart until clip.sourceEnd || end>clip.sourceEnd)privateOwner=clip
+        } else editRanges.clip(onTrack,destStart,destEnd,timeline)
+        MidiPastePlan.Note(onTrack,offTrack,key+e.pitchOffset,start,end,e,privateOwner)
     }
     return MidiPastePlan(this,targetTrackId,targetTick,key,notes)
 }
@@ -80,17 +96,12 @@ class MidiClipClipboard private constructor(val originTrackId:Long,val originTic
             val row=project.tracks.firstOrNull{it.id==trackId}?:throw IllegalArgumentException("Unknown clip track")
             require(project.pedalLaneForTrack(trackId)==null){"Sustain automation cannot be copied as a note clip"}
             val c=requireNotNull(project.clipsForTrack(trackId).firstOrNull{it.id==clipId}){"Clip no longer exists"}
-            val a=maxOf(c.sourceStart,c.sourceAt(c.startTick));val b=minOf(c.sourceEnd,c.sourceAt(c.endTick))
             if(project.isRecordedTake(trackId))require(row.events.none{e->
                 (e.message as? MidiMessage.Channel)?.let{it.command==0xb0 && it.data1==64}==true
             }){"This take contains owned pedal automation; copying it as a note clip would lose that data"}
-            val notes=project.noteIndex.query(trackId,a,b.coerceAtLeast(a)).mapNotNull{n->
-                val x=maxOf(a,n.startTick);val y=minOf(b,n.endTick)
-                if(x>=y && !(n.startTick==n.endTick && n.startTick in a until b))null
-                else {
-                    require(n.offTrackId==n.trackId){"Copy these cross-track notes as a selection instead"}
-                    n.copy(startTick=c.timelineAt(x),endTick=c.timelineAt(y))
-                }
+            val notes=project.visibleClipNotes(trackId,c.id).map{n->
+                require(n.offTrackId==n.trackId){"Copy these cross-track notes as a selection instead"}
+                n.copy(startTick=n.startTick+c.offset,endTick=n.endTick+c.offset)
             }
             return MidiClipClipboard(trackId,c.startTick,c.endTick-c.startTick,
                 MidiClipboard.fromNotes(project,notes),notes.mapTo(HashSet()){it.channel}.ifEmpty{row.channelNumbers.toSet()})
@@ -110,7 +121,7 @@ internal fun MidiProject.planNewClip(trackId:Long,startTick:Long,endTick:Long):N
         controlIndex.query(ch,64,0,Long.MAX_VALUE).lastOrNull{!isRecordedTake(it.trackId)}?.event?.tick?.let{shiftTick(it,1)}
     }?:0L
     // Cross-track releases can outlive every event physically stored on this row.
-    val lastNote=noteIndex.notesForTrack(trackId).maxOfOrNull{it.endTick}?:0L
+    val lastNote=rawNoteIndex.notesForTrack(trackId).maxOfOrNull{it.endTick}?:0L
     val anchor=if(row.isEmpty())startTick else maxOf(startTick,shiftTick(maxOf(t.summary.endTick,lastNote),1),tail,
         row.maxOf{it.sourceAt(it.endTick)},row.maxOf{it.sourceStart})
     require(anchor<=0x0fffffffL-(endTick-startTick)){"Clip source exceeds MIDI time range"}

@@ -185,24 +185,25 @@ internal fun RecordVelocityDialog(initialFixed:Boolean,initial:Int,onDismiss:()-
 @Composable
 internal fun NotesDialog(notes:List<MidiNote>,initial:MidiNote?,channel:Int,playhead:Long,defaultVelocity:Int,ppq:Int,onDismiss:()->Unit,
                          onSelect:(MidiNote)->Unit,onSave:(MidiNote?,Int,Long,Long,Int,Int,Boolean)->Unit,onDelete:(MidiNote)->Unit,
-                         onPreview:(Int,Int,Int)->Unit,bounds:LongRange?=null,offset:Long=0L,defaultDuration:Long=ppq/2L) {
+                         onPreview:(Int,Int,Int)->Unit,bounds:LongRange?=null,offset:Long=0L,defaultDuration:Long=ppq/2L,isOwnedCopy:(MidiNote)->Boolean={false}) {
     var chosenId by remember{mutableStateOf(initial?.onEventId)}
     val note=remember(notes,chosenId){chosenId?.let{id->notes.firstOrNull{it.onEventId==id}}}
-    val partial=note!=null&&bounds!=null&&(note.startTick<bounds.first||note.endTick>bounds.last)
+    val sourceFree=note!=null&&isOwnedCopy(note)
+    val partial=!sourceFree&&note!=null&&bounds!=null&&(note.startTick<bounds.first||note.endTick>bounds.last)
     var whole by remember(chosenId,partial){mutableStateOf(false)}
     // The normal inspector speaks in project ticks, the same coordinate system as the ruler
     // and exported MIDI. Source ticks stay internal, especially for clips moved earlier.
     val timed=bounds?.let{(it.first+offset)..(it.last+offset)}
     var key by remember(note){mutableStateOf((note?.key?:60).toString())}
     var tick by remember(note){mutableStateOf(((note?.startTick?:playhead)+offset).toString())}
-    val initialEnd=playhead+defaultDuration.coerceAtLeast(1L).coerceAtMost(Long.MAX_VALUE-playhead)
+    val initialEnd=playhead+defaultDuration.coerceIn(1L,0x0fffffffL)
     var end by remember(note){mutableStateOf(((note?.endTick?:bounds?.let{initialEnd.coerceAtMost(it.last)}?:initialEnd)+offset).toString())}
     var vel by remember(note){mutableStateOf((note?.velocity?:defaultVelocity).toString())}
     var ch by remember(note){mutableStateOf(((note?.channel?:channel)+1).toString())}
     val k=key.toIntOrNull();val v=vel.toIntOrNull();val c=ch.toIntOrNull()
     val start=tick.toLongOrNull();val finish=end.toLongOrNull()
     val valuesOk=k!=null&&k in 0..127&&v!=null&&v in 1..127
-    val boundOk=timed==null||(start!=null&&finish!=null&&start in timed&&finish in timed)
+    val boundOk=sourceFree||timed==null||(start!=null&&finish!=null&&start in timed&&finish in timed)
     val valid=valuesOk&&if(partial)whole else boundOk&&c!=null&&c in 1..16&&start!=null&&finish!=null&&start>=0&&(finish>start||note!=null&&finish==start)
     Modal("Notes • exact values",onDismiss,if(note==null)"Add note" else if(whole)"Save whole note" else "Save note",valid,{
         if(partial&&whole&&note!=null)onSave(note,k!!,note.startTick,note.endTick,v!!,note.channel,true)

@@ -225,7 +225,10 @@ class EditorScreenSmoke {
                 throw e
             }
             rule.onNodeWithContentDescription("Copy").performClick()
-            rule.waitUntil(10_000){rule.onAllNodesWithText("notes copied",substring=true).fetchSemanticsNodes().isNotEmpty()}
+            rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("Cancel paste").fetchSemanticsNodes().isNotEmpty()}
+            rule.onNodeWithContentDescription("Confirm paste").assertIsDisplayed().assertIsNotEnabled()
+            assertEquals(1,state.notes().size)
+            rule.onNodeWithContentDescription("Cancel paste").performClick()
             tools("Delete selection")
             rule.waitUntil(10_000){state.notes().isEmpty()}
             rule.runOnIdle { assertTrue(state.notes().isEmpty()) }

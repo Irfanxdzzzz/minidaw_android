@@ -36,11 +36,11 @@ private val keyNames=Array(128){key->arrayOf("C","C♯","D","D♯","E","F","F♯
 internal fun midiKeyName(key:Int)=keyNames[key.coerceIn(0,127)]
 internal fun isBlack(key:Int)=when(key.mod(12)){1,3,6,8,10->true;else->false}
 
-// The edge next to the grid is chromatic. Towards the player-facing (left) end
-// of the keys, each accidental gives way to the two neighbouring natural key faces.
-internal const val RailBlackStart = .43f
+// The backs of the keys are on the outside (left). At the playing edge beside
+// the grid, an accidental row exposes the faces of both neighbouring naturals.
+internal const val RailBlackEnd = .57f
 internal fun railPitch(rowKey:Int, fractionDown:Float, fractionAcross:Float):Int =
-    if(!isBlack(rowKey)||fractionAcross>=RailBlackStart)rowKey
+    if(!isBlack(rowKey)||fractionAcross<=RailBlackEnd)rowKey
     else if(fractionDown<.5f)rowKey+1 else rowKey-1
 
 internal val gmInstruments = listOf(
@@ -107,7 +107,7 @@ internal fun inheritClipViewport(
     val fraction=((focus-arrangementLeft)/span).coerceIn(0.0,1.0)
     val sourceFocus=focus-clip.offset
     return boundClipViewport(vertical.copy(left=sourceFocus-fraction*nextSpan,span=nextSpan),
-        clip.sourceAt(clip.startTick)..clip.sourceAt(clip.endTick),clip.offset,ppq,duration)
+        (clip.startTick-clip.offset)..(clip.endTick-clip.offset),clip.offset,ppq,duration)
 }
 internal fun boundClipViewport(v:RollViewport,bounds:LongRange?,offset:Long,ppq:Int,duration:Long):RollViewport {
     val minimum=if(bounds!=null)-offset.toDouble() else 0.0
@@ -119,6 +119,14 @@ internal fun boundClipViewport(v:RollViewport,bounds:LongRange?,offset:Long,ppq:
     val visibleMin=maxOf(minimum,first-base.span+minOf(1.0,last-first))
     val visibleMax=maxOf(visibleMin,last-minOf(1.0,last-first))
     return base.copy(left=base.left.coerceIn(visibleMin,visibleMax))
+}
+/** Arrangement playback uses the clip window; navigating the source editor never resizes it.
+ * Project tick zero is the left edge even when a moved clip has a nonzero source offset. */
+internal fun sourceWorkspaceViewport(v:RollViewport,offset:Long,ppq:Int,duration:Long):RollViewport {
+    val minLeft=-offset.toDouble()
+    val base=v.clamped(ppq,duration,minLeft)
+    val limit=maxOf(minLeft,0x0fffffffL.toDouble()-offset-base.span)
+    return base.copy(left=v.left.coerceIn(minLeft,limit))
 }
 internal fun RollViewport.projectStart(offset:Long):Long =
     kotlin.math.floor(left+offset).toLong().coerceAtLeast(0L)

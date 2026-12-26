@@ -1,5 +1,8 @@
 package game.papiano.midieditor
 
+import game.papiano.midieditor.midi.OwnedMidiNote
+import game.papiano.midieditor.midi.ClipNoteSpan
+import game.papiano.midieditor.midi.MidiNote
 import game.papiano.midieditor.midi.MidiClip
 import game.papiano.midieditor.midi.MidiCodec
 import game.papiano.midieditor.midi.MidiProject
@@ -63,6 +66,10 @@ class ProjectStore(private val directory: File) {
                     writeClips(data,opened.project.clipLayout.map { it.copy(trackId=rows.getValue(it.trackId)) })
                 }
                 opened.committedTakeId?.let{data.writeInt(TAKE_MAGIC);data.writeUTF(it)}
+                if(opened.project.ownedNotes.isNotEmpty()){
+                    val rows=opened.project.tracks.mapIndexed{i,t->t.id to i.toLong()}.toMap()
+                    writeOwned(data,opened.project.ownedNotes.map{o->o.copy(note=o.note.copy(trackId=rows.getValue(o.note.trackId),offTrackId=rows.getValue(o.note.offTrackId)))})
+                }
                 data.flush()
                 output.fd.sync()
             }
@@ -82,7 +89,10 @@ class ProjectStore(private val directory: File) {
         val metadata=readMetadata(it);val clips=metadata.first
         val source=MidiCodec.read(bytes,name)
         require(clips.all { c->c.trackId>=0L && c.trackId<source.tracks.size.toLong() }) { "Invalid stored clip track" }
-        val restored=source.copy(clipLayout=clips,committedTakeId=metadata.second)
+        var fresh=source.tracks.maxOf{t->t.events.maxOfOrNull{e->e.id}?:-1L}
+        val restored=source.copy(clipLayout=clips,committedTakeId=metadata.second,ownedNotes=metadata.third.map{o->
+            o.copy(note=o.note.copy(onEventId=++fresh,offEventId=++fresh))
+        })
         // Load prepares the arranged playback snapshot on the caller's storage worker.
         // Invalid arrangements surface in the import/open error path, never during gestures.
         restored.playbackView()
@@ -129,6 +139,7 @@ class ProjectStore(private val directory: File) {
                     val metadata=readMetadata(input)
                     if(metadata.first.isNotEmpty())writeClips(output,metadata.first)
                     metadata.second?.let{output.writeInt(TAKE_MAGIC);output.writeUTF(it)}
+                    if(metadata.third.isNotEmpty())writeOwned(output,metadata.third)
                     output.flush()
                     raw.fd.sync()
                 }
@@ -162,7 +173,7 @@ class ProjectStore(private val directory: File) {
         if(first<0)return null
         return (first shl 24) or (input.readUnsignedByte() shl 16) or (input.readUnsignedByte() shl 8) or input.readUnsignedByte()
     }
-    private fun readMetadata(input:DataInputStream):Pair<List<MidiClip>,String?> {
+    private fun readMetadata(input:DataInputStream):Triple<List<MidiClip>,String?,List<OwnedMidiNote>> {
         var magic=trailer(input)
         val clips=if(magic==CLIP_MAGIC || magic==CLIP_MAGIC_2 || magic==CLIP_MAGIC_3){
             val owners=magic==CLIP_MAGIC_3
@@ -171,8 +182,37 @@ class ProjectStore(private val directory: File) {
             List(n){ val c=MidiClip(input.readLong(),input.readLong(),input.readLong(),input.readLong(),input.readLong(),input.readLong(),input.readLong());if(extended)c.copy(automationOrigin=input.readLong(),deleted=input.readBoolean(),pedalOwner=owners && input.readBoolean()) else c }.also{magic=trailer(input)}
         }else emptyList()
         val take=if(magic==TAKE_MAGIC)input.readUTF().also{require(UUID.fromString(it).toString()==it);magic=trailer(input)}else null
+        val notes=if(magic==OWN_MAGIC)readOwned(input).also{magic=trailer(input)}else emptyList()
         require(magic==null){"Invalid project metadata"}
-        return clips to take
+        return Triple(clips,take,notes)
+    }
+    private fun writeOwned(out:DataOutputStream,notes:List<OwnedMidiNote>){
+        val size=notes.sumOf{33L+24L*it.spans.size}
+        require(size<=MAX_MIDI_BYTES){"Private notes exceed the project limit"}
+        out.writeInt(OWN_MAGIC);out.writeInt(notes.size)
+        for(o in notes){
+            val n=o.note
+            out.writeInt(n.trackId.toInt());out.writeInt(n.offTrackId.toInt())
+            out.writeLong(n.startTick);out.writeLong(n.endTick)
+            out.writeByte(n.channel);out.writeByte(n.key);out.writeByte(n.velocity)
+            out.writeByte(o.offCommand);out.writeByte(o.releaseVelocity);out.writeInt(o.spans.size)
+            for(span in o.spans){out.writeLong(span.clipId);out.writeLong(span.from);out.writeLong(span.until)}
+        }
+    }
+    private fun readOwned(input:DataInputStream):List<OwnedMidiNote>{
+        val count=input.readInt()
+        require(count in 1..minOf(MidiCodec.MAX_EVENTS/2,MAX_MIDI_BYTES/57)){"Invalid private note count"}
+        var budget=MAX_MIDI_BYTES.toLong()
+        return List(count){i->
+            val on=input.readInt().toLong();val off=input.readInt().toLong()
+            val start=input.readLong();val end=input.readLong()
+            val ch=input.readUnsignedByte();val key=input.readUnsignedByte();val vel=input.readUnsignedByte()
+            val command=input.readUnsignedByte();val release=input.readUnsignedByte();val spans=input.readInt()
+            budget-=33L+24L*spans
+            require(spans in 1..65536 && budget>=0){"Invalid private note spans"}
+            OwnedMidiNote(MidiNote(on,i.toLong()*2,i.toLong()*2+1,ch,key,start,end,vel,off),command,release,
+                List(spans){ClipNoteSpan(input.readLong(),input.readLong(),input.readLong())})
+        }
     }
     private fun journal(id:String)=File(directory,file(id).name+".take")
 
@@ -227,6 +267,7 @@ class ProjectStore(private val directory: File) {
     }
 
     companion object {
+        private const val OWN_MAGIC = 0x4f574e31 // OWN1 private clip-local notes
         private const val TAKE_MAGIC = 0x54414b31 // TAK1
         private const val CLIP_MAGIC_3 = 0x434c5033 // CLP3: durable canonical pedal ownership
         private const val CLIP_MAGIC_2 = 0x434c5032 // CLP2: retain pedal inheritance across split

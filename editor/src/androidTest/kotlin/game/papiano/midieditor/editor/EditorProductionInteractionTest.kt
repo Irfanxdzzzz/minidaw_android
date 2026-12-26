@@ -166,20 +166,20 @@ class EditorProductionInteractionTest {
         desc("Velocity lane.").assertDoesNotExist()
         val closedRoll=roll.fetchSemanticsNode().boundsInRoot
         val g=closed.fetchSemanticsNode().boundsInRoot
-        val corner=desc("Swipe down to close piano roll").fetchSemanticsNode().boundsInRoot
+        val minimize=desc("Swipe down to close piano roll").assertHasClickAction().fetchSemanticsNode().boundsInRoot
+        val play=desc("Play project").fetchSemanticsNode().boundsInRoot
         val side=desc("Open settings drawer").fetchSemanticsNode().boundsInRoot
-        for ((label,h) in listOf("velocity" to g,"close" to corner,"settings" to side)) {
-            // The top close grip must not overlap playable pitch keys. Its
-            // width and accessible action remain large; the vertical target is the ruler.
-            val minHeight=if(label=="close")24f else 46f
+        // Minimize leaves the roll; Hide transport only collapses transport. They are distinct.
+        assertTrue("Minimize editor must immediately precede Play, outside the roll: $minimize / $play",
+            minimize.width>=47f*pxPerDp-1 && minimize.height>=47f*pxPerDp-1 &&
+            kotlin.math.abs(minimize.right-play.left)<=2f*pxPerDp && kotlin.math.abs(minimize.center.y-play.center.y)<=2f*pxPerDp &&
+            minimize.top>=closedRoll.bottom-1)
+        for ((label,h) in listOf("velocity" to g,"settings" to side)) {
             assertTrue("$label must be a reachable corner target, not a full-width bar: $h",
-                h.width in (47f*pxPerDp-1)..(56f*pxPerDp+1) && h.height >= minHeight*pxPerDp-1)
-            if(label=="close")assertTrue("Close grip must stay inside the enlarged ruler: $h",h.height<=40f*pxPerDp+1)
+                h.width in (47f*pxPerDp-1)..(56f*pxPerDp+1) && h.height >= 46f*pxPerDp-1)
         }
         assertTrue("Hidden velocity must not reserve a lane below piano roll: $g / $closedRoll",
             g.bottom <= closedRoll.bottom+2 && g.top < closedRoll.bottom && g.center.x < closedRoll.left+closedRoll.width*.25f)
-        assertTrue("Corner close control must overlay piano rail, not a separate top bar: $corner / $closedRoll",
-            corner.bottom > closedRoll.top+1 && corner.center.x < closedRoll.left+closedRoll.width*.25f)
         assertTrue("A closed drawer must not reserve a strip outside the roll: $side / $closedRoll",
             side.center.x <= closedRoll.right+1 && side.center.x > closedRoll.center.x && side.center.y in closedRoll.top..closedRoll.bottom)
         visualEvidence("default-roll-overlay-grips")
@@ -1045,6 +1045,9 @@ class EditorProductionInteractionTest {
         rule.onNodeWithText("Save event").performClick()
         rule.waitUntil(10_000) { events().first().second == 100 }
         visualEvidence("full-height-sustain-pedal")
+        val minimizePedal=desc("Swipe down to close sustain editor").fetchSemanticsNode().boundsInRoot
+        val pedalPlay=desc("Play project").fetchSemanticsNode().boundsInRoot
+        assertTrue("Pedal minimize must also sit directly left of Play",kotlin.math.abs(minimizePedal.right-pedalPlay.left)<=2f*pxPerDp && kotlin.math.abs(minimizePedal.center.y-pedalPlay.center.y)<=2f*pxPerDp)
         desc("Swipe down to close sustain editor").performClick()
         for (label in listOf("Track 1: Piano","Track 2: Left Hand","Track 3: Sustain Pedal")) {
             val node=desc(label).assertIsDisplayed().fetchSemanticsNode()
@@ -1671,9 +1674,9 @@ class EditorProductionInteractionTest {
         val xb=(v.gutter-4f*pxPerDp).roundToInt().coerceIn(0,pm.width-1)
         val different=(maxOf(v.ruler+1,pane.height*.18f).roundToInt() until (pane.height*.77f).roundToInt()).count{y->
             val a=pm[xa,y];val b=pm[xb,y]
-            (a.red<.40f&&b.red>.65f)||(b.red<.40f&&a.red>.65f)
+            a.red<.40f&&b.red>.65f
         }
-        assertTrue("Expected physical short black keys, not full-width zebra bands: $different scan lines",different>=6)
+        assertTrue("Expected black keys on the left, ending before the white key faces beside grid: $different scan lines",different>=6)
         rule.onNodeWithText("Piano ·",substring=true,useUnmergedTree=true).assertDoesNotExist()
         rule.onNodeWithText("Back",useUnmergedTree=true).assertIsDisplayed()
         val back=desc("Back to arrangement").assertHasClickAction()
@@ -1685,7 +1688,7 @@ class EditorProductionInteractionTest {
         desc("Back to projects").assertHasClickAction()
     }
 
-    @Test fun physicalBilateralNoteBracketsAndLastCommittedLength(){
+    @Test fun physicalBilateralEdgeGripsAndLastCommittedLength(){
         enter(duration=960L)
         val original=changed.get().notes().single()
         val ink=waitForInk()
@@ -1760,45 +1763,25 @@ class EditorProductionInteractionTest {
         enter(duration=240L)
         val original=changed.get()
         val body=waitForInk()
-        try{
-            roll.performTouchInput{click(body.middle)}
-            awaitDesc("Copy")
-            desc("Copy").performScrollTo().assertIsDisplayed().assertIsEnabled().performTouchInput{click(center)}
-            // The note-copy status message is intentionally transient (2.4s).
-            // Confirm the actual persistent, user-visible paste command instead:
-            // it exists only after the asynchronously captured clipboard is ready.
-            desc("Editing tools").assertIsDisplayed().assertIsEnabled().performClick()
-            val ready=hasText("Paste preview") and hasAnyAncestor(isDialog()) and isEnabled() and hasClickAction()
-            rule.waitUntil(10_000){rule.onAllNodes(ready).fetchSemanticsNodes().size==1}
-            rule.onNode(ready).performScrollTo().assertIsDisplayed()
-            dialogEvidence("ghost-real-clipboard-command-ready")
-            desc("Close menu").performClick()
-            rule.waitUntil(10_000){
-                rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
-                    rule.runOnIdle{rule.activity.window.decorView.hasWindowFocus()}
-            }
-            assertEquals(original,changed.get())
-        }catch(e:Throwable){
-            runCatching{dialogEvidence("ghost-copy-ready-failure")}
-            runCatching{
-                val roots=rule.onAllNodes(isRoot(),useUnmergedTree=true)
-                for(i in 0 until roots.fetchSemanticsNodes().size)
-                    roots[i].printToString().chunked(2400).forEach{android.util.Log.e("MiniDawClipboard","Copy root $i: $it")}
-            }
-            throw e
-        }
         val v=visible(roll);val w=roll.fetchSemanticsNode().boundsInRoot.width-v.gutter
         val x=(v.gutter+(3600-v.left)/v.span*w).toFloat()
         fun stage(){
-            roll.performTouchInput{longClick(Offset(x,body.middle.y))}
-            awaitDesc("Paste");desc("Paste").performClick()
-            awaitDesc("Confirm paste")
-            rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
-            rule.onNodeWithText("notes copied",substring=true).assertDoesNotExist()
+            if(rule.onAllNodesWithContentDescription("Copy").fetchSemanticsNodes().isEmpty()){
+                roll.performTouchInput{click(body.middle)}
+            }
+            awaitDesc("Copy")
+            desc("Copy").performScrollTo().assertIsDisplayed().assertIsEnabled().performTouchInput{click(center)}
+            // Copy alone must stage the actual preview, not a transient clipboard toast,
+            // and retain the two original MIDI events until explicit Place.
+            awaitDesc("Cancel paste")
             desc("Cancel paste").assertIsDisplayed()
             desc("Set paste position").assertIsDisplayed()
-            desc("Confirm paste").assertIsDisplayed()
+            desc("Confirm paste").assertIsDisplayed().assertIsNotEnabled()
             assertEquals(original,changed.get())
+            assertEquals(1 to 1,rawNoteCounts(MidiCodec.write(changed.get())))
+            roll.performTouchInput{click(Offset(x,body.middle.y))}
+            rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
+            rule.onNodeWithText("notes copied",substring=true).assertDoesNotExist()
         }
         stage()
         val distance=(960/v.span*w).toFloat()
@@ -1824,6 +1807,140 @@ class EditorProductionInteractionTest {
         desc("Project menu").performClick();rule.onNodeWithText("Undo").performScrollTo().performClick()
         rule.waitUntil(10_000){changed.get().notes()==original.notes()}
         assertEquals(1 to 1,rawNoteCounts(MidiCodec.write(changed.get())))
+    }
+
+    @Test fun parkedCopyAtPhysicalOutsideTapDoesNotPlayUntilManualRightExtension(){
+        val seed=MidiEditor(MidiProject.blank("Private clip source"))
+        val id=seed.project.tracks.first().id
+        seed.createClip(id,0L,1920L)
+        seed.insertNote(id,0,60,960L,1200L,88)
+        enter(initialFixture=seed.project)
+        fun starts(p:MidiProject)=p.notes().map{it.startTick}.sorted()
+        fun audible()=starts(changed.get().playbackView())
+        fun exported()=starts(MidiCodec.read(MidiCodec.write(changed.get())))
+        val original=changed.get()
+        val gates=original.clipsForTrack(id).map{it.startTick to it.endTick}
+        openTimelineClip(960L)
+        val body=waitForInk()
+        roll.performTouchInput{click(body.middle)}
+        awaitDesc("Copy")
+        desc("Copy").performScrollTo().performTouchInput{click(center)}
+        awaitDesc("Cancel paste")
+        val v=visible(roll)
+        val w=roll.fetchSemanticsNode().boundsInRoot.width-v.gutter
+        fun x(t:Long)=(v.gutter+((t-v.offset-v.left)/v.span*w)).toFloat()
+        // A short clip in a *wider* inherited viewport; tap the dim roll, not the
+        // toolbar, an exact-position shortcut or the first/last valid line.
+        val dest=2880L
+        assertTrue(x(dest)>x(1920)&&x(dest)<w+v.gutter)
+        roll.performTouchInput{click(Offset(x(dest),body.middle.y))}
+        rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
+        assertEquals(original,changed.get())
+        desc("Confirm paste").performTouchInput{click(center)}
+        rule.waitUntil(10_000){changed.get()!==original && changed.get().notes().size==2}
+        val parked=changed.get()
+        val source=parked.notes().single{it.startTick==dest}
+        assertEquals(60,source.key);assertEquals(88,source.velocity);assertEquals(0,source.channel)
+        assertEquals(3120L,source.endTick)
+        assertEquals(gates,parked.clipsForTrack(id).map{it.startTick to it.endTick})
+        assertEquals(listOf(960L),audible());assertEquals(listOf(960L),exported())
+        assertEquals(1 to 1,rawNoteCounts(MidiCodec.write(parked)))
+        rule.waitUntil(10_000){
+            val pix=roll.captureToImage().toPixelMap()
+            val yy=body.middle.y.toInt().coerceIn(0,pix.height-1)
+            val left=x(dest+45).toInt().coerceIn(0,pix.width-1)
+            val right=x(dest+195).toInt().coerceIn(left,pix.width-1)
+            (left..right).any{xx->val c=pix[xx,yy];c.red>.075f && c.red>c.green*1.25f && c.blue>c.green*1.06f}
+        }
+        visualEvidence("parked-copy-outside-clip-playback-gate")
+        desc("Back to arrangement").performClick();awaitDesc("MIDI arrangement.")
+        val timeline=desc("MIDI arrangement.")
+        val r=timeline.fetchSemanticsNode().boundsInRoot; val t=visible(timeline)
+        val y=desc("Track 1: Piano").fetchSemanticsNode().boundsInRoot.center.y-r.top
+        timeline.performTouchInput{click(Offset(((960L-t.left)/t.span*r.width).toFloat(),y))}
+        awaitDesc("Resize clip")
+        desc("Resize clip").performScrollTo().performClick()
+        exactField("End tick").performScrollTo().performTextClearance()
+        exactField("End tick").performTextInput("3360")
+        rule.onNodeWithText("Apply").performScrollTo().performClick()
+        rule.waitUntil(10_000){changed.get().clipsForTrack(id).single().endTick==3360L}
+        assertEquals(listOf(960L,2880L),audible());assertEquals(audible(),exported())
+        assertEquals(2 to 2,rawNoteCounts(MidiCodec.write(changed.get())))
+        // Undo only the extension first: the parked note is still present, never
+        // audible. Undo Place separately: original raw project is restored.
+        desc("Project menu").performClick();rule.onNodeWithText("Undo").performScrollTo().performClick()
+        rule.waitUntil(10_000){starts(changed.get())==listOf(960L,2880L) && audible()==listOf(960L)}
+        assertEquals(listOf(960L),exported())
+        desc("Project menu").performClick();rule.onNodeWithText("Undo").performScrollTo().performClick()
+        rule.waitUntil(10_000){changed.get().notes()==original.notes()}
+        assertEquals(gates,changed.get().clipsForTrack(id).map{it.startTick to it.endTick})
+        assertArrayEquals(MidiCodec.write(original),MidiCodec.write(changed.get()))
+    }
+
+    @Test fun parkedNoteCannotLeakIntoSplitSiblingWithSameSourceTime(){
+        val e=MidiEditor(MidiProject.blank("Sibling isolation"))
+        val row=e.project.tracks.first().id
+        val left=e.createClip(row,0,2880)
+        e.insertNote(row,0,60,480,600,95);e.insertNote(row,0,60,1800,1920,87)
+        e.splitClip(row,left,960)
+        e.moveClip(row,e.project.clipsForTrack(row).maxBy{it.startTick}.id,3840)
+        val baseline=MidiCodec.write(e.project)
+        enter(initialFixture=e.project);openTimelineClip(480L)
+        val body=waitForInk()
+        roll.performTouchInput{click(body.middle)}
+        awaitDesc("Copy");desc("Copy").performScrollTo().performTouchInput{click(center)}
+        awaitDesc("Cancel paste")
+        fun sourceX(t:Long):Float{
+            val v=visible(roll);val w=roll.fetchSemanticsNode().boundsInRoot.width-v.gutter
+            return (v.gutter+(t-v.left)/v.span*w).toFloat()
+        }
+        val destX=sourceX(1200L)
+        roll.performTouchInput{click(Offset(destX,body.middle.y))}
+        rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
+        desc("Confirm paste").performTouchInput{click(center)}
+        rule.waitUntil(10_000){changed.get().notes().size==3}
+        val parked=changed.get()
+        // Baseline and parked file have identical audible notes, program and automation.
+        assertArrayEquals(baseline,MidiCodec.write(parked))
+        desc("Back to arrangement").performClick();awaitDesc("MIDI arrangement.")
+        openTimelineClip(4680L)
+        val sibling=waitForInk()
+        val otherX=sourceX(1260L);val validX=sourceX(1860L)
+        val y=sibling.middle.y.toInt()
+        val pix=roll.captureToImage().toPixelMap()
+        assertTrue("Both source positions must be on the visible piano roll",otherX>visible(roll).gutter && validX<pix.width)
+        assertTrue("Actual sibling note expected here",isNote(pix[validX.toInt(),y]))
+        assertFalse("Other clip's private copy leaked into sibling grid",isNote(pix[otherX.toInt(),y]))
+        roll.performTouchInput{longClick(Offset(otherX,sibling.middle.y))}
+        awaitDesc("Paste")
+        desc("Copy").assertDoesNotExist()
+        assertEquals(parked,changed.get())
+        visualEvidence("sibling-notes-private-from-adjacent-clip")
+    }
+
+    @Test fun arrangementCopyClipImmediatelyStagesOneIndependentDuplicate(){
+        val seed=MidiEditor(MidiProject.blank("Arrangement direct copy"))
+        val id=seed.project.tracks.first().id
+        seed.createClip(id,0L,1920L);seed.insertNote(id,0,60,480,720,91)
+        enter(initialFixture=seed.project)
+        val original=changed.get();val timeline=desc("MIDI arrangement.")
+        val v=visible(timeline);val r=timeline.fetchSemanticsNode().boundsInRoot
+        val y=desc("Track 1: Piano").fetchSemanticsNode().boundsInRoot.center.y-r.top
+        fun tap(tick:Long)=timeline.performTouchInput{click(Offset(((tick-v.left)/v.span*r.width).toFloat(),y))}
+        tap(960L);awaitDesc("Copy clip")
+        desc("Copy clip").performScrollTo().performTouchInput{click(center)}
+        awaitDesc("Cancel paste")
+        assertEquals(original,changed.get())
+        tap(3840L)
+        rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
+        assertEquals(original,changed.get());desc("Confirm paste").performTouchInput{click(center)}
+        rule.waitUntil(10_000){changed.get().clipsForTrack(id).size==2}
+        assertEquals(listOf(0L to 1920L,3840L to 5760L),changed.get().clipsForTrack(id).sortedBy{it.startTick}.map{it.startTick to it.endTick})
+        val notes=MidiCodec.read(MidiCodec.write(changed.get())).notes().sortedBy{it.startTick}
+        assertEquals(listOf(480L,4320L),notes.map{it.startTick});assertTrue(notes.all{it.endTick-it.startTick==240L&&it.key==60&&it.velocity==91&&it.channel==0})
+        desc("Project menu").performClick();rule.onNodeWithText("Undo").performScrollTo().performClick()
+        rule.waitUntil(10_000){changed.get().clipsForTrack(id).size==1}
+        assertArrayEquals(MidiCodec.write(original),MidiCodec.write(changed.get()))
     }
 
     @Test fun recordedNotesOnlyTakeLeavesImportedBackingPedalEditableAndOwnedByBacking(){
@@ -2031,7 +2148,7 @@ class EditorProductionInteractionTest {
         roll.performTouchInput{click(note.middle)}
         awaitDesc("Copy")
         desc("Copy").performClick()
-        rule.waitUntil(10_000){rule.onAllNodesWithText("1 notes copied.",substring=true).fetchSemanticsNodes().isNotEmpty()}
+        awaitDesc("Cancel paste"); desc("Cancel paste").performClick()
         desc("Back to arrangement").performClick()
         val ruler=arrangementRuler
         ruler.performTouchInput{click(Offset(width*5760f/15360f+1f,height-2f))}
@@ -2129,7 +2246,7 @@ class EditorProductionInteractionTest {
         awaitDesc("Copy")
         desc("Editing tools").performClick()
         rule.onNode(hasText("Copy 1 notes") and hasAnyAncestor(isDialog())).performScrollTo().performClick()
-        rule.waitUntil(10_000){rule.onAllNodesWithText("1 notes copied.",substring=true).fetchSemanticsNodes().isNotEmpty()}
+        awaitDesc("Cancel paste"); desc("Cancel paste").performClick()
         openTimelineClip(480)
         menuTool("Edit notes")
         awaitFirstRow("C4 • tick 120")

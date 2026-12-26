@@ -49,7 +49,7 @@ class TakeProjectionOrderTest {
         again.moveClip(take,c.id,300)
         assertEquals(listOf(300L to 98,600L to 0),cc(again.project))
     }
-    @Test fun pasteAtArrangementCursorUsesTheTargetRowsOwnOffsetAndRejectsGaps() {
+    @Test fun pasteAtArrangementCursorUsesTheTargetRowsOwnOffsetAndParksNotesInGaps() {
         val e=MidiEditor(MidiProject.blank("Paste"));val t=e.project.tracks.single().id
         e.createClip(t,0,480);val n=e.insertNote(t,0,60,10,50,88)
         val copied=MidiClipboard.capture(e.project,setOf(n.onEventId))
@@ -58,8 +58,13 @@ class TakeProjectionOrderTest {
         assertEquals(120L,result.startTick)
         assertEquals(2040L,e.project.playbackView().notes().single{it.key==66}.startTick)
         val before=e.project
-        assertThrows(IllegalArgumentException::class.java){e.pasteFrame(copied,t,2500,67,timeline=true)}
-        assertSame(before,e.project)
+        val parked=e.pasteFrame(copied,t,2500,67,timeline=true).single()
+        assertEquals(580L,parked.startTick)
+        assertTrue(e.project.visibleParts(parked).isEmpty())
+        assertArrayEquals(MidiCodec.write(before),MidiCodec.write(e.project))
+        e.resizeClip(t,0,1920,2550)
+        assertEquals(2500L,e.project.playbackView().notes().single{it.key==67}.startTick)
+        assertTrue(e.undo());assertTrue(e.undo());assertSame(before,e.project)
     }
     @Test fun arrangementCopyPreservesRelativeAudibleTimeAndClippedReleaseAcrossRows() {
         val e=MidiEditor(MidiProject.blank("Two offsets"));val a=e.project.tracks.single().id

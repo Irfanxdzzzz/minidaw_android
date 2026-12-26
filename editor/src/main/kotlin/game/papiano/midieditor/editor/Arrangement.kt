@@ -111,8 +111,7 @@ internal fun explicitRailClip(layout:List<MidiClip>,trackId:Long,tick:Long):Expl
 internal class TrackProjection(model:MidiProject,trackId:Long) {
     private val notes=model.noteIndex.notesForTrack(trackId)
     val blocks:List<MidiPreviewBlock> = model.clipsForTrack(trackId).sortedBy{it.startTick}.map{c->
-        val a=max(c.sourceStart,c.sourceAt(c.startTick));val b=min(c.sourceEnd,c.sourceAt(c.endTick))
-        MidiPreviewBlock(c.startTick,c.endTick,if(b>a)model.noteIndex.query(trackId,a,b)else emptyList(),c)
+        MidiPreviewBlock(c.startTick,c.endTick,model.visibleClipNotes(trackId,c.id),c)
     }
     val keyRange:Pair<Int,Int> = run {
         val low=notes.minOfOrNull{it.key}?:48
@@ -1024,10 +1023,13 @@ internal fun ArrangementScreen(
                                             val d=if(snapDrop)MidiFrame.snapDelta(raw,editGrid)else raw
                                             val shifted=c.startTick.toDouble()+d
                                             val length=c.endTick-c.startTick
+                                            val pedal=now.model.sustainChannelForTrack(c.trackId)!=null
+                                            val leftLimit=if(pedal)maxOf(minStart,c.offset,c.timelineAt(c.sourceStart))else minStart
+                                            val rightLimit=if(pedal)minOf(maxEnd,c.timelineAt(c.sourceEnd),c.timelineAt(0x0fffffffL))else maxEnd
                                             val pair=when(dragPart){
                                                 DragPart.MOVE->{val a=shifted.roundToLong().coerceIn(minStart,maxEnd-length);a to a+length}
-                                                DragPart.LEFT->shifted.roundToLong().coerceIn(maxOf(minStart,c.offset,c.timelineAt(c.sourceStart)),c.endTick-1) to c.endTick
-                                                DragPart.RIGHT->c.startTick to (c.endTick.toDouble()+d).roundToLong().coerceIn(c.startTick+1,minOf(maxEnd,c.timelineAt(c.sourceEnd),c.timelineAt(0x0fffffffL)))
+                                                DragPart.LEFT->shifted.roundToLong().coerceIn(leftLimit,c.endTick-1) to c.endTick
+                                                DragPart.RIGHT->c.startTick to (c.endTick.toDouble()+d).roundToLong().coerceIn(c.startTick+1,rightLimit)
                                                 null->return
                                             }
                                             dragClip=ClipGesture(c,dragPart,pair.first,pair.second)
@@ -1118,8 +1120,7 @@ internal fun ArrangementScreen(
                                                                     else for(c in now.model.clipsForTrack(t.id)){
                                                                         val a=maxOf(start,c.startTick);val b=minOf(rightTick,c.endTick)
                                                                         if(b>a){
-                                                                            val x=maxOf(c.sourceStart,c.sourceAt(a));val y=minOf(c.sourceEnd,c.sourceAt(b))
-                                                                            if(y>x)now.model.noteIndex.query(t.id,x,y).forEach{add(it.onEventId)}
+                                                                            now.model.visibleClipNotes(t.id,c.id,a,b).forEach{add(it.onEventId)}
                                                                         }
                                                                     }
                                                                 }
@@ -1276,7 +1277,7 @@ internal fun ArrangementScreen(
                                 val live=dragClip?.takeIf{it.clip.id==exact.id&&it.clip.trackId==exact.trackId}
                                 val y=g.y(row);val r=Rect(g.x(live?.start?:exact.startTick),y+8.dp.toPx(),g.x(live?.end?:exact.endTick),y+g.row-8.dp.toPx())
                                 if(r.right>=0&&r.left<=size.width&&r.bottom>=0&&r.top<=size.height){
-                                    drawRect(Color.White,r.topLeft,r.size,style=Stroke(1.4.dp.toPx()));resizeBrackets(r)
+                                    drawRect(Color.White,r.topLeft,r.size,style=Stroke(1.4.dp.toPx()));resizeGrips(r)
                                 }
                             }
                         }

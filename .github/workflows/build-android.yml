@@ -1,4 +1,4 @@
-# Verify stable window-space double taps, cancellation, and durable clipboard regression gates [minidaw-ci].
+# Verify direct clipboard placement, clip-owned hidden notes, and interoperable SMF export [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:
@@ -168,6 +168,16 @@ jobs:
             reset_pixel_home_if_verified
             bash ./gradlew --no-daemon --console=plain --no-parallel --max-workers=1 --continue -Pandroid.testInstrumentationRunnerArguments.minidawEvidence=true ":$module:connectedDebugAndroidTest" || status=1
           done
+          # Independently decode the actual public document produced by the app's
+          # clean-emulator import/export flow. A missing artifact must fail the gate.
+          if timeout -k 2 12 "$adb" pull /sdcard/Download/minidaw-ui-evidence/interop-export.mid "$out/interop-export.mid" &&
+              java .github/scripts/VerifyInteroperableMidi.java "$out/interop-export.mid" > "$out/interop-jdk.txt" 2>&1; then
+            cat "$out/interop-jdk.txt"
+          else
+            cat "$out/interop-jdk.txt" 2>/dev/null || true
+            echo "::error::Independent SMF interoperability verification failed"
+            status=1
+          fi
           reset_pixel_home_if_verified
           python3 .github/scripts/smoke-installed-performance.py "$adb" app/build/outputs/apk/performance/app-performance.apk "$out" || status=1
           # A platform-only dialog acknowledgment never exempts the subject under test
