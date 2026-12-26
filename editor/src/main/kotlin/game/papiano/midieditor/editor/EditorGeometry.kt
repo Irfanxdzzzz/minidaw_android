@@ -63,7 +63,16 @@ internal fun isBlack(key:Int)=when(key.mod(12)){1,3,6,8,10->true;else->false}
 
 // The backs of the keys are on the outside (left). At the playing edge beside
 // the grid, an accidental row exposes the faces of both neighbouring naturals.
-internal const val RailBlackEnd = .57f
+internal const val RollKeyWidth = 42f
+internal const val RailBlackEnd = .66f
+
+internal enum class RollPinchAxis { TIME, PITCH, BOTH }
+
+internal fun rollPinchAxis(dx:Float,dy:Float):RollPinchAxis = when {
+    kotlin.math.abs(dx)>kotlin.math.abs(dy)*1.6f -> RollPinchAxis.TIME
+    kotlin.math.abs(dy)>kotlin.math.abs(dx)*1.6f -> RollPinchAxis.PITCH
+    else -> RollPinchAxis.BOTH
+}
 internal fun railPitch(rowKey:Int, fractionDown:Float, fractionAcross:Float):Int =
     if(!isBlack(rowKey)||fractionAcross<=RailBlackEnd)rowKey
     else if(fractionDown<.5f)rowKey+1 else rowKey-1

@@ -153,6 +153,7 @@ class AppModel(application: Application, private val exportState: SavedStateHand
         // Prime each reused per-track ID table before a selection or edit.
         project.tracks.forEach { track ->
             notes.notesForTrack(track.id).firstOrNull()?.let { notes.byId(it.onEventId) }
+            if (track.hasChannelEvents) project.clipsForTrack(track.id)
         }
         project.controlIndex
         project.durationTicks

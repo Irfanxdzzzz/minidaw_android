@@ -13,7 +13,7 @@ class ResponsiveGeometryPolicyTest {
             assertEquals(176f,arrangementRailDp(width,1f),.001f)
             assertEquals(76f,arrangementRowDp(height,1f),.001f)
             assertEquals(252f,inspectorContentDp(width,1f),.001f)
-            assertFalse(transportNeedsScroll(width,48f,false))
+            assertFalse(transportNeedsScroll(width,48f))
         }
     }
 
@@ -27,8 +27,8 @@ class ResponsiveGeometryPolicyTest {
                     assertTrue("Invalid rail $width $usable $rail",rail in 48f..usable)
                     assertTrue("Invalid inspector $width $usable $inspector",inspector in 48f..usable)
                     if(usable>=360f)assertTrue("Inspector swallowed editing workspace $width $usable",usable-inspector>=192f)
-                    if(usable<444f)assertTrue("Compact transport cannot squeeze/drop 48dp buttons",transportNeedsScroll(usable,62f,false))
-                    if(usable>=650f)assertFalse("Full width should fit transport",transportNeedsScroll(usable,80f,false))
+                    if(usable<374f)assertTrue("Compact transport cannot squeeze/drop 48dp buttons",transportNeedsScroll(usable,62f))
+                    if(usable>=650f)assertFalse("Full width should fit transport",transportNeedsScroll(usable,80f))
                     for(height in listOf(180f,240f,480f,1080f))assertTrue(arrangementRowDp(height,font)>=48f)
                 }
             }

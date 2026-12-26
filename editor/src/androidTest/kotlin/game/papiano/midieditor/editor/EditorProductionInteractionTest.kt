@@ -157,7 +157,63 @@ class EditorProductionInteractionTest {
         return checkNotNull(found)
     }
 
-    @Test fun velocityUsesLargeScreenAreaAndCanRestoreTransportWithLargeText() {
+    @Test fun importedChannelsKeepRailActionsReachableAndOnlyDeliberateTapsInsertNotes() {
+        val source=MidiEditor(MidiProject.blank("Imported channels"))
+        val piano=source.project.tracks.first().id
+        val later=source.addTrack("Later channel",4)
+        source.insertNote(piano,0,60,960L,3840L,100)
+        source.insertNote(later,4,72,960L,3840L,100)
+        source.setControl(piano,0,1100L,64,100)
+        source.setControl(piano,0,3300L,64,0)
+        source.moveTrack(later,0)
+        val imported=MidiCodec.read(MidiCodec.write(source.project))
+        enter(initialFixture=imported)
+        val timeline=desc("MIDI arrangement.")
+        val row=desc("Track 1: Piano").assertIsDisplayed()
+        val pedal=desc("Existing Sustain CC64 on channel 1").assertIsDisplayed()
+        val laterRow=desc("Track 2: Later channel").assertIsDisplayed()
+        assertTrue(row.fetchSemanticsNode().boundsInRoot.bottom<=pedal.fetchSemanticsNode().boundsInRoot.top+1)
+        assertTrue(pedal.fetchSemanticsNode().boundsInRoot.bottom<=laterRow.fetchSemanticsNode().boundsInRoot.top+1)
+
+        fun openClip(){
+            val view=visible(timeline)
+            val bounds=timeline.fetchSemanticsNode().boundsInRoot
+            val y=row.fetchSemanticsNode().boundsInRoot.center.y-bounds.top
+            timeline.performTouchInput{click(Offset(((1920L-view.left)/view.span*width).toFloat(),y))}
+            awaitDesc("Edit")
+        }
+
+        openClip()
+        row.performTouchInput{click(center)}
+        awaitDesc("More")
+        desc("More").performScrollTo().performClick()
+        rule.onNodeWithText("Delete channel 1").performScrollTo().assertIsEnabled()
+        rule.onNodeWithContentDescription("Close menu").performClick()
+        desc("Add channel").assertIsEnabled().performClick()
+        rule.onNodeWithText("Create MIDI channel").assertIsDisplayed()
+        rule.onNodeWithText("Cancel").performClick()
+
+        openClip()
+        desc("Edit").performClick()
+        awaitDesc("Piano roll.")
+        val before=changed.get().notes().size
+        roll.performTouchInput{
+            down(Offset(width*.40f,height*.80f))
+            moveBy(Offset(0f,-8f*pxPerDp))
+            up()
+        }
+        rule.runOnIdle{assertEquals(before,changed.get().notes().size)}
+        val view=visible(roll)
+        roll.performTouchInput{
+            val x=view.gutter+((1920L-view.offset-view.left)/view.span*(width-view.gutter)).toFloat()
+            click(Offset(x,height*.82f))
+        }
+        rule.waitUntil(10_000){changed.get().notes().size==before+1}
+        desc("Hide transport").assertDoesNotExist()
+        desc("Swipe down to close piano roll").assertDoesNotExist()
+    }
+
+    @Test fun velocityUsesLargeScreenAreaWithFixedTransportAndLargeText() {
         val height = mutableIntStateOf(350)
         enter(height = height, fontScale = 1.8f)
         desc("Swipe up to show piano keyboard").assertDoesNotExist()
@@ -166,14 +222,10 @@ class EditorProductionInteractionTest {
         desc("Velocity lane.").assertDoesNotExist()
         val closedRoll=roll.fetchSemanticsNode().boundsInRoot
         val g=closed.fetchSemanticsNode().boundsInRoot
-        val minimize=desc("Swipe down to close piano roll").assertHasClickAction().fetchSemanticsNode().boundsInRoot
-        val play=desc("Play project").fetchSemanticsNode().boundsInRoot
+        desc("Swipe down to close piano roll").assertDoesNotExist()
+        desc("Hide transport").assertDoesNotExist()
+        desc("Back to arrangement").assertHasClickAction()
         val side=desc("Open settings drawer").fetchSemanticsNode().boundsInRoot
-        // Minimize leaves the roll; Hide transport only collapses transport. They are distinct.
-        assertTrue("Minimize editor must immediately precede Play, outside the roll: $minimize / $play",
-            minimize.width>=47f*pxPerDp-1 && minimize.height>=47f*pxPerDp-1 &&
-            kotlin.math.abs(minimize.right-play.left)<=2f*pxPerDp && kotlin.math.abs(minimize.center.y-play.center.y)<=2f*pxPerDp &&
-            minimize.top>=closedRoll.bottom-1)
         for ((label,h) in listOf("velocity" to g,"settings" to side)) {
             assertTrue("$label must be a reachable corner target, not a full-width bar: $h",
                 h.width in (47f*pxPerDp-1)..(56f*pxPerDp+1) && h.height >= 46f*pxPerDp-1)
@@ -202,18 +254,12 @@ class EditorProductionInteractionTest {
         resize("Make panel taller")
         val newHeight = desc("Velocity lane.").fetchSemanticsNode().boundsInRoot.height
         assertTrue("resize action must move boundary", newHeight > oldHeight + 1)
-        desc("Hide transport").assertHasClickAction().performClick()
-        desc("Show transport").assertIsDisplayed()
-        desc("Play project").assertDoesNotExist()
+        desc("Play project").assertIsDisplayed()
         grip.performClick()
         rule.onNodeWithText("Expand velocity").performScrollTo().performClick()
         val expanded = desc("Velocity lane.").fetchSemanticsNode().boundsInRoot.height
         val measuredStage=rule.onNodeWithTag("evidence-stage").fetchSemanticsNode().boundsInRoot.height
         visualEvidence("velocity-expanded")
-        val tab=desc("Swipe up to restore transport").assertHasClickAction().captureToImage().toPixelMap()
-        val cx=tab.width/2
-        assertTrue("Collapsed restore grip has visible center ink",tab[cx,tab.height/2].red>.45f)
-        assertTrue("Large text must not bleed into the bottom of the strip",(0 until tab.width).none{x->tab[x,tab.height-1].red>.45f})
         val usable=expanded+roll.fetchSemanticsNode().boundsInRoot.height
         val diagnostic="expanded px=$expanded; measured stage px=$measuredStage; configured 350dp px=${350f*pxPerDp}; roll+velocity px=$usable; usableRatio=${expanded/usable}; density=$pxPerDp"
         android.util.Log.i("MiniDawFrame", "velocity-large-text $diagnostic")
@@ -222,7 +268,6 @@ class EditorProductionInteractionTest {
         rule.onNodeWithText("Restore velocity height").performScrollTo().performClick()
         val reduced = desc("Velocity lane.").fetchSemanticsNode().boundsInRoot.height
         assertTrue("expanded panel must restore", reduced < expanded)
-        desc("Show transport").assertHasClickAction().performClick()
         desc("Play project").assertIsDisplayed()
         grip.performClick()
         rule.onNodeWithText("Hide velocity lane").performScrollTo().performClick()
@@ -1073,10 +1118,8 @@ class EditorProductionInteractionTest {
         rule.onNodeWithText("Save event").performClick()
         rule.waitUntil(10_000) { events().first().second == 100 }
         visualEvidence("full-height-sustain-pedal")
-        val minimizePedal=desc("Swipe down to close sustain editor").fetchSemanticsNode().boundsInRoot
-        val pedalPlay=desc("Play project").fetchSemanticsNode().boundsInRoot
-        assertTrue("Pedal minimize must also sit directly left of Play",kotlin.math.abs(minimizePedal.right-pedalPlay.left)<=2f*pxPerDp && kotlin.math.abs(minimizePedal.center.y-pedalPlay.center.y)<=2f*pxPerDp)
-        desc("Swipe down to close sustain editor").performClick()
+        desc("Swipe down to close sustain editor").assertDoesNotExist()
+        desc("Back to arrangement").performClick()
         for (label in listOf("Track 1: Piano","Track 2: Left Hand","Track 3: Sustain Pedal")) {
             val node=desc(label).assertIsDisplayed().fetchSemanticsNode()
             assertTrue(node.config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription].contains("Channel 1"))
@@ -1127,7 +1170,6 @@ class EditorProductionInteractionTest {
         rule.waitUntil(10_000) { changed.get().tracks.size == 2 }
         assertEquals(setOf(0),channels())
         val beforeNewChannel=changed.get()
-        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasContentDescription("Add channel"))
         desc("Add channel").assertHasClickAction().performClick()
         rule.onNode(hasText("Create MIDI channel") and hasAnyAncestor(isDialog())).assertIsDisplayed()
         rule.onNodeWithText("1").assertIsNotEnabled()
@@ -1769,14 +1811,12 @@ class EditorProductionInteractionTest {
         assertEquals("An empty double tap may select a grid line, never create a clip",original,changed.get())
     }
 
-    @Test fun rulerSubSlopJitterKeepsDownLineAndHiddenTransportBodyStaysPut() {
+    @Test fun rulerSubSlopJitterKeepsDownLineAndWorkspaceStaysPut() {
         enter(emptyFixture=true)
         val timeline=desc("MIDI arrangement.")
         val ruler=arrangementRuler
         val original=changed.get()
-        desc("Hide transport").performClick()
-        awaitDesc("Swipe up to restore transport")
-        val hidden=timeline.fetchSemanticsNode().boundsInRoot
+        val beforeSeek=timeline.fetchSemanticsNode().boundsInRoot
         ruler.performTouchInput {
             val target=width*.25f
             down(Offset(target+1.5f*pxPerDp,height-2f))
@@ -1785,8 +1825,8 @@ class EditorProductionInteractionTest {
         rule.waitUntil(10_000){
             ruler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]=="Grid tick 3840"
         }
-        assertEquals("A stopped seek must preserve explicitly collapsed transport",hidden,timeline.fetchSemanticsNode().boundsInRoot)
-        desc("Swipe up to restore transport").assertIsDisplayed()
+        assertEquals("A stopped seek must preserve the layout of the arrangement",beforeSeek,timeline.fetchSemanticsNode().boundsInRoot)
+        desc("Play project").assertIsDisplayed()
         assertEquals(original,changed.get())
         // Gesture slop does not disable actual scrubbing: the intentional drag must seek.
         ruler.performTouchInput{
@@ -1796,8 +1836,8 @@ class EditorProductionInteractionTest {
         rule.waitUntil(10_000){
             ruler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]=="Grid tick 7680"
         }
-        assertEquals(hidden,timeline.fetchSemanticsNode().boundsInRoot)
-        visualEvidence("collapsed-transport-ruler-seek")
+        assertEquals(beforeSeek,timeline.fetchSemanticsNode().boundsInRoot)
+        visualEvidence("fixed-transport-ruler-seek")
     }
 
     private fun visible(node:SemanticsNodeInteraction)=node.fetchSemanticsNode().config[EditorViewportKey]
