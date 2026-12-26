@@ -19,7 +19,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-data class ProjectSession(val id: String)
+class ProjectSession(val id: String)
 
 class AppModel(application: Application, private val exportState: SavedStateHandle) : AndroidViewModel(application) {
     private val resolver = application.contentResolver
