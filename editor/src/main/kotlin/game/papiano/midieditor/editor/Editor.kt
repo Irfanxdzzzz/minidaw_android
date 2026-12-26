@@ -191,7 +191,6 @@ fun EditorScreen(
     var pianoShare by remember{mutableFloatStateOf(.22f)}
     var veloShare by remember{mutableFloatStateOf(.27f)}
     var sustainShare by remember{mutableFloatStateOf(.20f)}
-    var sustainOpen by remember{mutableStateOf(false)}
     val sustainPreference=remember{mutableStateMapOf<Int,Boolean>()}
     var follow by remember{mutableStateOf(false)}
     var ghost by remember{mutableStateOf(false)}
@@ -636,13 +635,11 @@ fun EditorScreen(
         else changeRoll(rollViewport.value.transform(.5,.5,.5,.5,factor,1.0,model.ppq,model.durationTicks,activeClip()?.let{-it.offset.toDouble()}?:0.0))
     }
     val ownsRecordedPedal=remember(modelPublication,channel){model.hasRecordedPedal(channel)}
+    val sustainOpen=sustainPreference[channel] ?: (ownsRecordedPedal || controlIndex.hasController(channel,64))
     val mixedHasTake=mixedPedalView&&ownsRecordedPedal
     val protectedInlinePedal=if(!sustainOpen)false else remember(modelPublication,channel,ownsRecordedPedal){
         val pedal=model.sustainTrackForChannel(channel)
         (pedal!=null&&model.clipLayout.any{it.trackId==pedal})||ownsRecordedPedal
-    }
-    LaunchedEffect(songView,automationView,channel,controlIndex){
-        if(!songView&&!automationView)sustainOpen=sustainPreference[channel]?:controlIndex.hasController(channel,64)
     }
     fun openLane(next:Lane){
         if(songView)openRoll(track.id)
@@ -650,7 +647,7 @@ fun EditorScreen(
             Lane.VELOCITY->velocityOpen=!velocityOpen
             Lane.SUSTAIN->{
                 if(recording)return
-                sustainOpen=!sustainOpen;sustainPreference[channel]=sustainOpen;sustainSelected=null
+                sustainPreference[channel]=!sustainOpen;sustainSelected=null
             }
         }
         contextTarget=null
@@ -1480,10 +1477,10 @@ fun EditorScreen(
             MenuAction("Hide velocity lane"){velocityOpen=false;dialog=null}
         ),{dialog=null})
         EditorDialog.CC_MENU -> if(protectedInlinePedal)ActionMenu("Sustain · playback view",listOf(
-            MenuAction("Edit channel pedal","Take pedal stays attached to its recording"){sustainOpen=false;sustainPreference[channel]=false;sustainSelected=null;dialog=null;openSustainChannel()},
-            MenuAction("Hide sustain track"){sustainOpen=false;sustainPreference[channel]=false;sustainSelected=null;dialog=null}
+            MenuAction("Edit channel pedal","Take pedal stays attached to its recording"){sustainPreference[channel]=false;sustainSelected=null;dialog=null;openSustainChannel()},
+            MenuAction("Hide sustain track"){sustainPreference[channel]=false;sustainSelected=null;dialog=null}
         ),{dialog=null}) else ActionMenu("Sustain",listOf(
-            MenuAction("Hide sustain track"){sustainOpen=false;sustainPreference[channel]=false;sustainSelected=null;dialog=null},
+            MenuAction("Hide sustain track"){sustainPreference[channel]=false;sustainSelected=null;dialog=null},
             MenuAction("Edit CC64 values"){dialog=EditorDialog.CC_LIST},
             MenuAction("Pedal on at cursor",enabled=!recording){ccEdit(null,if(automationView)sourceCursor()else cursorTick(),127);dialog=null},
             MenuAction("Pedal off at cursor",enabled=!recording){ccEdit(null,if(automationView)sourceCursor()else cursorTick(),0);dialog=null},
