@@ -1,4 +1,4 @@
-# 08:00 audit: arrangement timing, sustain ownership, instrument seek and editor actions.
+# 08:00 audit: verify deterministic double-tap cursor and exact exported pedal ticks.
 name: Verify Android editor and build APKs
 
 on:

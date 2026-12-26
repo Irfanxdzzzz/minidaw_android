@@ -873,7 +873,12 @@ fun EditorScreen(
                             onCreateClip={id,tick->
                                 createAt(id,tick,true)
                             },
-                            onOpenClip={clip->openRoll(clip.trackId,clip.sourceAt(clip.startTick),clip=clip)},
+                            onOpenClip={clip,marker->
+                                openRoll(clip.trackId,clip.sourceAt(marker?:clip.startTick),clip=clip)
+                                if(marker!=null&&!songView&&selectedClipId==clip.id){
+                                    if(playing)seek(marker)else setCursor(marker)
+                                }
+                            },
                             recordingPreview={recordedPreview},recordingTrack=recordTrackId,recordingChannel=recordChannel,
                             recordingStartTick=recordOriginTick,
                             interactionLocked=recording||transportPending||editBusy||takeCommitPending||takeFailure,

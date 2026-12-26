@@ -20,6 +20,7 @@ import game.papiano.midieditor.audio.SoundFontEngine
 import game.papiano.midieditor.midi.MidiProject
 import game.papiano.midieditor.midi.MidiEditor
 import game.papiano.midieditor.midi.MidiMessage
+import game.papiano.midieditor.midi.MidiCodec
 import org.junit.Rule
 import org.junit.Test
 import org.junit.Assert.*
@@ -213,15 +214,36 @@ class EditorScreenSmoke {
                 velocityBounds.right<=pedalBounds.left+1f || pedalBounds.right<=velocityBounds.left+1f)
             // Real tap, not direct SemanticsActions.OnClick: the visible pedal
             // control must win dispatch even with the adjacent velocity grip.
+            fun field()=rule.onNode(hasSetTextAction() and hasText("Tick"))
+            fun assertPedalCursor(expected:Long){
+                sustain.performTouchInput{click(center)}
+                rule.onNodeWithText("Edit CC64 values").performScrollTo().performClick()
+                rule.waitUntil(10_000){rule.onAllNodes(hasSetTextAction() and hasText("Tick")).fetchSemanticsNodes().isNotEmpty()}
+                field().assertTextContains(expected.toString())
+                rule.onNodeWithText("Cancel").performClick()
+            }
+            fun seekExact(tick:Long){
+                tools("View")
+                rule.onNodeWithText("Seek to tick").performScrollTo().performClick()
+                field().performTextClearance();field().performTextInput(tick.toString())
+                rule.onNodeWithText("Seek").performClick()
+                rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Editing tools") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
+            }
+            fun events(project:MidiProject)=project.timeline().mapNotNull{
+                val m=it.event.message as? MidiMessage.Channel
+                if(m?.channel==0 && m.command==0xb0 && m.data1==64)it.event.tick to m.data2 else null
+            }
+            // Entering on the half-bar body must set the marker, even if the first
+            // tap's background context lookup loses the race with the second tap.
+            assertPedalCursor(960)
             sustain.performTouchInput{click(center)}
             rule.onNodeWithText("Pedal on at cursor").performScrollTo().performClick()
-            rule.waitUntil(10_000){state.channelStateAt(0)[0].sustain==127}
+            rule.waitUntil(10_000){events(state)==listOf(960L to 127)}
             rule.runOnIdle {
-                assertEquals(127,state.channelStateAt(0)[0].sustain)
-                assertTrue(state.timeline().any {
-                    val m=it.event.message as? MidiMessage.Channel
-                    m?.channel==0 && m.command==0xb0 && m.data1==64 && m.data2==127
-                })
+                assertEquals(0,state.channelStateAt(0)[0].sustain)
+                assertEquals(127,state.channelStateAt(960)[0].sustain)
+                val wire=MidiCodec.read(MidiCodec.write(state))
+                assertEquals(listOf(960L to 127),events(wire))
             }
             // Open velocity too, without closing sustain. Their two independent
             // hit targets must remain in their own visual lanes, rather than
@@ -237,10 +259,18 @@ class EditorScreenSmoke {
             assertTrue("Both lanes must retain separate stacked controls: $openVelocity / $openSustain",
                 openSustain.bottom<=openVelocity.top+1f && actualSustain.bottom<=actualVelocity.top+1f &&
                     openVelocity.top>=actualVelocity.top-1f)
+            seekExact(1440);assertPedalCursor(1440)
             sustain.performTouchInput{click(center)}
             rule.onNodeWithText("Pedal off at cursor").performScrollTo().performClick()
-            rule.waitUntil(10_000){state.channelStateAt(0)[0].sustain==0}
-            rule.runOnIdle { assertEquals(0,state.channelStateAt(0)[0].sustain) }
+            val expected=listOf(960L to 127,1440L to 0)
+            rule.waitUntil(10_000){events(state)==expected}
+            rule.runOnIdle{
+                val wire=MidiCodec.read(MidiCodec.write(state))
+                assertEquals(expected,events(wire))
+                assertEquals(0,wire.channelStateAt(959)[0].sustain)
+                assertEquals(127,wire.channelStateAt(1439)[0].sustain)
+                assertEquals(0,wire.channelStateAt(1440)[0].sustain)
+            }
         } finally {engine.close()}
     }
 

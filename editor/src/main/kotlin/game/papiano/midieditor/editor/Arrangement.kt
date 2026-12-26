@@ -381,7 +381,7 @@ internal fun ArrangementScreen(
     cache:ArrangementCache=remember { ArrangementCache() },
     onClipChange:(ClipEdit,(Boolean)->Unit)->Unit={_,done->done(false)},
     onCreateClip:(Long,Long)->Unit={_,_->},
-    onOpenClip:((MidiClip)->Unit)?=null,
+    onOpenClip:((MidiClip,Long?)->Unit)?=null,
     onAddChannelTrack:(Int)->Unit={},
     onOpenSustain:(Int)->Unit={},
     recordingPreview:()->List<NewMidiNote> = {emptyList()},
@@ -656,7 +656,7 @@ internal fun ArrangementScreen(
                                         selectScope.launch {
                                             val block=withContext(Dispatchers.Default){projection.row(track.id).blockAt(at)}
                                             if(input.projection===projection&&ticket[0]==gen&&!isLocked){
-                                                if(block!=null){if(openClip!=null)openClip?.invoke(block.clip)else openAt(track.id,at)}
+                                                if(block!=null){if(openClip!=null)openClip?.invoke(block.clip,null)else openAt(track.id,at)}
                                             }
                                         }
                                         }
@@ -821,7 +821,10 @@ internal fun ArrangementScreen(
                                                     val c=exactClip
                                                     if(c!=null && input.projection===now.projection && ticket[0]==generation && !isLocked){
                                                         fixedFrame=null;dismissContext();choose(id)
-                                                        if(openClip!=null)openClip?.invoke(c)else openAt(id,rawTick)
+                                                        // Commit the same marker chosen by the first tap, whether
+                                                        // its asynchronous context lookup completed or was superseded.
+                                                        val marker=checkNotNull(lastTap).tick.coerceIn(c.startTick,c.endTick-1)
+                                                        if(openClip!=null)openClip?.invoke(c,marker)else openAt(id,marker)
                                                     }
                                                 } else {
                                                     val record=TapRecord(from,now.model.tracks[rowIndex].id,now.projection,lineAt(rawTick),exactClip?.id,last.uptimeMillis)
