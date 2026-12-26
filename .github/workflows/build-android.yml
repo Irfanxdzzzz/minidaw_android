@@ -1,4 +1,4 @@
-# Verify adaptive editor, real display profiles, keyboard/pointer input and all MIDI gates [minidaw-ci].
+# Verify responsive display matrix without skipped profiles and editor regression gates [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:
@@ -197,8 +197,13 @@ jobs:
             runner=game.papiano.midieditor.test/androidx.test.runner.AndroidJUnitRunner
             "$adb" shell pm list instrumentation | tr -d '\r' | tee "$out/responsive/instrumentation.txt" | grep -F "instrumentation:$runner (target=game.papiano.midieditor)" || exit 1
             profile_status=0
-            while read -r profile width height density; do
-              [[ -n "$profile" ]] || continue
+            profile_count=0
+            profiles=("FHD 1920 1080 240" "QHD 2560 1440 320" "UHD 3840 2160 320" "Tablet4x3 2048 1536 320")
+            # Do not attach the list to stdin: adb shell can consume the rest of
+            # a heredoc, silently skipping profiles. Each loop owns its own entry.
+            for spec in "${profiles[@]}"; do
+              read -r profile width height density <<< "$spec"
+              profile_count=$((profile_count + 1))
               echo "Checking $profile ${width}x${height} density=$density"
               "$adb" shell am force-stop game.papiano.midieditor || exit 1
               # Pixel-derived AVD natural display is portrait; user_rotation=1 gives
@@ -214,7 +219,7 @@ jobs:
                   -e minidawDisplayProfile "$profile" \
                   -e minidawDisplayWidth "$width" \
                   -e minidawDisplayHeight "$height" \
-                  -e minidawDisplayDensity "$density" "$runner" > "$out/responsive/$profile-result.txt" 2>&1 &&
+                  -e minidawDisplayDensity "$density" "$runner" < /dev/null > "$out/responsive/$profile-result.txt" 2>&1 &&
                   grep -Fq 'OK (1 test)' "$out/responsive/$profile-result.txt" &&
                   grep -Fq 'INSTRUMENTATION_CODE: -1' "$out/responsive/$profile-result.txt"; then
                 echo "$profile passed"
@@ -224,12 +229,15 @@ jobs:
                 profile_status=1
               fi
               "$adb" logcat -d -s MiniDawResponsiveDisplay:I > "$out/responsive/$profile-metrics.txt" 2>&1 || true
-            done <<'PROFILES'
-          FHD 1920 1080 240
-          QHD 2560 1440 320
-          UHD 3840 2160 320
-          Tablet4x3 2048 1536 320
-          PROFILES
+            done
+            [[ "$profile_count" -eq "${#profiles[@]}" ]] || profile_status=1
+            for spec in "${profiles[@]}"; do
+              read -r profile width height density <<< "$spec"
+              test -s "$out/responsive/$profile-result.txt" || profile_status=1
+              test -s "$out/responsive/$profile-display.txt" || profile_status=1
+              test -s "$out/responsive/$profile-metrics.txt" || profile_status=1
+              grep -Fq "$profile reopened bounds=" "$out/responsive/$profile-metrics.txt" || profile_status=1
+            done
             exit "$profile_status"
           ); then
             status=1

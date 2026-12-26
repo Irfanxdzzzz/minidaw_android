@@ -104,16 +104,7 @@ internal fun DrawScope.resizeGrips(rect:Rect,ink:Color=Color.White){
 internal fun hitResizeBracket(rect:Rect,p:Offset,radius:Float):NoteTransform?{
     val center=rect.center.y
     if(abs(p.y-center)>max(rect.height/2,radius*.42f))return null
-    val left=abs(p.x-rect.left);val right=abs(p.x-rect.right)
-    // Do not let a bracket's invisible radius engulf a wide note body.
-    val nearLeft=left<=radius && p.x<=rect.left+min(radius,rect.width*.25f)
-    val nearRight=right<=radius && p.x>=rect.right-min(radius,rect.width*.25f)
-    return when{
-        nearLeft&&nearRight->if(left<=right)NoteTransform.LEFT else NoteTransform.RIGHT
-        nearLeft->NoteTransform.LEFT
-        nearRight->NoteTransform.RIGHT
-        else->null
-    }
+    return horizontalResizePart(rect.left,rect.right,p.x,radius)
 }
 private class VelocityDraft(val ids:Set<Long>,val notes:List<MidiNote>,val value:Int)
 /** Roll + automation lanes observe the same playhead and note manipulation until commit. */

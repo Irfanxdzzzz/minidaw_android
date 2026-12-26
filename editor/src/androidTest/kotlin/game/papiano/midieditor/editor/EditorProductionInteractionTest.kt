@@ -236,13 +236,34 @@ class EditorProductionInteractionTest {
         val original = changed.get().notes().single()
         val body = waitForInk()
         assertTrue("fixture must exercise a note shorter than old 14dp resize cutoff", body.right - body.left < 14f * pxPerDp)
+        // Pixel scan gives integer pixel indices, not the geometric end of a
+        // ~five-pixel note. The last coloured pixel may sit in the middle (move)
+        // zone after responsive rail/inset changes alter fractional alignment.
+        // Keep the original raster-edge touch, not a manufactured exterior
+        // target. Measure the actual production rect to diagnose and assert
+        // classification under the subpixel guard. This is an unselected short note.
+        val view=visible(roll)
+        val gridWidth=roll.fetchSemanticsNode().boundsInRoot.width-view.gutter
+        fun x(tick:Long)=(view.gutter+(tick-view.left)/view.span*gridWidth).toFloat()
+        val left=x(original.startTick)
+        val end=maxOf(left+1.4f,x(original.endTick))
+        assertTrue("Short fixture must remain below the old 14dp cutoff",end-left<14f*pxPerDp)
+        assertTrue("Rendered note pixels must match the measured endpoint: ink=$body, rect=$left..${end}",
+            body.left>=left-2f&&body.right+1<=end+2f&&body.right+1>left&&kotlin.math.abs((body.right+1)-end)<=2f)
         val edge = Offset(body.right.toFloat(), body.middle.y)
+        assertTrue("Physical raster edge must be close to the rendered endpoint",kotlin.math.abs(edge.x-end)<=2f)
+        val part=horizontalResizePart(left,end,edge.x,14f*pxPerDp)
+        android.util.Log.i("MiniDawShortEdge","density=$pxPerDp, viewport=$view, grid=$gridWidth, rendered=$body, true=$left..$end, target=$edge, classified=$part")
+        visualEvidence("short-note-real-endpoint-before-hold")
+        assertEquals("Visible right raster pixel must be routed to the right endpoint",game.papiano.midieditor.midi.NoteTransform.RIGHT,part)
         roll.performTouchInput {
             down(edge); advanceEventTime(750); moveBy(Offset(20 * pxPerDp, 0f))
             moveBy(Offset(65 * pxPerDp, 0f)); up()
         }
         rule.waitUntil(10_000) { changed.get().notes().singleOrNull()?.endTick?.let { it > original.endTick } == true }
         val edited = changed.get().notes().single()
+        android.util.Log.i("MiniDawShortEdge","actual start/end: ${original.startTick}..${original.endTick} -> ${edited.startTick}..${edited.endTick}")
+        visualEvidence("short-note-real-endpoint-after-hold")
         assertEquals(original.startTick, edited.startTick); assertEquals(original.key, edited.key)
         assertEquals(original.channel, edited.channel); assertEquals(original.velocity, edited.velocity)
         assertEquals(original.onEventId, edited.onEventId)
@@ -250,8 +271,8 @@ class EditorProductionInteractionTest {
             desc("Project menu").performClick()
             rule.onNodeWithText(action).performScrollTo().performClick()
         }
-        history("Undo"); rule.waitUntil(10_000) { changed.get().notes().single().endTick == original.endTick }
-        history("Redo"); rule.waitUntil(10_000) { changed.get().notes().single().endTick == edited.endTick }
+        history("Undo"); rule.waitUntil(10_000) { changed.get().notes().single()==original }
+        history("Redo"); rule.waitUntil(10_000) { changed.get().notes().single()==edited }
     }
 
     /** Independent SMF scanner: count note-ons/offs even if an unpaired event

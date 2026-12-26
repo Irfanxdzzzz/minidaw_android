@@ -1,9 +1,34 @@
 package game.papiano.midieditor.editor
 
+import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToLong
 import game.papiano.midieditor.midi.MidiClip
+import game.papiano.midieditor.midi.NoteTransform
+
+/** Rect edges are in physical canvas pixels. A fractional-width MIDI note can end
+ * between pixel centers; allow the final colored pixel's coordinate to own its edge.
+ * Below six pixels only, admit at most 1.5px or 40% from either edge, preserving at
+ * least 20% of the note for MOVE. Medium/wide notes retain their exact old quarter
+ * and radius rules. Ownership between adjacent notes is decided by the caller. */
+internal fun horizontalResizePart(left:Float,right:Float,x:Float,radius:Float):NoteTransform? {
+    if(!left.isFinite()||!right.isFinite()||!x.isFinite()||!radius.isFinite()||right<left||radius<0f)return null
+    val width=right-left
+    if(!width.isFinite())return null
+    val quarter=width*.25f
+    val depth=min(radius,if(width<6f)min(width*.40f,max(quarter,1.5f)) else quarter)
+    val l=abs(x-left);val r=abs(x-right)
+    val nearLeft=l<=radius && x<=left+depth
+    val nearRight=r<=radius && x>=right-depth
+    return when {
+        nearLeft&&nearRight->if(l<=r)NoteTransform.LEFT else NoteTransform.RIGHT
+        nearLeft->NoteTransform.LEFT
+        nearRight->NoteTransform.RIGHT
+        else->null
+    }
+}
 
 /** All editing locations are MIDI ticks, not seconds or screen pixels. */
 internal data class RollGeometry(
