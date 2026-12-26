@@ -197,9 +197,11 @@ class EditorProductionInteractionTest {
         desc("Edit").performClick()
         awaitDesc("Piano roll.")
         val before=changed.get().notes().size
+        val initialView=visible(roll)
         roll.performTouchInput{
-            down(Offset(width*.40f,height*.80f))
-            moveBy(Offset(0f,-8f*pxPerDp))
+            val x=initialView.gutter+((1920L-initialView.offset-initialView.left)/initialView.span*(width-initialView.gutter)).toFloat()
+            down(Offset(x,height*.82f))
+            moveBy(Offset(0f,-6f*pxPerDp))
             up()
         }
         rule.runOnIdle{assertEquals(before,changed.get().notes().size)}
@@ -1957,7 +1959,7 @@ class EditorProductionInteractionTest {
         // Look at both ends of the usable rail, away from the first/last overlay
         // and the middle of octave labels. A structural black key must end on
         // white *within* the rail; drawing full-width stripes fails this test.
-        val xa=(v.gutter-48f*pxPerDp+4f*pxPerDp).roundToInt().coerceIn(0,pm.width-1)
+        val xa=(v.gutter-RollKeyWidth*pxPerDp+4f*pxPerDp).roundToInt().coerceIn(0,pm.width-1)
         val xb=(v.gutter-4f*pxPerDp).roundToInt().coerceIn(0,pm.width-1)
         val different=(maxOf(v.ruler+1,pane.height*.18f).roundToInt() until (pane.height*.77f).roundToInt()).count{y->
             val a=pm[xa,y];val b=pm[xb,y]
