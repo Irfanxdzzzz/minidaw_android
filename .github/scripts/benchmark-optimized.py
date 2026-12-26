@@ -144,7 +144,7 @@ def summarize_frames(raw):
             'small_sample':len(rows)<10,
             'ring_may_truncate':seen>=120}
 
-def surface_presentations(raw,reset):
+def surface_presentations(raw,reset,end_ns):
     """SurfaceFlinger's actual-present timestamps, if exposed for a verified layer."""
     lines=raw.splitlines()
     refresh=int(lines[0]) if lines and lines[0].strip().isdigit() else None
@@ -153,7 +153,7 @@ def surface_presentations(raw,reset):
         fields=line.split()
         if len(fields)!=3 or not all(x.isdecimal() for x in fields):continue
         desired,actual,ready=map(int,fields)
-        if reset is not None and reset<=desired<SENTINEL and reset<=actual<SENTINEL and 0<ready<SENTINEL:
+        if reset is not None and end_ns is not None and reset<=desired<=end_ns<SENTINEL and reset<=actual<=end_ns and 0<ready<SENTINEL:
             values.add(actual)
     times=sorted(values)
     rate=None
@@ -171,6 +171,23 @@ def parse_mem(raw):
         m = re.search(r'^\s*'+re.escape(k)+r':\s*(\d+)(?:\s+(\d+))?',raw,re.M)
         if m: result[k+' PSS KiB'] = int(m.group(1))
     return result
+
+def ime_visibility(raw):
+    # API35 InputMethodManagerService's current server-side visibility computer.
+    # If the server's state isn't dumped, fail closed rather than BACK into the dialog.
+    values=set(re.findall(r'\bmInputShown\s*=\s*(true|false)\b',raw))
+    if values=={'true'}:return True
+    if values=={'false'}:return False
+    return None
+
+def app_buffer_layer(listing):
+    # API35's --list uses RequestedLayerState{<name> parentId=...}, while older
+    # versions emit bare names. Exclude hex-prefixed window containers and input sinks.
+    bare=re.escape(PKG+'/'+ACTIVITY)+r'#\d+'
+    pattern=re.compile(r'(?:RequestedLayerState\{('+bare+r') parentId=\d+[^}]*\}|('+bare+r'))')
+    names={m.group(1) or m.group(2) for line in listing.splitlines()
+           if (m:=pattern.fullmatch(line.strip()))}
+    return next(iter(names)) if len(names)==1 else None
 
 def bounds(n):
     m = re.fullmatch(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',n.get('bounds',''))
@@ -232,6 +249,36 @@ class Bench:
         self.cmd('shell','input','tap',*pt)
     def goto(self,label=None,**kw):
         self.tap(center(self.find(label,**kw)))
+    def dismiss_move_ime(self):
+        # #26 actual screenshot showed the IME above Apply, even though the app's XML
+        # incorrectly exposed Apply beneath it. The same route must use real input.
+        self.find('Move clip')
+        self.find(pred=lambda n:n.get('class')=='android.widget.EditText' and n.get('text')=='960')
+        raw=self.cmd('shell','dumpsys','input_method')
+        shown=ime_visibility(raw)
+        self.text('move-before-ime-state.txt',raw)
+        self.record_evidence('move-before-ime-dismiss')
+        assert shown is not None,'Current IME visibility not verified; refusing to press Back'
+        if shown:
+            self.cmd('shell','input','keyevent','4')
+        deadline=time.monotonic()+12
+        hidden=0
+        while time.monotonic()<deadline:
+            raw=self.cmd('shell','dumpsys','input_method')
+            hidden=hidden+1 if ime_visibility(raw) is False else 0
+            if hidden>=2:break
+            time.sleep(.25)
+        self.text('move-after-ime-state.txt',raw)
+        assert hidden>=2,'IME did not become persistently hidden'
+        # Verify the BACK went to the IME (if it was shown), not the Move dialog.
+        self.find('Move clip')
+        self.find(pred=lambda n:n.get('class')=='android.widget.EditText' and n.get('text')=='960')
+        apply=self.find('Apply')
+        self.record_evidence('move-after-ime-dismiss')
+        # Re-check immediately before input, and use only the newly resolved location.
+        assert ime_visibility(self.cmd('shell','dumpsys','input_method')) is False,'IME returned before Apply'
+        self.tap(center(apply))
+
     def record_evidence(self,tag):
         # OUTSIDE frame window. Capture actual screen and contemporaneous UI hierarchy.
         self.text(tag+'.xml',self.last_xml)
@@ -258,7 +305,9 @@ class Bench:
                 latency=self.cmd('shell','dumpsys SurfaceFlinger --latency '+shlex.quote(surface_layer))
                 self.text(tag+'-surface-latency.txt',latency)
                 entry['surface_layer']=surface_layer
-                entry['surface_presentations']=surface_presentations(latency,entry['reset_ns'])
+                upper=re.search(r'\bUptime:\s*(\d+)\b',raw)
+                end_ns=int(upper.group(1))*1_000_000 if upper else None
+                entry['surface_presentations']=surface_presentations(latency,entry['reset_ns'],end_ns)
             except (subprocess.CalledProcessError,subprocess.TimeoutExpired):
                 entry['surface_presentations']={'status':'unavailable'}
         entry.update({'tag':tag,'input_command_wall_ms':round((b-a)*1000,2),
@@ -359,9 +408,7 @@ class Bench:
             listing=self.cmd('shell','dumpsys','SurfaceFlinger','--list')
             self.text(tag+'-surface-layers.txt',listing)
             # Use an actual app buffer layer, never system bars/ActivityRecord/other task.
-            pattern=re.compile(re.escape(PKG+'/'+ACTIVITY)+r'#\d+$')
-            matches=[line.strip() for line in listing.splitlines() if pattern.fullmatch(line.strip())]
-            if len(matches)==1:layer=matches[0]
+            layer=app_buffer_layer(listing)
         except (subprocess.CalledProcessError,subprocess.TimeoutExpired):pass
         self.measure(tag,lambda:None,playing,{'action':'already playing; no input'},delay=2.,surface_layer=layer)
     def stop(self):
@@ -477,7 +524,7 @@ class Bench:
         self.cmd('shell','input','keycombination','KEYCODE_CTRL_LEFT','KEYCODE_A')
         self.cmd('shell','input','text','960')
         self.find(pred=lambda n:n.get('class')=='android.widget.EditText' and n.get('text')=='960')
-        self.goto('Apply')
+        self.dismiss_move_ime()
         self.arrangement()
         # Closing/reopening ensures the exact edited snapshot is deserialized cold.
         self.goto('Back to projects');self.find('New project')

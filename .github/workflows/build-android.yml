@@ -1,4 +1,4 @@
-# 12:00 performance audit: matched minified builds and production correctness [minidaw-ci].
+# 12:00 performance audit: verify physical controls outside the IME in matched runs [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:
