@@ -1760,9 +1760,33 @@ class EditorProductionInteractionTest {
         enter(duration=240L)
         val original=changed.get()
         val body=waitForInk()
-        roll.performTouchInput{click(body.middle)}
-        awaitDesc("Copy");desc("Copy").performClick()
-        awaitFirstRow("1 notes copied.")
+        try{
+            roll.performTouchInput{click(body.middle)}
+            awaitDesc("Copy")
+            desc("Copy").performScrollTo().assertIsDisplayed().assertIsEnabled().performTouchInput{click(center)}
+            // The note-copy status message is intentionally transient (2.4s).
+            // Confirm the actual persistent, user-visible paste command instead:
+            // it exists only after the asynchronously captured clipboard is ready.
+            desc("Editing tools").assertIsDisplayed().assertIsEnabled().performClick()
+            val ready=hasText("Paste preview") and hasAnyAncestor(isDialog()) and isEnabled() and hasClickAction()
+            rule.waitUntil(10_000){rule.onAllNodes(ready).fetchSemanticsNodes().size==1}
+            rule.onNode(ready).performScrollTo().assertIsDisplayed()
+            dialogEvidence("ghost-real-clipboard-command-ready")
+            desc("Close menu").performClick()
+            rule.waitUntil(10_000){
+                rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
+                    rule.runOnIdle{rule.activity.window.decorView.hasWindowFocus()}
+            }
+            assertEquals(original,changed.get())
+        }catch(e:Throwable){
+            runCatching{dialogEvidence("ghost-copy-ready-failure")}
+            runCatching{
+                val roots=rule.onAllNodes(isRoot(),useUnmergedTree=true)
+                for(i in 0 until roots.fetchSemanticsNodes().size)
+                    roots[i].printToString().chunked(2400).forEach{android.util.Log.e("MiniDawClipboard","Copy root $i: $it")}
+            }
+            throw e
+        }
         val v=visible(roll);val w=roll.fetchSemanticsNode().boundsInRoot.width-v.gutter
         val x=(v.gutter+(3600-v.left)/v.span*w).toFloat()
         fun stage(){

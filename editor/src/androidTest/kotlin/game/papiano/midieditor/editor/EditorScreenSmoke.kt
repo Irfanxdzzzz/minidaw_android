@@ -127,12 +127,72 @@ class EditorScreenSmoke {
                     EditorScreen(state,{state=it},{},{},engine)
                 }
             }
-            // Double tap opens the dedicated editor without exposing track settings.
-            // Projection lookup/clip open is asynchronous; do not mistake its first
-            // main-thread frame for a rejected gesture.
+            // #42 showed the same injected double tap hit two distinct local
+            // coordinates as Android changed window insets (-78 x / -63 y px).
+            // Start after the real immersive surface has stable geometry, then
+            // target the actual source note's interior via rendered viewport and row.
             awaitArrangementReady()
-            rule.onNodeWithContentDescription("MIDI arrangement.",substring=true).performTouchInput{doubleClick(Offset(width*.07f,with(rule.density){35.dp.toPx()}))}
-            awaitOpenedRoll()
+            val timeline=rule.onNodeWithContentDescription("MIDI arrangement.",substring=true)
+            val row=rule.onNodeWithContentDescription("Track 1: Piano")
+            var prior:List<Any>?=null
+            var stableSince=0L
+            rule.waitUntil(10_000){
+                val native=rule.runOnIdle{
+                    val decor=rule.activity.window.decorView
+                    val insets=androidx.core.view.ViewCompat.getRootWindowInsets(decor)
+                    val hidden=decor.hasWindowFocus()&&decor.width>decor.height&&insets!=null&&
+                        !insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.statusBars())&&
+                        !insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.navigationBars())&&
+                        !insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime())&&
+                        rule.activity.resources.configuration.orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                    if(hidden&&insets!=null)listOf(decor.width,decor.height,
+                        insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.displayCutout()),
+                        insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemGestures()))else null
+                }
+                if(native==null){prior=null;false}else{
+                    val bounds=timeline.fetchSemanticsNode().boundsInRoot
+                    val signature=native+listOf(bounds,row.fetchSemanticsNode().boundsInRoot,safeLeft,safeTop)
+                    val now=android.os.SystemClock.elapsedRealtime()
+                    if(signature!=prior){prior=signature;stableSince=now}
+                    bounds.width>8f&&bounds.height>8f&&now-stableSince>=240L
+                }
+            }
+            val b=timeline.fetchSemanticsNode().boundsInRoot
+            val v=timeline.fetchSemanticsNode().config[EditorViewportKey]
+            val r=row.fetchSemanticsNode().boundsInRoot
+            val clip=seed.project.clipsForTrack(seed.project.tracks.first().id).single()
+            fun timeX(t:Long)=((t-v.left)/v.span*b.width).toFloat()
+            val target=Offset(timeX(960L),r.center.y-b.top)
+            val edgeClearance=with(rule.density){14.dp.toPx()}
+            assertTrue("Double tap must hit the actual clip body, not its edges: $v / $b / $r / $target",
+                target.x in (timeX(clip.startTick)+edgeClearance)..(timeX(clip.endTick)-edgeClearance)&&
+                    target.x in 0f..b.width&&target.y in 0f..b.height)
+            android.util.Log.i("MiniDawOpenFailure","Stable immersive geometry $prior; double tap target=$target viewport=$v")
+            timeline.performTouchInput{doubleClick(target)}
+            try{awaitOpenedRoll()}catch(e:Throwable){
+                runCatching{
+                    val roots=rule.onAllNodes(isRoot(),useUnmergedTree=true)
+                    for(i in 0 until roots.fetchSemanticsNodes().size)
+                        roots[i].printToString().chunked(2400).forEach{android.util.Log.e("MiniDawOpenFailure","Root $i: $it")}
+                }
+                runCatching{
+                    if(InstrumentationRegistry.getArguments().getString("minidawEvidence")=="true"){
+                        val image=checkNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
+                        val resolver=InstrumentationRegistry.getInstrumentation().targetContext.contentResolver
+                        val uri=checkNotNull(resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,android.content.ContentValues().apply{
+                            put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,"marked-frame-double-tap-failure.png")
+                            put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"image/png")
+                            put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,"Download/minidaw-ui-evidence/")
+                            put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+                        }))
+                        try{
+                            checkNotNull(resolver.openOutputStream(uri)).use{check(image.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it))}
+                            resolver.update(uri,android.content.ContentValues().apply{put(android.provider.MediaStore.MediaColumns.IS_PENDING,0)},null,null)
+                        }catch(error:Exception){resolver.delete(uri,null,null);throw error}
+                    }
+                }
+                throw e
+            }
             val roll=rule.onNodeWithContentDescription(rollDescription)
             roll.assertExists()
             // Anchor the marquee to the visible synthetic note. The previous fixture

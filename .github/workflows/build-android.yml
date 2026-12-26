@@ -1,4 +1,4 @@
-# Verify bundled-only audio playback, compact inspector, and editor regression gates [minidaw-ci].
+# Verify stable window-space double taps, cancellation, and durable clipboard regression gates [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:

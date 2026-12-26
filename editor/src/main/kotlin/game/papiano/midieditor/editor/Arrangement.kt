@@ -30,6 +30,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -370,7 +372,12 @@ private data class TrackFrame(
 private data class GestureFrame(val from:Offset,val to:Offset) {
     val rect get()=Rect(min(from.x,to.x),min(from.y,to.y),max(from.x,to.x),max(from.y,to.y))
 }
-private data class TapRecord(val position:Offset,val trackId:Long,val projection:ArrangementProjection,val tick:Long,val clipId:Long?,val upTime:Long)
+private data class TapRecord(val windowPosition:Offset?,val trackId:Long,val projection:ArrangementProjection,
+    val tick:Long,val clipId:Long?,val upTime:Long,val generation:Long)
+private class ArrangementTapHistory{
+    var previous:TapRecord?=null
+    var coordinates:LayoutCoordinates?=null
+}
 internal fun rulerScrubTick(anchor:Long,candidate:Long,deltaX:Float,slop:Float,dragging:Boolean):Long = if(dragging||kotlin.math.abs(deltaX)>slop)candidate else anchor
 private class ArrangementInput(
     val model:MidiProject,val selected:Set<Long>,val trackId:Long,
@@ -487,6 +494,9 @@ internal fun ArrangementScreen(
         if(!viewportGesture.active)viewport.value=limitViewport(model,leftTick.toDouble(),visibleTicks.toDouble())
     }
     val scrubTick=remember{mutableStateOf<Long?>(null)}
+    // Layout changes can replace the pointer-input coroutine between two taps.
+    // Retain only the last completed tap in a stable window coordinate space.
+    val tapHistory=remember{ArrangementTapHistory()}
     var liveFrame by remember{mutableStateOf<GestureFrame?>(null)}
     var fixedFrame by remember(projection){mutableStateOf<TrackFrame?>(null,referentialEqualityPolicy())}
     // Edits (including snap) invalidate the frame; selection-only updates keep the frame in place.
@@ -608,6 +618,7 @@ internal fun ArrangementScreen(
                             awaitEachGesture {
                                 val down=awaitFirstDown(requireUnconsumed=false)
                                 if(down.position.y<topInsetPx||isLocked)return@awaitEachGesture
+                                ++ticket[0];tapHistory.previous=null
                                 dismissContext()
                                 val initial=viewport.value
                                 val g=currentGeometry(size.width.toFloat(),size.height.toFloat())
@@ -815,6 +826,7 @@ internal fun ArrangementScreen(
                     // Main track surface: one viewport with virtualized rows and actual note projections.
                     Canvas(
                         Modifier.fillMaxSize().graphicsLayer()
+                            .onGloballyPositioned{tapHistory.coordinates=it}
                             .semantics {
                                 contentDescription="MIDI arrangement. Double tap a track to edit. Hold and drag a selection frame."
                                 editorViewport=EditorViewportEvidence(viewport.value.left.toDouble(),viewport.value.visible.toDouble())
@@ -831,12 +843,15 @@ internal fun ArrangementScreen(
                             }
                             .pointerInput(rowPx,railPx,fullWidth,fullHeight) {
                                 coroutineScope {
-                                    var previousTap:TapRecord?=null
-
                                     awaitEachGesture {
                                         val down=awaitFirstDown(requireUnconsumed=false)
                                         val now=input
                                         val generation=++ticket[0]
+                                        val lastTap=tapHistory.previous
+                                        tapHistory.previous=null
+                                        if(down.isConsumed)return@awaitEachGesture
+                                        val downWindow=tapHistory.coordinates?.takeIf{it.isAttached}
+                                            ?.localToWindow(down.position)?.takeIf{it.x.isFinite()&&it.y.isFinite()}
                                         val initialViewport=viewport.value
                                         val g=ArrangementGeometry(size.width.toFloat(),size.height.toFloat(),initialViewport.left,initialViewport.visible,rowPx,scrollPx(),now.model.tracks.size)
                                         val from=down.position
@@ -862,7 +877,7 @@ internal fun ArrangementScreen(
                                                         if(pressed==0)break else continue
                                                     }
                                                     val next=event.changes.firstOrNull{it.id==down.id}
-                                                    if(next==null){cancelled=true;break}
+                                                    if(next==null||next.isConsumed){cancelled=true;break}
                                                     last=next
                                                     if((next.position-from).getDistance()>viewConfiguration.touchSlop)moved=true
                                                     if(moved){
@@ -890,15 +905,16 @@ internal fun ArrangementScreen(
                                             hitResizeBracket(Rect(g.x(c.startTick),y+8.dp.toPx(),g.x(c.endTick),y+g.row-8.dp.toPx()),from,14.dp.toPx())
                                         }
                                         val exactClip=if(selectedPart!=null)selectedOnRow else directClip
-                                        val lastTap=previousTap
-                                        val sameTarget=lastTap!=null&&rowId==lastTap.trackId&&now.projection===lastTap.projection&&
-                                            lastTap.clipId==exactClip?.id && (exactClip!=null||lastTap.tick==lineAt(rawTick))
+                                        val sameTarget=lastTap!=null&&generation==lastTap.generation+1&&rowId==lastTap.trackId&&
+                                            now.projection===lastTap.projection&&lastTap.clipId==exactClip?.id &&
+                                            (exactClip!=null||lastTap.tick==lineAt(rawTick))
+                                        val previousWindow=lastTap?.windowPosition
                                         val doubleCandidate=sameTarget && exactClip!=null && lastTap!=null &&
-                                            down.uptimeMillis-lastTap.upTime<=viewConfiguration.doubleTapTimeoutMillis &&
-                                            (lastTap.position-from).getDistance()<=tapDistance
-                                        if(traceTaps)android.util.Log.d("MiniDawClipTarget","down g=$generation x=${from.x} y=${from.y} tick=$rawTick row=$rowIndex clip=${directClip?.id} range=${directClip?.startTick}..${directClip?.endTick} grip=$selectedPart double=$doubleCandidate")
+                                            downWindow!=null&&previousWindow!=null&&
+                                            isWindowDoubleTap(previousWindow.x,previousWindow.y,downWindow.x,downWindow.y,
+                                                down.uptimeMillis-lastTap.upTime,viewConfiguration.doubleTapTimeoutMillis,tapDistance)
+                                        if(traceTaps)android.util.Log.d("MiniDawClipTarget","down g=$generation x=${from.x} y=${from.y} window=$downWindow previousWindow=$previousWindow tick=$rawTick row=$rowIndex clip=${directClip?.id} range=${directClip?.startTick}..${directClip?.endTick} grip=$selectedPart double=$doubleCandidate")
                                         if(!sameTarget)dismissContext()
-                                        previousTap=null
                                         var last=down
                                         var moved=false
                                         var released=false
@@ -947,19 +963,22 @@ internal fun ArrangementScreen(
                                             }
                                         }
 
+                                        var cancelled=false
                                         val quick=withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
                                             while(!released && !moved && !pinching) {
                                                 val event=awaitPointerEvent()
                                                 if(event.changes.count{it.pressed}>1) {pinching=true;break}
-                                                val c=event.changes.firstOrNull{it.id==down.id}?:break
+                                                val c=event.changes.firstOrNull{it.id==down.id}
+                                                if(c==null||c.isConsumed){cancelled=true;break}
                                                 last=c
                                                 if(!c.pressed)released=true
                                                 if((c.position-from).getDistance()>viewConfiguration.touchSlop)moved=true
                                             }
                                             true
                                         }
+                                        if(cancelled)return@awaitEachGesture
                                         if(released && !moved) {
-                                            if(rowIndex!=null && !isLocked) {
+                                            if(rowIndex!=null && !isLocked && input.projection===now.projection && ticket[0]==generation) {
                                                 if(doubleCandidate) {
                                                     // The exact target was resolved before the gesture began, using
                                                     // the immutable model even if its display projection is still loading.
@@ -974,10 +993,10 @@ internal fun ArrangementScreen(
                                                         if(openClip!=null)openClip?.invoke(c,marker)else openAt(id,marker)
                                                     }
                                                 } else {
-                                                    val record=TapRecord(from,now.model.tracks[rowIndex].id,now.projection,lineAt(rawTick),exactClip?.id,last.uptimeMillis)
-                                                    previousTap=record
+                                                    val record=TapRecord(downWindow,now.model.tracks[rowIndex].id,now.projection,lineAt(rawTick),exactClip?.id,last.uptimeMillis,generation)
+                                                    tapHistory.previous=record
                                                     chooseClip(exactClip)
-                                                    if(selectedPart==null)showContextAt(record.position,directClip)
+                                                    if(selectedPart==null)showContextAt(from,directClip)
                                                 }
                                             }
                                             return@awaitEachGesture
@@ -1049,7 +1068,8 @@ internal fun ArrangementScreen(
                                                     event.changes.forEach{it.consume()}
                                                     continue
                                                 }
-                                                val c=event.changes.firstOrNull{it.id==down.id}?:break
+                                                val c=event.changes.firstOrNull{it.id==down.id}
+                                                if(c==null||c.isConsumed){cancelled=true;break}
                                                 last=c
                                                 end=c.position
                                                 if((end-from).getDistance()>viewConfiguration.touchSlop)moved=true
@@ -1071,7 +1091,7 @@ internal fun ArrangementScreen(
                                                 previous=end
                                                 c.consume()
                                             }
-                                            if(!pinching && candidate!=null && dragClip!=null && input.projection===now.projection){
+                                            if(!cancelled && !pinching && candidate!=null && dragClip!=null && input.projection===now.projection){
                                                 previewClip(end.x,snapDrop=true)
                                                 val d=checkNotNull(dragClip)
                                                 if(d.start!=candidate.startTick || d.end!=candidate.endTick){
@@ -1080,7 +1100,7 @@ internal fun ArrangementScreen(
                                                     clipChange(edit){ok->if(!ok)dragClip=null}
                                                 }
                                             }
-                                            if(!isLocked && !pinching && selecting && rowIndex!=null) {
+                                            if(!cancelled && !isLocked && !pinching && selecting && rowIndex!=null) {
                                                 if(moved) {
                                                     val rowA=min(rowIndex,g.clampedRow(end.y))
                                                     val rowB=max(rowIndex,g.clampedRow(end.y))
@@ -1120,7 +1140,8 @@ internal fun ArrangementScreen(
                                             if(!committed)dragClip=null
                                             viewportGesture.active=false
                                             val finalViewport=viewport.value
-                                            if(input.model===now.model && finalViewport!=initialViewport)viewportChange?.invoke(finalViewport.left,finalViewport.visible)
+                                            if(cancelled&&!pinching)viewport.value=initialViewport
+                                            else if(input.model===now.model && finalViewport!=initialViewport)viewportChange?.invoke(finalViewport.left,finalViewport.visible)
                                         }
                                     }
                                 }
