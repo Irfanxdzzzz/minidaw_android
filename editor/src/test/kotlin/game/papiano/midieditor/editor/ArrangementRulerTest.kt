@@ -48,4 +48,40 @@ class ArrangementRulerTest {
         check(rulerScrubTick(480,0,-4f,8f,true)==0L)
     }
 
+
+    @Test fun normalGridAlreadyHasCenterBeatOnFirstInput() {
+        val project=MidiProject.blank("Cold default ruler")
+        val projection=ArrangementProjection(project)
+        val meters=projection.initialMeters()
+        check(meters.isNotEmpty()){"A blank/default project must have its meter before tap input"}
+        check(meters===projection.cachedMeters)
+        val marks=arrangementGrid(meters,0,15360,640f,44f)
+        check(marks.any{it.tick==7680L})
+        check(coldRulerTick(project,7711,0,15360)==7680L)
+    }
+
+    @Test fun metadataHeavyColdRulerUsesLocalIrregularMeterAndVisibleLimits() {
+        // More than the foreground meter limit. Use an odd PPQ with 7/8 and
+        // deliberately non-bar-aligned meter-change origins to expose any
+        // accidental fallback to global quarter ticks or floating drift.
+        val events=(0 until 100).map{i->
+            MidiEvent(i*1009L,i.toLong(),MidiMessage.Meta(0x58,listOf(7,3,24,8)))
+        }
+        val project=MidiProject("Cold dense ruler",481,listOf(MidiTrack(0,"Fixture",events)))
+        val projection=ArrangementProjection(project)
+        check(projection.initialMeters().isEmpty())
+        check(projection.cachedMeters==null)
+        val origin=70*1009L
+        val tick=origin+500L
+        // 481 PPQ * 4 / 8 = 240.5 ticks per beat. The second beat
+        // boundary is exactly origin+481, not the global 4/4 floor.
+        check(coldRulerTick(project,tick,origin,origin+800)==origin+481)
+        check(coldRulerTick(project,tick,origin+490,origin+800)==origin+490)
+        check(coldRulerTick(project,origin+900,origin,origin+500)==origin+500)
+        val warmed=projection.prepareMeters()
+        val meter=warmed.last{it.start<=tick}
+        check(meter.tickAtBeat(meter.beatAtTick(tick))==origin+481)
+        check(projection.initialMeters()===warmed)
+    }
+
 }

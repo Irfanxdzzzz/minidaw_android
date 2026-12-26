@@ -158,6 +158,11 @@ internal class ArrangementProjection(val model: MidiProject) {
     @Volatile internal var cachedMeters: List<Meter>? = null
         private set
     internal fun prepareMeters(): List<Meter> = cachedMeters ?: buildMeters(model).also { cachedMeters = it }
+    // AppModel/edit publication warm the immutable signature list off main. A normal MIDI
+    // has few changes; initialize those markers before the first physical input is accepted.
+    // Large metadata-heavy files still prepare the complete projection on the worker.
+    internal fun initialMeters():List<Meter> = cachedMeters
+        ?: if(model.timeSignatureEvents().size<=64)prepareMeters() else emptyList()
     internal fun readyRow(id:Long)=rows[id]
     internal fun row(id: Long): TrackProjection = rows.computeIfAbsent(id) {
         TrackProjection(model,id)
@@ -233,6 +238,32 @@ internal fun buildMeters(model:MidiProject):List<Meter> {
     }
     return meters
 }
+/** A bounded fallback for a first gesture when a large meter projection is not ready.
+ * The raw signature list is sorted and warmed by the host; inspect the last valid signature
+ * at the current tick without rebuilding the meter/bar-label map on the UI thread. */
+internal fun coldRulerTick(model:MidiProject,tick:Long,left:Long,right:Long):Long {
+    val signatures=model.timeSignatureEvents()
+    var low=0;var high=signatures.size
+    while(low<high){
+        val mid=(low+high) ushr 1
+        if(signatures[mid].tick<=tick)low=mid+1 else high=mid
+    }
+    var i=low-1
+    val limit=(i-63).coerceAtLeast(0)
+    while(i>=limit&&i>=0){
+        val event=signatures[i--]
+        val divisor=event.denominator?.takeIf{it>0}?.coerceAtMost(model.ppq*4L)?:continue
+        if(event.numerator<=0)continue
+        val numerator=model.ppq*4L
+        val beat=numerator/divisor
+        val local=Meter(event.tick,beat,numerator*event.numerator/divisor,1L,numerator,divisor,event.numerator.toLong())
+        return local.tickAtBeat(local.beatAtTick(tick)).coerceIn(left,right)
+    }
+    // A run of malformed signatures beyond the scan budget must not invent a meter.
+    if(i>=0)return tick.coerceIn(left,right)
+    return ((tick/model.ppq)*model.ppq).coerceIn(left,right)
+}
+
 /** Adaptive power-of-two cadence, stable across neighboring zoom levels. */
 private fun rulerStride(required:Double):Long {
     var stride=1L
@@ -351,7 +382,7 @@ internal fun ArrangementScreen(
 ) {
     // Expensive content projection and exact note index are tied to project revision, not playhead.
     val projection=remember(model.noteIndex,cache){cache.read(model)}
-    val meterData=remember(projection){mutableStateOf(projection.cachedMeters.orEmpty(),referentialEqualityPolicy())}
+    val meterData=remember(projection){mutableStateOf(projection.initialMeters(),referentialEqualityPolicy())}
     LaunchedEffect(projection){
         meterData.value=projection.cachedMeters ?: withContext(Dispatchers.Default){projection.prepareMeters()}
     }
@@ -495,7 +526,12 @@ internal fun ArrangementScreen(
             val v=viewport.value
             val tolerance=(v.visible.toDouble()/(fullWidth-railPx).coerceAtLeast(1f)*.5).roundToLong()
             val m=marks.value.lastOrNull{it.tick<=safeAdd(tick,tolerance)}
-            return m?.tick?.coerceAtLeast(v.left) ?: marks.value.firstOrNull()?.tick?.coerceAtMost(safeAdd(v.left,v.visible)) ?: v.left
+            // A metadata-heavy song can still be loading grid labels. Do not send a
+            // center tap to zero while that worker is running: use the local meter at
+            // the touched position. The full displayed cadence takes over when ready.
+            return m?.tick?.coerceAtLeast(v.left)
+                ?: marks.value.firstOrNull()?.tick?.coerceAtMost(safeAdd(v.left,v.visible))
+                ?: coldRulerTick(model,tick,v.left,safeAdd(v.left,v.visible))
         }
         val anchor = { id:Long,tick:Long,set:Set<Long>,p:Offset ->
             ArrangementContext(id,tick,set,((p.x+if(direction==LayoutDirection.Ltr)railPx else 0f)/fullWidth).coerceIn(0f,1f),((p.y+rulerPx)/fullHeight).coerceIn(0f,1f))

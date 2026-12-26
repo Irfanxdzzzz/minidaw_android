@@ -1,4 +1,4 @@
-# 0.1.5 verification: direct same-clip double tap and installed project round trip.
+# 0.1.5 verification: first-touch ruler grid and real-display marker after layout settles.
 name: Verify Android editor and build APKs
 
 on:

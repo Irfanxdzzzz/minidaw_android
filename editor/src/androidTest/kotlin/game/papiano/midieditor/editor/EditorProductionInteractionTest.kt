@@ -505,64 +505,103 @@ class EditorProductionInteractionTest {
         val r=desc("Timeline ruler. Tap or drag to seek.")
         val timeline=desc("MIDI arrangement.")
         val snapshot=changed.get()
-        // Use the real compositor screenshot: Compose WindowCapture can transiently
-        // crop a graphics-layer node to 0x0 during window/inset initialization.
-        // Never accept an invisible or clipped ruler, or manufacture a pixel sample.
-        fun rulerImage(): Bitmap? {
-            val node=r.fetchSemanticsNode()
-            val bounds=node.boundsInWindow
-            val root=node.boundsInRoot
-            val offset=IntArray(2)
-            val focused=rule.runOnIdle {
-                val decor=rule.activity.window.decorView
-                val screen=IntArray(2);val window=IntArray(2)
-                decor.getLocationOnScreen(screen);decor.getLocationInWindow(window)
-                offset[0]=screen[0]-window[0];offset[1]=screen[1]-window[1]
-                decor.hasWindowFocus()
+        // Screenshot the complete real stage, using its own Compose-root coordinates
+        // for the ruler crop. This includes the independent playhead overlay. It avoids
+        // both a ruler graphics-layer-only capture and an assumed device-window origin.
+        val stage=rule.onNodeWithTag("evidence-stage")
+        fun markerState()=r.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
+        fun rulerImage(label:String?=null): Bitmap? {
+            val bounds=r.fetchSemanticsNode().boundsInRoot
+            val base=stage.fetchSemanticsNode().boundsInRoot
+            val focused=rule.runOnIdle{rule.activity.window.decorView.hasWindowFocus()}
+            if(!focused||bounds.width<8||bounds.height<8||base.width<8||base.height<8)return null
+            val image=try{stage.captureToImage().asAndroidBitmap()}catch(e:IllegalArgumentException){
+                android.util.Log.w("MiniDawFrame","Stage compositor capture not ready: base=$base ruler=$bounds",e)
+                return null
             }
-            if(!focused)return null
-            val screen=InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()?:return null
-            val l=kotlin.math.ceil(bounds.left+offset[0]).toInt()
-            val t=kotlin.math.ceil(bounds.top+offset[1]).toInt()
-            val rr=kotlin.math.floor(bounds.right+offset[0]).toInt()
-            val b=kotlin.math.floor(bounds.bottom+offset[1]).toInt()
-            if(rr-l<8||b-t<8||l<0||t<0||rr>screen.width||b>screen.height||
-                root.width<8||root.height<8||kotlin.math.abs(root.width-bounds.width)>2f||
-                kotlin.math.abs(root.height-bounds.height)>2f){
-                android.util.Log.w("MiniDawFrame","Ruler capture not yet fully visible: root=$root window=$bounds display=${screen.width}x${screen.height} crop=$l,$t,$rr,$b")
-                screen.recycle();return null
+            val l=kotlin.math.ceil(bounds.left-base.left).toInt()
+            val t=kotlin.math.ceil(bounds.top-base.top).toInt()
+            val rr=kotlin.math.floor(bounds.right-base.left).toInt()
+            val b=kotlin.math.floor(bounds.bottom-base.top).toInt()
+            if(rr-l<8||b-t<8||l<0||t<0||rr>image.width||b>image.height||
+                kotlin.math.abs(image.width-base.width)>2f||kotlin.math.abs(image.height-base.height)>2f){
+                android.util.Log.w("MiniDawFrame","Ruler crop not fully visible: base=$base ruler=$bounds image=${image.width}x${image.height} crop=$l,$t,$rr,$b")
+                return null
             }
-            val crop=Bitmap.createBitmap(screen,l,t,rr-l,b-t)
+            val crop=Bitmap.createBitmap(image,l,t,rr-l,b-t)
             val result=if(crop.config==Bitmap.Config.HARDWARE)crop.copy(Bitmap.Config.ARGB_8888,false)else crop
-            if(crop!==screen&&crop!==result)crop.recycle()
-            if(screen!==result)screen.recycle()
+            if(result!=null && label!=null){
+                android.util.Log.i("MiniDawFrame","$label marker=${markerState()} stage=$base ruler=$bounds crop=${result.width}x${result.height}")
+                if(InstrumentationRegistry.getArguments().getString("minidawEvidence")=="true"){
+                    saveEvidence("$label-stage",image)
+                    saveEvidence("$label-crop",result)
+                }
+            }
             return result
         }
+        fun brightPixelsNear(image:Bitmap,target:Int):Int {
+            val pad=(7f*pxPerDp).toInt().coerceAtLeast(2)
+            var count=0
+            for(y in (image.height-pad*2).coerceAtLeast(0) until image.height)
+                for(x in (target-pad).coerceAtLeast(0)..(target+pad).coerceAtMost(image.width-1)){
+                    val n=image.getPixel(x,y)
+                    if(android.graphics.Color.red(n)>204&&android.graphics.Color.green(n)>204&&android.graphics.Color.blue(n)>204)count++
+                }
+            return count
+        }
         var initial:Bitmap?=null
-        rule.waitUntil(10_000){initial=rulerImage();initial!=null}
+        try {
+            rule.waitUntil(10_000){
+                val image=rulerImage()?:return@waitUntil false
+                // At tick zero the left half-needle must already have rendered.
+                // Do not accept a blank/splash/stale baseline as the reference.
+                val ready=markerState()=="Grid tick 0"&&brightPixelsNear(image,0)>=2&&brightPixelsNear(image,image.width/2)<2
+                if(ready)initial=image else image.recycle()
+                ready
+            }
+        }catch(e:Throwable){
+            rulerImage("ruler-baseline-failure")
+            throw e
+        }
+        rulerImage("ruler-before-tap")
         r.assertIsDisplayed()
         val old=checkNotNull(initial)
-        // The short needle is at the bottom of the ruler. Text can change color/scale
-        // without changing this test; only newly painted marker ink counts.
+        assertEquals("Grid tick 0",markerState())
+        // The short needle is at the bottom of the ruler. Require the intended
+        // committed tick independently before evaluating the actual changed pixels.
         r.performTouchInput { click(Offset(width*.502f,height-2f)) }
-        rule.waitUntil(10_000){
-            val next=rulerImage()?:return@waitUntil false
-            val target=next.width/2
-            val pad=(7f*pxPerDp).toInt().coerceAtLeast(2)
-            var newInk=0
-            if(old.width==next.width && old.height==next.height) {
-                for(y in (next.height-pad*2).coerceAtLeast(0) until next.height)
-                    for(x in (target-pad).coerceAtLeast(0)..(target+pad).coerceAtMost(next.width-1)) {
-                        val n=next.getPixel(x,y);val o=old.getPixel(x,y)
-                        if(android.graphics.Color.red(n)>204 && android.graphics.Color.green(n)>204 &&
-                            android.graphics.Color.blue(n)>204 && android.graphics.Color.red(n)-android.graphics.Color.red(o)>46)newInk++
-                    }
-            }
-            next.recycle()
-            newInk>=2
+        try {
+            rule.waitUntil(10_000){markerState()=="Grid tick 7680"}
+        }catch(e:Throwable){
+            rulerImage("ruler-marker-state-failure")
+            android.util.Log.e("MiniDawFrame","Ruler semantic state after tap: ${markerState()}",e)
+            throw e
         }
-        old.recycle()
-        assertEquals("Grid tick 7680",r.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription])
+        rulerImage("ruler-after-tap")
+        var maxInk=0
+        try {
+            rule.waitUntil(10_000){
+                val next=rulerImage()?:return@waitUntil false
+                val target=next.width/2
+                val pad=(7f*pxPerDp).toInt().coerceAtLeast(2)
+                var newInk=0
+                if(old.width==next.width && old.height==next.height) {
+                    for(y in (next.height-pad*2).coerceAtLeast(0) until next.height)
+                        for(x in (target-pad).coerceAtLeast(0)..(target+pad).coerceAtMost(next.width-1)) {
+                            val n=next.getPixel(x,y);val o=old.getPixel(x,y)
+                            if(android.graphics.Color.red(n)>204 && android.graphics.Color.green(n)>204 &&
+                                android.graphics.Color.blue(n)>204 && android.graphics.Color.red(n)-android.graphics.Color.red(o)>46)newInk++
+                        }
+                }
+                next.recycle()
+                maxInk=maxOf(maxInk,newInk)
+                newInk>=2
+            }
+        }catch(e:Throwable){
+            rulerImage("ruler-needle-pixel-failure")
+            android.util.Log.e("MiniDawFrame","Needle pixels max=$maxInk, semantic marker=${markerState()}",e)
+            throw e
+        }finally{old.recycle()}
         visualEvidence("ruler-single-tap")
         assertEquals("seeking must not edit the project",snapshot,changed.get())
         timeline.performTouchInput { click(Offset(width*.20f,35f*pxPerDp)) }
