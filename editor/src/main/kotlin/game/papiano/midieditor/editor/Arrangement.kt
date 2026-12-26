@@ -997,29 +997,25 @@ internal fun ArrangementScreen(
                                                 return
                                             }
                                             val marker=lineAt(tick)
-                                            val direct=directHint?.takeIf{it.trackId==id&&tick in it.startTick until it.endTick}
-                                                ?:now.model.clipsForTrack(id).firstOrNull{tick in it.startTick until it.endTick}
-                                            // Exact clip bodies have immutable ownership at UP. Publish the
-                                            // real target synchronously before worker note hydration; otherwise a
-                                            // rapid adjacent tap may leave the previous clip's Edit/Delete visible.
-                                            if(direct!=null){
-                                                fixedFrame=null;if(now.trackId!=id)choose(id);select(emptySet());chooseClip(direct)
-                                                context(anchor(id,marker,emptySet(),p).copy(clip=direct,pasteTick=tick))
-                                                if(traceTaps)android.util.Log.d("MiniDawClipTarget","context g=$generation tick=$tick marker=$marker clip=${direct.id} range=${direct.startTick}..${direct.endTick}")
-                                            }
                                             val tolerance=(3.dp.toPx()/g.scale).roundToLong().coerceAtLeast(1L)
-                                            selectScope.launch {
-                                                val (block,ids)=withContext(Dispatchers.Default){
-                                                    val b=now.projection.row(id).blockAt(tick,if(direct==null)tolerance else 0L)
-                                                    b to (b?.noteIds?:emptySet())
-                                                }
-                                                if(input.projection===now.projection && ticket[0]==generation) {
-                                                    if(direct!=null){
-                                                        if(block?.clip==direct&&ids.isNotEmpty())hydrateClip(direct,ids)
-                                                    }else{
-                                                        fixedFrame=null;if(now.trackId!=id)choose(id);select(ids);chooseClip(block?.clip)
-                                                        context(anchor(id,marker,ids,p).copy(clip=block?.clip,pasteTick=tick))
+                                            val clip=directHint?.takeIf{it.trackId==id&&tick in it.startTick until it.endTick}
+                                                ?:now.projection.readyRow(id)?.blockAt(tick,tolerance)?.clip
+                                                ?:now.model.clipsForTrack(id).firstOrNull{tick in it.startTick until it.endTick}
+                                            // Empty cells and clips both get their action target immediately.
+                                            // The worker only fills in the notes for an already selected clip.
+                                            fixedFrame=null
+                                            if(now.trackId!=id)choose(id)
+                                            select(emptySet())
+                                            chooseClip(clip)
+                                            context(anchor(id,marker,emptySet(),p).copy(clip=clip,pasteTick=tick))
+                                            if(clip!=null){
+                                                selectScope.launch {
+                                                    val ids=withContext(Dispatchers.Default){
+                                                        now.projection.row(id).blockAt(tick,tolerance)
+                                                            ?.takeIf{it.clip==clip}?.noteIds.orEmpty()
                                                     }
+                                                    if(input.projection===now.projection&&ticket[0]==generation&&ids.isNotEmpty())
+                                                        hydrateClip(clip,ids)
                                                 }
                                             }
                                         }
