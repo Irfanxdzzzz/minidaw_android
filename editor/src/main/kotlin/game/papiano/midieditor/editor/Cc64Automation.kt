@@ -97,6 +97,12 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
         contentDescription=if(displayOnly)"Sustain Pedal CC64 automation. Playback view of channel pedal." else "Sustain Pedal CC64 automation. Tap to add or select a point. Drag a point in time and value. Two fingers zoom; use Editing tools for exact values."
         editorViewport=EditorViewportEvidence(viewport.value.left,viewport.value.span,gutter,ruler,timelineOffset)
         if(timeBounds!=null)stateDescription="Project ticks ${timeBounds.first+timelineOffset} to ${timeBounds.last+timelineOffset}, end exclusive"
+    }.dawWheel(pitches=false){motion,anchor->
+        if(draft.value!=null||pending.value!=null)false else{
+            val time=motion.copy(timePan=motion.timePan+motion.rowPan,rowPan=0.0)
+            val x=((anchor.point.x-gutter)/(anchor.size.width-gutter).coerceAtLeast(1f)).toDouble()
+            viewport.value=bounded(desktopRollViewport(viewport.value,time,x,.5,ppq,duration,minimumLeft));navigate();true
+        }
     }.pointerInput(channel,ppq,grid,gutter,ruler,inset,timeBounds,timelineOffset){
         awaitEachGesture{
             val down=awaitFirstDown();val origin=down.position

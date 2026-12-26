@@ -29,6 +29,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -58,6 +59,7 @@ import game.papiano.midieditor.editor.DawGlyph
 import game.papiano.midieditor.editor.DawIcon
 import game.papiano.midieditor.editor.DawModal
 import game.papiano.midieditor.editor.DawTextField
+import game.papiano.midieditor.editor.dawFocusOutline
 import kotlinx.coroutines.delay
 import java.text.DateFormat
 import java.util.Date
@@ -83,19 +85,21 @@ private val AppColors = darkColorScheme(
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<AppModel>()
+    private var multiWindowState by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.isNavigationBarContrastEnforced = false
+        multiWindowState=isInMultiWindowMode
         presentEditor(model.current != null)
         setContent {
             MaterialTheme(colorScheme = AppColors) {
                 // The fullscreen root paints its own background, so it must also provide the
                 // matching foreground for project titles and other unstyled Material text.
                 CompositionLocalProvider(LocalContentColor provides AppColors.onBackground) {
-                    MiniDawApp(model, ::presentEditor, { isInMultiWindowMode })
+                    MiniDawApp(model, ::presentEditor, { multiWindowState })
                 }
             }
         }
@@ -112,19 +116,25 @@ class MainActivity : ComponentActivity() {
         return consumed
     }
 
-    /** Portrait project browser keeps normal Android chrome. The landscape
-     * workspace deliberately uses immersive bars, revealable with a system swipe. */
-    private fun presentEditor(editor: Boolean) {
-        val orientation = if (editor) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        if (requestedOrientation != orientation) requestedOrientation = orientation
-        applyBars(editor)
+    /** Compact fullscreen phones keep their project/browser rotation preference.
+     * Tablet, TV and desktop/windowed Android use the system's actual orientation. */
+    private fun presentEditor(editor:Boolean)=applyRoute(editor,resources.configuration,isInMultiWindowMode)
+
+    private fun applyRoute(editor:Boolean,configuration:Configuration,multiWindow:Boolean){
+        val orientation=when{
+            flexibleProjectRoute(configuration,multiWindow)->ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            editor->ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else->ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        if(requestedOrientation!=orientation)requestedOrientation=orientation
+        applyBars(editor,configuration,multiWindow)
     }
 
-    private fun applyBars(editor: Boolean) {
+    private fun applyBars(editor:Boolean,configuration:Configuration=resources.configuration,multiWindow:Boolean=isInMultiWindowMode) {
         // Let the workspace draw underneath rounded corners and the display cutout.
         // Only actual controls (not the whole editor canvas) use safe local insets.
-        val cutoutMode = if (editor) {
+        val immersive=editor&&!windowedProjectRoute(configuration,multiWindow)
+        val cutoutMode = if (immersive) {
             if (Build.VERSION.SDK_INT >= 30) WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         } else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
@@ -138,13 +148,14 @@ class MainActivity : ComponentActivity() {
         controller.isAppearanceLightNavigationBars = false
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        if (editor) controller.hide(WindowInsetsCompat.Type.systemBars())
+        if (immersive) controller.hide(WindowInsetsCompat.Type.systemBars())
         else controller.show(WindowInsetsCompat.Type.systemBars())
     }
 
     override fun onResume() {
         super.onResume()
-        applyBars(model.current != null)
+        multiWindowState=isInMultiWindowMode
+        presentEditor(model.current != null)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -152,9 +163,16 @@ class MainActivity : ComponentActivity() {
         if (hasFocus) applyBars(model.current != null)
     }
 
-    override fun onConfigurationChanged(newConfig: Configuration) {
+    override fun onConfigurationChanged(newConfig:Configuration){
         super.onConfigurationChanged(newConfig)
-        applyBars(model.current != null)
+        multiWindowState=isInMultiWindowMode
+        applyRoute(model.current!=null,newConfig,multiWindowState)
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode:Boolean,newConfig:Configuration){
+        super.onMultiWindowModeChanged(isInMultiWindowMode,newConfig)
+        multiWindowState=isInMultiWindowMode
+        applyRoute(model.current!=null,newConfig,isInMultiWindowMode)
     }
 
     override fun onStart() {
@@ -213,12 +231,23 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMult
     BackHandler(enabled = inEditor) { model.home() }
 
     val editorControlInsets = WindowInsets.displayCutout.union(WindowInsets.safeGestures)
-    // Portrait library stays safe around visible bars. Landscape canvas is truly
-    // edge-to-edge; the transport, keyboard, rail and menus handle their own safe zones.
-    val screenModifier = Modifier.fillMaxSize().background(SurfaceBlack).then(
-        if (inEditor) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
-    )
-    Box(screenModifier) {
+    // Immersive phone/tablet drawing is edge-to-edge. In a freeform or split
+    // window leave Android's caption/status/navigation chrome outside workspace
+    // controls. TV controls are kept within a measured overscan-safe rectangle.
+    val configuration=LocalConfiguration.current
+    val windowed=windowedProjectRoute(configuration,inMultiWindow())
+    val television=isTelevisionRoute(configuration)
+    val screenModifier=Modifier.fillMaxSize().background(SurfaceBlack).then(when{
+        !inEditor->Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
+        windowed->Modifier.windowInsetsPadding(WindowInsets.systemBars)
+        else->Modifier.windowInsetsPadding(WindowInsets.captionBar)
+    })
+    BoxWithConstraints(screenModifier){
+        // Proportional TV safe area per edge, including a large logical UHD
+        // workspace. Non-TV windows retain their full measured content area.
+        val horizontal=if(television)maxWidth*.05f else 0.dp
+        val vertical=if(television)maxHeight*.05f else 0.dp
+        Box(Modifier.fillMaxSize().padding(horizontal=horizontal,vertical=vertical)){
         key(current?.id){
         ProjectRouteSurface(inEditor,inMultiWindow,model::home){
         if (current == null) {
@@ -268,6 +297,7 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMult
                 .semantics{liveRegion=LiveRegionMode.Polite}.padding(horizontal=10.dp,vertical=7.dp),
                 color=White,fontSize=12.sp,maxLines=3,overflow=TextOverflow.Ellipsis)
         }
+        }
     }
 }
 
@@ -278,7 +308,7 @@ private sealed interface HomeDialog {
 }
 
 @Composable
-private fun ProjectHome(
+internal fun ProjectHome(
     projects: List<ProjectInfo>,
     busy: Boolean,
     onCreate: (String) -> Unit,
@@ -289,7 +319,10 @@ private fun ProjectHome(
 ) {
     var dialog by remember { mutableStateOf<HomeDialog?>(null) }
 
-    Column(Modifier.fillMaxSize().background(SurfaceBlack)) {
+    // Readable library on tablets, desktop windows and TVs, compact on phones.
+    // Keep a single keyed list and one dialog state while the window resizes.
+    Box(Modifier.fillMaxSize().background(SurfaceBlack),contentAlignment=Alignment.TopCenter){
+    Column(Modifier.widthIn(max=960.dp).fillMaxSize()) {
         BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal=18.dp)){
             val density=LocalDensity.current
             val measurer=rememberTextMeasurer()
@@ -321,7 +354,7 @@ private fun ProjectHome(
             contentPadding = PaddingValues(bottom = 20.dp)) {
             item(key = "import") {
                 Surface(onClick = onImport, enabled = !busy,
-                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp),
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp).dawFocusOutline(),
                     shape = RoundedCornerShape(16.dp), color = SurfacePanel, contentColor = White,
                     border = BorderStroke(1.dp, SurfaceLine)) {
                     Row(Modifier.fillMaxWidth().heightIn(min = 76.dp)
@@ -357,6 +390,7 @@ private fun ProjectHome(
             }
         }
     }
+    }
 
     when (val modal = dialog) {
         HomeDialog.New -> NameDialog("New project", "Untitled", "Create", onDismiss = { dialog = null }) {
@@ -383,7 +417,7 @@ private fun NewProjectAction(showLabel:Boolean,enabled:Boolean,onClick:()->Unit)
     Box(Modifier.widthIn(min=48.dp).heightIn(min=48.dp)
         .clip(DawChrome.ActionShape)
         .semantics{contentDescription="New project"}
-        .clickable(enabled=enabled,role=Role.Button,onClick=onClick)
+        .dawFocusOutline().clickable(enabled=enabled,role=Role.Button,onClick=onClick)
         .padding(vertical=5.dp),contentAlignment=Alignment.Center){
         Row(Modifier.widthIn(min=36.dp).heightIn(min=36.dp)
             .clip(DawChrome.ActionShape).background(SurfacePanel)
@@ -417,7 +451,7 @@ private fun ProjectRow(info: ProjectInfo, busy: Boolean, open: () -> Unit, renam
     Row(Modifier.fillMaxWidth().heightIn(min = 72.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(
             Modifier.weight(1f).heightIn(min = 72.dp)
-                .clickable(enabled = !busy, role = Role.Button, onClick = open)
+                .dawFocusOutline().clickable(enabled = !busy, role = Role.Button, onClick = open)
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -434,7 +468,7 @@ private fun ProjectRow(info: ProjectInfo, busy: Boolean, open: () -> Unit, renam
         }
         Box {
             IconButton(onClick = { menu = true }, enabled = !busy,
-                modifier = Modifier.size(48.dp).semantics { contentDescription = "Options for ${info.name}" }
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "Options for ${info.name}" }.dawFocusOutline()
             ) { MenuDots() }
             DropdownMenu(expanded=menu,onDismissRequest={menu=false},shape=DawChrome.ActionShape,
                 containerColor=SurfacePanel,tonalElevation=0.dp,border=BorderStroke(1.dp,SurfaceLine)){

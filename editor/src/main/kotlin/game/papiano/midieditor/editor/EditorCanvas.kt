@@ -311,7 +311,24 @@ internal fun PianoRollCanvas(
         if(timeBounds!=null)stateDescription="Project ticks ${timeBounds.first+timelineOffset} to ${timeBounds.last+timelineOffset}, end exclusive"
         if(selected.size==1&&editable&&pasteVisual==null)customActions=listOf(
             CustomAccessibilityAction("Resize selected note (exact values)"){onResizeExact();true})
-    }.pointerInput(index,trackId,grid,gutter,ruler,ppq,duration,timeBounds,timelineOffset){
+    }.dawWheel(pitches=true){motion,anchor->
+        if(!writable||moveNote.value!=null||pending.value!=null)false else{
+            frameGeneration[0]++
+            val g=Metrics(viewport.value,anchor.size.width.toFloat(),anchor.size.height.toFloat(),gutter,ruler)
+            val next=desktopRollViewport(g.view,motion,g.fx(anchor.point.x),g.fy(anchor.point.y),ppq,duration,-timelineOffset.toDouble())
+            viewport.value=sourceWorkspaceViewport(next,timelineOffset,ppq,duration)
+            viewportChanged();true
+        }
+    }.dawCanvasKeys(pitches=true,enabled=editable,onMotion={motion->
+        if(moveNote.value==null&&pending.value==null){
+            frameGeneration[0]++
+            val next=desktopRollViewport(viewport.value,motion,.5,.5,ppq,duration,-timelineOffset.toDouble())
+            viewport.value=sourceWorkspaceViewport(next,timelineOffset,ppq,duration);viewportChanged()
+        }
+    },onActivate={
+        // Exact-value note editing is the keyboard/remote alternative to drag handles.
+        if(placement==null&&moveNote.value==null&&pending.value==null)onResizeExact()
+    }).pointerInput(index,trackId,grid,gutter,ruler,ppq,duration,timeBounds,timelineOffset){
         fun onGrid(t:Long,step:Long):Long=snapTo((t+timelineOffset).coerceAtLeast(0),step)-timelineOffset
         fun onClipGrid(t:Long):Long=onGrid(t,grid).let{n->timeBounds?.let{n.coerceIn(it.first,it.last-1)}?:n}
         val minimumLeft=if(timeBounds!=null)-timelineOffset.toDouble() else 0.0

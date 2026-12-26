@@ -20,6 +20,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -113,7 +114,7 @@ fun DawAction(text:String,onClick:()->Unit,modifier:Modifier=Modifier,enabled:Bo
     Row(modifier.heightIn(min=48.dp).widthIn(min=48.dp)
         .clip(shape).background(fill).border(1.dp,outline,shape)
         .then(if(description!=null)Modifier.semantics{contentDescription=description}else Modifier)
-        .clickable(enabled=enabled,role=Role.Button,onClick=onClick)
+        .dawFocusOutline().clickable(enabled=enabled,role=Role.Button,onClick=onClick)
         .padding(horizontal=12.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically,
         horizontalArrangement=Arrangement.Center){
         if(icon!=null){
@@ -152,21 +153,33 @@ fun DawModal(title:String,onDismiss:()->Unit,confirm:String,enabled:Boolean=true
         BoxWithConstraints(Modifier.widthIn(max=480.dp).fillMaxWidth(.94f).padding(vertical=8.dp),
             contentAlignment=Alignment.Center){
             val height=maxHeight.coerceAtMost(540.dp)
+            val largeText=LocalDensity.current.fontScale>1.3f
+            val stackFooter=showCancel&&maxWidth<(if(largeText)264.dp else 208.dp)
+            // Normally keep commands pinned. An IME/short resizable window can
+            // leave less space than the header and footer; then the *whole* dialog
+            // scrolls so both fields and commands remain reachable.
+            val wholeScroll=height<(if(largeText)218.dp else 184.dp)+(if(stackFooter)52.dp else 0.dp)
+            val outerScroll=rememberScrollState();val bodyScroll=rememberScrollState()
             Surface(Modifier.fillMaxWidth().heightIn(max=height),shape=DawChrome.PanelShape,
                 color=DawChrome.Panel,contentColor=DawChrome.Ink,
                 border=androidx.compose.foundation.BorderStroke(1.dp,DawChrome.Line)){
-                Column{
+                Column(if(wholeScroll)Modifier.verticalScroll(outerScroll)else Modifier){
                     Text(title,Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=13.dp).semantics{heading()},
                         color=DawChrome.Ink,fontSize=18.sp,fontWeight=FontWeight.SemiBold)
                     HorizontalDivider(color=DawChrome.Line)
-                    Column(Modifier.fillMaxWidth().weight(1f,fill=false).verticalScroll(rememberScrollState())
+                    Column(Modifier.fillMaxWidth().then(if(wholeScroll)Modifier else Modifier.weight(1f,fill=false).verticalScroll(bodyScroll))
                         .padding(horizontal=16.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(8.dp),content=content)
                     HorizontalDivider(color=DawChrome.Line)
-                    Row(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=10.dp),
+                    val kind=if(dangerous)DawActionKind.DANGER else DawActionKind.PRIMARY
+                    if(stackFooter){
+                        Column(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=10.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                            DawAction(cancelLabel,onDismiss,Modifier.fillMaxWidth())
+                            DawAction(confirm,onConfirm,Modifier.fillMaxWidth(),enabled=enabled,kind=kind)
+                        }
+                    }else Row(Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=10.dp),
                         horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically){
                         if(showCancel)DawAction(cancelLabel,onDismiss,Modifier.weight(1f))
-                        DawAction(confirm,onConfirm,Modifier.weight(1f),enabled=enabled,
-                            kind=if(dangerous)DawActionKind.DANGER else DawActionKind.PRIMARY)
+                        DawAction(confirm,onConfirm,Modifier.weight(1f),enabled=enabled,kind=kind)
                     }
                 }
             }

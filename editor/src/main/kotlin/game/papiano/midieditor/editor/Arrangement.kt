@@ -505,8 +505,9 @@ internal fun ArrangementScreen(
     }
 
     BoxWithConstraints(modifier.fillMaxSize().background(SurfaceDark)) {
-        val railWidth=(if(maxWidth<620.dp) 102.dp else 126.dp)+leadingInset
-        val rowHeight=if(maxHeight<250.dp) 60.dp else 76.dp
+        val usable=usableWorkspaceDp(maxWidth.value,leadingInset.value,with(density){trailingInsetPx.toDp().value})
+        val railWidth=arrangementRailDp(usable,density.fontScale).dp+leadingInset
+        val rowHeight=arrangementRowDp((maxHeight-topInset).value,density.fontScale).dp
         val paint=remember(density){Paint(Paint.ANTI_ALIAS_FLAG).apply{textSize=with(density){11.sp.toPx()};color=android.graphics.Color.LTGRAY}}
         val metric=paint.fontMetrics
         val rulerHeight=maxOf(30.dp,with(density){(metric.descent-metric.ascent).toDp()}+14.dp)+topInset
@@ -527,6 +528,20 @@ internal fun ArrangementScreen(
                     labelWidth={paint.measureText(it.toString())},labelInset=labelInsetPx,labelGap=labelGapPx,
                     labelStart=if(direction==LayoutDirection.Rtl)trailingInsetPx.toFloat()else 0f,
                     labelEnd=if(direction==LayoutDirection.Ltr)(w-trailingInsetPx).coerceAtLeast(0f)else w)
+            }
+        }
+        fun desktopArrange(motion:DesktopMotion,fraction:Float){
+            if(isLocked || dragClip!=null || ghostDrag!=null)return
+            // A wheel/remote navigation cancels obsolete context lookup and tap pairing.
+            ++ticket[0];tapHistory.previous=null;dismissContext()
+            val old=viewport.value
+            val x=fraction.coerceIn(0f,1f)
+            val zoomed=focalViewport(input.model,old,x,x,1f,motion.timeZoom.toFloat())
+            val next=limitViewport(input.model,zoomed.left+zoomed.visible*motion.timePan,zoomed.visible.toDouble())
+            if(motion.rowPan!=0.0)railScroll.dispatchRawDelta((motion.rowPan*(fullHeight-rulerPx).coerceAtLeast(rowPx)).toFloat())
+            if(next!=old){
+                viewport.value=next;dismissContext();beginRulerPan()
+                viewportChange?.invoke(next.left,next.visible)?:pan(next.left-old.left)
             }
         }
         fun scrollPx()=railScroll.firstVisibleItemIndex*rowPx+railScroll.firstVisibleItemScrollOffset
@@ -611,6 +626,14 @@ internal fun ArrangementScreen(
                 Box(Modifier.weight(1f).fillMaxHeight()) {
                     Canvas(Modifier.fillMaxSize().graphicsLayer()
                         .semantics{contentDescription="Timeline ruler. Tap to seek. Drag the playhead to scrub or drag elsewhere to scroll.";stateDescription="Grid tick "+markerDescription()}
+                        .dawWheel(pitches=false){motion,anchor->
+                            if(isLocked) false else {
+                                // A time ruler has no vertical value axis: a plain wheel
+                                // scrolls time there, while the body scrolls track rows.
+                                val time=motion.copy(timePan=motion.timePan+motion.rowPan,rowPan=0.0)
+                                desktopArrange(time,anchor.point.x/anchor.size.width.coerceAtLeast(1));true
+                            }
+                        }
                         .pointerInput(topInsetPx,marks,fullWidth,railPx) {
                             // Tap and drag share one owner. Both needle layers read the same value
                             // from first down; no competing detector can leave the prior marker.
@@ -735,6 +758,7 @@ internal fun ArrangementScreen(
                         Box(
                             Modifier.fillMaxWidth().height(rowHeight)
                                 .background(if(isChosen)Color(0xFF1B1B1D) else Panel)
+                                .dawFocusOutline()
                                 .combinedClickable(
                                     role=Role.Button,
                                     enabled=!interactionLocked && recordingChannel==null,
@@ -802,18 +826,18 @@ internal fun ArrangementScreen(
                     if(chosenChannel!=null)item(key="channel-actions"){
                         Column(Modifier.fillMaxWidth().padding(start=leadingInset+8.dp,end=4.dp)){
                             Text("CH "+(chosenChannel+1),color=TextMuted,fontSize=10.sp)
-                            Box(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=!interactionLocked && recordingChannel==null,role=Role.Button){addSibling(chosenChannel)}
+                            Box(Modifier.fillMaxWidth().heightIn(min=48.dp).dawFocusOutline().clickable(enabled=!interactionLocked && recordingChannel==null,role=Role.Button){addSibling(chosenChannel)}
                                 .semantics{contentDescription="Add track to channel "+(chosenChannel+1)},contentAlignment=Alignment.CenterStart){Text("+ Track",color=Color.White,fontSize=12.sp)}
                             // A dedicated row or the visible imported-CC64 strip already opens the pedal.
                             if(model.sustainTrackForChannel(chosenChannel)==null&&!model.controlIndex.hasController(chosenChannel,64)){
-                                Box(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=!interactionLocked&&recordingChannel==null,role=Role.Button){openPedal(chosenChannel)}
+                                Box(Modifier.fillMaxWidth().heightIn(min=48.dp).dawFocusOutline().clickable(enabled=!interactionLocked&&recordingChannel==null,role=Role.Button){openPedal(chosenChannel)}
                                     .semantics{contentDescription="Sustain Pedal for channel "+(chosenChannel+1)},contentAlignment=Alignment.CenterStart){Text("+ Pedal",color=Color.White,fontSize=12.sp)}
                             }
                         }
                     }
                     item(key="add-track"){
                     Row(
-                        Modifier.fillMaxWidth().height(52.dp).semantics{contentDescription="Add channel"}.clickable(enabled=!interactionLocked && recordingChannel==null,role=Role.Button,onClickLabel="Add channel",onClick={addTrack()}).padding(start=leadingInset+12.dp,end=12.dp),
+                        Modifier.fillMaxWidth().height(52.dp).semantics{contentDescription="Add channel"}.dawFocusOutline().clickable(enabled=!interactionLocked && recordingChannel==null,role=Role.Button,onClickLabel="Add channel",onClick={addTrack()}).padding(start=leadingInset+12.dp,end=12.dp),
                         verticalAlignment=Alignment.CenterVertically,
                         horizontalArrangement=Arrangement.spacedBy(8.dp)
                     ) {
@@ -842,6 +866,11 @@ internal fun ArrangementScreen(
                                     }
                                 )+if(selectedClip!=null)listOf(CustomAccessibilityAction("Resize selected clip (exact values)"){onResizeExact();true})else emptyList()
                             }
+                            .dawWheel(pitches=false){motion,anchor->
+                                if(isLocked)false else{desktopArrange(motion,anchor.point.x/anchor.size.width.coerceAtLeast(1));true}
+                            }
+                            .dawCanvasKeys(pitches=false,enabled=!interactionLocked&&recordingChannel==null,
+                                onMotion={desktopArrange(it,.5f)},onActivate={if(!isLocked&&placement==null&&dragClip==null&&ghostDrag==null)openTrackAction(input.trackId)})
                             .pointerInput(rowPx,railPx,fullWidth,fullHeight) {
                                 coroutineScope {
                                     awaitEachGesture {
@@ -1254,7 +1283,7 @@ internal fun ArrangementScreen(
                             Box(Modifier.offset(x=6.dp,y=y).height(rowHeight).width(48.dp),contentAlignment=Alignment.Center){
                                 // The plus stays visible, but becomes disabled while an edit commits.
                                 // Its disappearance is proof that the clip exists, not that work started.
-                                Box(Modifier.size(48.dp).clickable(enabled=!interactionLocked,role=Role.Button,onClickLabel="Add clip at playhead"){
+                                Box(Modifier.size(48.dp).dawFocusOutline().clickable(enabled=!interactionLocked,role=Role.Button,onClickLabel="Add clip at playhead"){
                                     val tick=currentPlayhead()
                                     choose(t.id);createClip(t.id,if(tick in viewport.value.left..safeAdd(viewport.value.left,viewport.value.visible))lineAt(tick) else lineAt(viewport.value.left))
                                 }.semantics{contentDescription=addClipLabel},contentAlignment=Alignment.Center){

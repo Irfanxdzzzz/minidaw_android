@@ -1,11 +1,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- External keyboard/pointer devices can operate the Android app without a touchscreen.
+         TV launcher eligibility requires separate end-to-end remote qualification. -->
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
     <application android:label="@string/app_name"
         android:icon="@drawable/ic_launcher"
         android:theme="@style/Theme.MiniDaw"
         android:allowBackup="false" android:supportsRtl="true">
         <activity android:name=".MainActivity"
             android:exported="true"
-            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|density|fontScale|uiMode"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>

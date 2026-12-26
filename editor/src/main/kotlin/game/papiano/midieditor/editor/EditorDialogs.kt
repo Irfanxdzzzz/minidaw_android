@@ -22,6 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
@@ -55,7 +56,7 @@ private fun NumberField(value:String,onChange:(String)->Unit,label:String,modifi
 private fun ChoiceRow(text:String,selected:Boolean,onClick:()->Unit){
     Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clip(DawChrome.ActionShape)
         .background(if(selected)DawChrome.Selected else Color.Transparent)
-        .selectable(selected=selected,role=Role.RadioButton,onClick=onClick).padding(horizontal=8.dp,vertical=6.dp),
+        .dawFocusOutline().selectable(selected=selected,role=Role.RadioButton,onClick=onClick).padding(horizontal=8.dp,vertical=6.dp),
         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
         DawSelectionIndicator(selected)
         Text(text,fontSize=13.sp,color=DawChrome.Ink)
@@ -115,8 +116,9 @@ internal fun InstrumentPicker(channel:Int,initial:Int,initialBank:Int,onDismiss:
                 Column{
                     Row(Modifier.fillMaxWidth().padding(start=12.dp),verticalAlignment=Alignment.CenterVertically){
                         Text((if(channel==9)"Drum kit" else "Instrument")+" · CH "+(channel+1),
-                            Modifier.weight(1f).semantics{heading()},fontSize=16.sp,fontWeight=androidx.compose.ui.text.font.FontWeight.SemiBold)
-                        Box(Modifier.size(48.dp).semantics{contentDescription="Close instrument list"}.clickable(role=Role.Button,onClick=onDismiss),
+                            Modifier.weight(1f).semantics{heading()},fontSize=16.sp,fontWeight=androidx.compose.ui.text.font.FontWeight.SemiBold,
+                            maxLines=2,overflow=TextOverflow.Ellipsis)
+                        Box(Modifier.size(48.dp).semantics{contentDescription="Close instrument list"}.dawFocusOutline().clickable(role=Role.Button,onClick=onDismiss),
                             contentAlignment=Alignment.Center){DawIcon(DawGlyph.CLOSE,Modifier.size(18.dp),DawChrome.Ink)}
                     }
                     // Selection applies to the song's starting voice, not later imported automation.
@@ -452,7 +454,10 @@ internal data class RecordingTarget(val channel:Int,val instrument:String)
     // sibling columns, never in nested vertical scroll containers.
     Dialog(onDismissRequest=onDismiss,properties=DialogProperties(usePlatformDefaultWidth=false)){
         BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal=12.dp,vertical=8.dp),contentAlignment=Alignment.Center){
-            val wide=maxWidth>=480.dp
+            val fontScale=LocalDensity.current.fontScale
+            // An IME, short desktop window or scaled labels can consume the
+            // fixed result-pane height. Prefer one scrollable form when short.
+            val wide=maxWidth>=480.dp&&maxHeight>=(if(fontScale>1.3f)300.dp else 226.dp)
             val short=maxHeight<350.dp
             Surface(Modifier.widthIn(max=720.dp).fillMaxWidth().heightIn(max=520.dp).fillMaxHeight(),
                 shape=DawChrome.PanelShape,color=DawChrome.Panel,contentColor=DawChrome.Ink,

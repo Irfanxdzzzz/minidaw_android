@@ -54,7 +54,7 @@ internal fun allocatePanes(available:Float, piano:Float, velocity:Float, sustain
         onClick(label="Open options"){activate();true}
         customActions=listOf(CustomAccessibilityAction("Make panel taller"){adjust(.08f);true},
             CustomAccessibilityAction("Make panel shorter"){adjust(-.08f);true})
-    }.pointerInput(description,density) {
+    }.actionKey{activate()}.pointerInput(description,density) {
         awaitEachGesture {
             var pointer=awaitFirstDown();val id=pointer.id;val start=pointer.position
             var dragging=false
@@ -129,7 +129,7 @@ internal fun allocatePanes(available:Float, piano:Float, velocity:Float, sustain
     }
 }
 
-private fun Modifier.actionKey(action:()->Unit):Modifier=onKeyEvent { e->
+@Composable private fun Modifier.actionKey(action:()->Unit):Modifier=dawFocusOutline().onKeyEvent { e->
     if(e.key==Key.Enter||e.key==Key.Spacebar||e.key==Key.DirectionCenter){
         if(e.type==KeyEventType.KeyUp)action()
         true

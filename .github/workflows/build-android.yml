@@ -1,4 +1,4 @@
-# Verify restored track navigation and all MIDI regression gates [minidaw-ci].
+# Verify adaptive editor, real display profiles, keyboard/pointer input and all MIDI gates [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:
@@ -70,7 +70,7 @@ jobs:
       # Build success (including the actual Android radio row hierarchy) is not verification: drive the installed app before
       # publishing APKs. The runner is ephemeral; neither SDK nor tests run locally.
       - name: Execute real Android UI and project flows on API 35
-        timeout-minutes: 19
+        timeout-minutes: 32
         shell: bash
         run: |
           set -euo pipefail
@@ -178,6 +178,67 @@ jobs:
             echo "::error::Independent SMF interoperability verification failed"
             status=1
           fi
+          # Test the same app on real adjusted Android display configurations, not just
+          # a desktop mockup. Use the lightweight Activity smoke only; no 4K screenshots.
+          # A subshell EXIT handler restores the disposable emulator for the R8 gate.
+          if ! (
+            set -euo pipefail
+            restore_phone_display() {
+              "$adb" shell am force-stop game.papiano.midieditor || true
+              "$adb" shell wm size 1080x1920 || true
+              "$adb" shell wm density 420 || true
+              "$adb" shell settings put system accelerometer_rotation 0 || true
+              "$adb" shell settings put system user_rotation 1 || true
+            }
+            trap restore_phone_display EXIT
+            mkdir -p "$out/responsive"
+            "$adb" install -r -t app/build/outputs/apk/debug/app-debug.apk > "$out/responsive/install-app.txt" || exit 1
+            "$adb" install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk > "$out/responsive/install-test.txt" || exit 1
+            runner=game.papiano.midieditor.test/androidx.test.runner.AndroidJUnitRunner
+            "$adb" shell pm list instrumentation | tr -d '\r' | tee "$out/responsive/instrumentation.txt" | grep -F "instrumentation:$runner (target=game.papiano.midieditor)" || exit 1
+            profile_status=0
+            while read -r profile width height density; do
+              [[ -n "$profile" ]] || continue
+              echo "Checking $profile ${width}x${height} density=$density"
+              "$adb" shell am force-stop game.papiano.midieditor || exit 1
+              # Pixel-derived AVD natural display is portrait; user_rotation=1 gives
+              # the requested landscape width and height. The test verifies actual metrics.
+              "$adb" shell wm size "${height}x${width}" || exit 1
+              "$adb" shell wm density "$density" || exit 1
+              "$adb" shell settings put system accelerometer_rotation 0 || exit 1
+              "$adb" shell settings put system user_rotation 1 || exit 1
+              reset_pixel_home_if_verified
+              { "$adb" shell wm size; "$adb" shell wm density; } > "$out/responsive/$profile-display.txt"
+              if timeout -k 5 150 "$adb" shell am instrument -w -r \
+                  -e class game.papiano.midieditor.ResponsiveDisplaySmoke \
+                  -e minidawDisplayProfile "$profile" \
+                  -e minidawDisplayWidth "$width" \
+                  -e minidawDisplayHeight "$height" \
+                  -e minidawDisplayDensity "$density" "$runner" > "$out/responsive/$profile-result.txt" 2>&1 &&
+                  grep -Fq 'OK (1 test)' "$out/responsive/$profile-result.txt" &&
+                  grep -Fq 'INSTRUMENTATION_CODE: -1' "$out/responsive/$profile-result.txt"; then
+                echo "$profile passed"
+              else
+                echo "::error::Responsive display smoke failed for $profile"
+                cat "$out/responsive/$profile-result.txt" || true
+                profile_status=1
+              fi
+              "$adb" logcat -d -s MiniDawResponsiveDisplay:I > "$out/responsive/$profile-metrics.txt" 2>&1 || true
+            done <<'PROFILES'
+          FHD 1920 1080 240
+          QHD 2560 1440 320
+          UHD 3840 2160 320
+          Tablet4x3 2048 1536 320
+          PROFILES
+            exit "$profile_status"
+          ); then
+            status=1
+          fi
+          # Confirm restore before the separately measured optimized app smoke.
+          "$adb" shell wm size | tr -d '\r' | tail -1 | grep -Eq '^(Physical|Override) size: 1080x1920$' || status=1
+          "$adb" shell wm density | tr -d '\r' | tail -1 | grep -Eq '^(Physical|Override) density: 420$' || status=1
+          "$adb" shell settings get system user_rotation | tr -d '\r' | grep -Fxq 1 || status=1
+          "$adb" shell settings get system accelerometer_rotation | tr -d '\r' | grep -Fxq 0 || status=1
           reset_pixel_home_if_verified
           python3 .github/scripts/smoke-installed-performance.py "$adb" app/build/outputs/apk/performance/app-performance.apk "$out" || status=1
           # A platform-only dialog acknowledgment never exempts the subject under test

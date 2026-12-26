@@ -1,7 +1,6 @@
 package game.papiano.midieditor
 
 import android.content.res.Configuration
-import android.os.Build
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
@@ -25,6 +24,19 @@ import kotlinx.coroutines.delay
 internal data class RouteFirstFrame(val size:IntSize,val orientation:Int,val editor:Boolean)
 internal val RouteFirstFrameKey=SemanticsPropertyKey<RouteFirstFrame>("First project route frame")
 
+internal fun isTelevisionRoute(configuration:Configuration):Boolean =
+    (configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
+
+internal fun windowedProjectRoute(configuration:Configuration,inMultiWindow:Boolean):Boolean =
+    inMultiWindow || (configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_DESK
+
+/** Keep the phone preference only on a genuinely compact, full-screen mobile route.
+ * Older tablets must be just as flexible as Android 16 tablets; a desktop window
+ * can be much narrower than its physical display. */
+internal fun flexibleProjectRoute(configuration:Configuration,inMultiWindow:Boolean):Boolean =
+    configuration.smallestScreenWidthDp>=600 || isTelevisionRoute(configuration) ||
+        windowedProjectRoute(configuration,inMultiWindow)
+
 /** Android can deliver the new Configuration and new window constraints on different frames.
  * Decide once per route; a keyboard, resized window or picker must not tear down a live take. */
 @Composable
@@ -35,7 +47,7 @@ internal fun ProjectRouteSurface(editor:Boolean,inMultiWindow:()->Boolean,onCanc
     var allowChoice by remember{mutableStateOf(false)}
     var keepCurrent by remember{mutableStateOf(false)}
     var first by remember{mutableStateOf<RouteFirstFrame?>(null)}
-    val flexible=inMultiWindow() || (Build.VERSION.SDK_INT>=36 && configuration.smallestScreenWidthDp>=600)
+    val flexible=flexibleProjectRoute(configuration,inMultiWindow())
     var actual by remember{mutableStateOf(IntSize.Zero)}
     val placed=remember{arrayOfNulls<LayoutCoordinates>(1)}
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black).onGloballyPositioned{coordinates->

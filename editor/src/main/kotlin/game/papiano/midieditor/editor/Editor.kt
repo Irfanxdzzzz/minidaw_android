@@ -49,6 +49,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -1044,6 +1047,12 @@ fun EditorScreen(
     BoxWithConstraints(Modifier.fillMaxSize().background(SurfaceDark)) {
     val workspaceWidth=maxWidth
     val density=LocalDensity.current
+    val layoutDirection=LocalLayoutDirection.current
+    val safeLeftDp=with(density){controlInsets.getLeft(density,layoutDirection).toDp().value}
+    val safeRightDp=with(density){controlInsets.getRight(density,layoutDirection).toDp().value}
+    val usableWidth=usableWorkspaceDp(workspaceWidth.value,safeLeftDp,safeRightDp)
+    val backMeasurer=rememberTextMeasurer()
+    val backWidth=with(density){backMeasurer.measure(AnnotatedString("Back"),style=TextStyle(fontSize=13.sp,fontWeight=FontWeight.SemiBold),maxLines=1).size.width.toDp().value+12f}
     val bottomCutout=with(density){WindowInsets.displayCutout.getBottom(density).toDp()}
     val showTransport=showTransportChrome(transportExpanded,recording)
     val transportHeight=if(showTransport)48.dp else 18.dp
@@ -1066,9 +1075,11 @@ fun EditorScreen(
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()){
                     val direction=LocalLayoutDirection.current
                     val safeLeft=controlInsets.getLeft(density,direction).toFloat()
-                    val leading=if(direction==androidx.compose.ui.unit.LayoutDirection.Ltr)safeLeft else controlInsets.getRight(density,direction).toFloat()
+                    val safeRight=controlInsets.getRight(density,direction).toFloat()
+                    val leading=if(direction==androidx.compose.ui.unit.LayoutDirection.Ltr)safeLeft else safeRight
                     val widthPx=with(density){maxWidth.toPx()}
-                    val arrWidth=(widthPx-with(density){(if(maxWidth<620.dp)102.dp else 126.dp).toPx()}-leading).coerceAtLeast(1f)
+                    val available=usableWorkspaceDp(maxWidth.value,with(density){safeLeft.toDp().value},with(density){safeRight.toDp().value})
+                    val arrWidth=(widthPx-with(density){arrangementRailDp(available,density.fontScale).dp.toPx()}-leading).coerceAtLeast(1f)
                     val noteWidth=(widthPx-with(density){48.dp.toPx()}-safeLeft).coerceAtLeast(1f)
                     SideEffect{arrangementGridWidth=arrWidth;rollGridWidth=noteWidth}
                     val pasteVisual=pastePending?.let{p->PasteVisual(p.targetTrackId,p.tick,p.key,p.geometry,p.duration,p.clip!=null,
@@ -1220,14 +1231,15 @@ fun EditorScreen(
                     }
                     pastePending?.let{p->
                         val check=pasteCheck?.takeIf{it.request===p}
-                        Column(Modifier.align(Alignment.BottomCenter).background(Panel,RoundedCornerShape(8.dp))
-                            .border(.5.dp,Line,RoundedCornerShape(8.dp)).padding(horizontal=2.dp),horizontalAlignment=Alignment.CenterHorizontally){
+                        Column(Modifier.align(Alignment.BottomCenter).windowInsetsPadding(controlInsets.only(WindowInsetsSides.Horizontal))
+                            .background(Panel,RoundedCornerShape(8.dp)).border(.5.dp,Line,RoundedCornerShape(8.dp))
+                            .padding(horizontal=2.dp),horizontalAlignment=Alignment.CenterHorizontally){
                             // A short one-row action strip leaves the actual piano-roll ghost visible.
                             // Only explain real errors or the neutral original position, not transient work.
                             val issue=check?.error?:if(p.atSource)"Tap or drag to move copy" else null
                             if(issue!=null)Text(issue,Modifier.padding(horizontal=6.dp).semantics{liveRegion=LiveRegionMode.Polite},
                                 fontSize=11.sp,color=TextMuted,maxLines=2,overflow=TextOverflow.Ellipsis)
-                            Row(verticalAlignment=Alignment.CenterVertically){
+                            Row(Modifier.horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically){
                                 Control("Cancel","Cancel paste",onClick=::cancelPaste)
                                 Control("Position","Set paste position",onClick={dialog=EditorDialog.PASTE_POSITION})
                                 Control("Place","Confirm paste",enabled=!p.atSource&&check!=null&&check.error==null&&!editBusy,onClick=::confirmPaste)
@@ -1295,14 +1307,13 @@ fun EditorScreen(
                 drawerExpanded=!drawerExpanded;contextTarget=null
             }
             if(!showTransport)Box(Modifier.align(Alignment.BottomEnd).windowInsetsPadding(controlInsets.only(WindowInsetsSides.End)).size(48.dp)
-                .semantics{contentDescription="Show transport"}.clickable(role=Role.Button){transportExpanded=true},contentAlignment=Alignment.Center){
+                .semantics{contentDescription="Show transport"}.dawFocusOutline().clickable(role=Role.Button){transportExpanded=true},contentAlignment=Alignment.Center){
                 DawIcon(DawGlyph.CHEVRON_UP,Modifier.size(18.dp),DawChrome.Muted)
             }
             }
             if(drawerExpanded){
-                val preferred=if(density.fontScale>1.3f)(workspaceWidth*.34f).coerceIn(168.dp,224.dp)
-                    else (workspaceWidth*.30f).coerceIn(152.dp,208.dp)
-                val drawerWidth=minOf(preferred,(workspaceWidth-144.dp).coerceAtLeast(48.dp))
+                val endInset=if(layoutDirection==androidx.compose.ui.unit.LayoutDirection.Ltr)safeRightDp else safeLeftDp
+                val drawerWidth=(inspectorContentDp(usableWidth,density.fontScale)+endInset).dp.coerceAtMost(workspaceWidth)
                 ChannelSettingsDrawer(Modifier.width(drawerWidth).fillMaxHeight().windowInsetsPadding(controlInsets.only(WindowInsetsSides.End)),
                     controlIndex,channel,slowTick,recording||transportPending||takeCommitPending||takeFailure,
                     onProgram={dialog=EditorDialog.PROGRAM},onVolume={dialog=EditorDialog.VOLUME},onPan={dialog=EditorDialog.PAN},
@@ -1325,8 +1336,11 @@ fun EditorScreen(
         if(showTransport) Box(Modifier.fillMaxWidth().background(SurfaceDark).height(48.dp)){
             Box(Modifier.align(Alignment.Center).fillMaxWidth().height(34.dp).background(Chrome))
             HorizontalDivider(Modifier.align(Alignment.TopCenter),color=ChromeBorder,thickness=.5.dp)
-            val compactTransport=workspaceWidth<(if(songView)408.dp else 456.dp)
+            val compactTransport=transportNeedsScroll(usableWidth,backWidth,songView)
+            // When too narrow, scroll the actual transport rather than squeezing or
+            // dropping buttons. The same controls and project state remain mounted.
             Row(Modifier.fillMaxSize().windowInsetsPadding(controlInsets.only(WindowInsetsSides.Horizontal))
+                .semantics{contentDescription="Transport controls"}
                 .then(if(compactTransport)Modifier.horizontalScroll(rememberScrollState()) else Modifier),verticalAlignment=Alignment.CenterVertically){
                 TransportAction(TransportIcon.BACK,if(songView)"Back to projects" else "Back to arrangement",onClick=::backWorkspace)
                 Box((if(compactTransport)Modifier.width(48.dp)else Modifier.weight(1f)).fillMaxHeight().liftGesture(1,"Hide transport"){if(!recording&&!transportPending)transportExpanded=false}.padding(horizontal=4.dp),
@@ -1767,7 +1781,7 @@ internal fun Control(text:String,description:String=text,active:Boolean=false,en
         .clip(shape).background(fill)
         .then(if(active||pill)Modifier.border(1.dp,if(pill&&active&&enabled)fill else DawChrome.Border,shape) else Modifier)
         .semantics{contentDescription=description;if(active)stateDescription="Active"}
-        .clickable(enabled=enabled,role=Role.Button,onClick=onClick)
+        .dawFocusOutline().clickable(enabled=enabled,role=Role.Button,onClick=onClick)
         .padding(horizontal=8.dp,vertical=5.dp),
         contentAlignment=Alignment.Center){
         Text(text,fontSize=12.sp,color=ink,
@@ -1784,7 +1798,7 @@ private fun TransportAction(icon:TransportIcon,description:String,active:Boolean
     val breadth=if(icon==TransportIcon.BACK)Modifier.widthIn(min=48.dp)else Modifier.width(48.dp)
     Box(breadth.height(48.dp)
         .semantics{contentDescription=description;if(status!=null)stateDescription=status else if(active)stateDescription="Active"}
-        .clickable(enabled=enabled,role=Role.Button,onClick=onClick),contentAlignment=Alignment.Center){
+        .dawFocusOutline().clickable(enabled=enabled,role=Role.Button,onClick=onClick),contentAlignment=Alignment.Center){
         if(icon==TransportIcon.BACK){
             Text("Back",Modifier.padding(horizontal=6.dp),color=tint,fontSize=13.sp,fontWeight=FontWeight.SemiBold,maxLines=1)
             return@Box
@@ -1835,7 +1849,7 @@ private fun ActionMenu(title:String,items:List<MenuAction>,onDismiss:()->Unit){
                         items.forEach{item->
                             val glyph=menuGlyph(item.label)
                             val ink=if(!item.enabled)DawChrome.Disabled else if(glyph==DawGlyph.TRASH)DawChrome.Danger else DawChrome.Ink
-                            Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=item.enabled,role=Role.Button,onClick=item.action)
+                            Row(Modifier.fillMaxWidth().heightIn(min=48.dp).dawFocusOutline().clickable(enabled=item.enabled,role=Role.Button,onClick=item.action)
                                 .padding(horizontal=16.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically,
                                 horizontalArrangement=Arrangement.spacedBy(10.dp)){
                                 if(glyph!=null)DawIcon(glyph,Modifier.size(19.dp),ink)
@@ -1871,7 +1885,7 @@ private fun ContextStrip(x:Float,y:Float,items:List<MenuAction>,arrangement:Bool
         val maxX=(maxWidth.value-width.value-safeRight-6f).coerceAtLeast(minX)
         val anchor=(maxWidth.value*x-width.value/2f).coerceIn(minX,maxX)
         val yDp=maxHeight.value*y
-        val keepClear=if(arrangement) (if(maxHeight<250.dp)60f else 76f) else 6f
+        val keepClear=if(arrangement)arrangementRowDp(maxHeight.value-safeTop,density.fontScale)else 6f
         val vertical=workspaceMenuTop(maxHeight.value,yDp,keepClear,safeTop,safeBottom)
         Row(Modifier.offset(anchor.dp,vertical.dp).widthIn(max=width)
             .clip(DawChrome.ActionShape).background(DawChrome.Panel).border(1.dp,DawChrome.Border,DawChrome.ActionShape)
@@ -1900,7 +1914,7 @@ private fun Modifier.liftGesture(direction:Int,description:String,onActivate:()-
         this.semantics{
             contentDescription=description;role=Role.Button
             onClick(label=description){fired("accessibility");true}
-        }.onKeyEvent{event->
+        }.dawFocusOutline().onKeyEvent{event->
             if(event.key==Key.Enter||event.key==Key.Spacebar||event.key==Key.DirectionCenter){
                 if(event.type==KeyEventType.KeyUp)fired("keyboard")
                 true
@@ -1955,7 +1969,7 @@ private fun CompactLaneHeader(title:String,insets:WindowInsets,content:@Composab
 private fun LaneAction(text:String,description:String,enabled:Boolean=true,active:Boolean=false,onClick:()->Unit){
     Box(Modifier.widthIn(min=44.dp).height(26.dp)
         .semantics{contentDescription=description;if(active)stateDescription="Active"}
-        .clickable(enabled=enabled,role=Role.Button,onClick=onClick).padding(horizontal=7.dp),
+        .dawFocusOutline().clickable(enabled=enabled,role=Role.Button,onClick=onClick).padding(horizontal=7.dp),
         contentAlignment=Alignment.Center){
         if(active)Box(Modifier.matchParentSize().background(Color(0xFF2B2B2B),RoundedCornerShape(4.dp)))
         Text(text,fontSize=11.sp,color=if(enabled)Color.White else TextMuted.copy(alpha=.4f))
@@ -1972,7 +1986,7 @@ private fun TempoChip(model:MidiProject,slowTick:LongState,enabled:Boolean,onCli
     val tick=slowTick.longValue
     val bpm=model.bpmAt(tick).roundToInt()
     Box(Modifier.width(60.dp).height(48.dp).semantics{contentDescription="Edit tempo";stateDescription="$bpm BPM"}
-        .clickable(enabled=enabled,role=Role.Button,onClick=onClick),contentAlignment=Alignment.Center){
+        .dawFocusOutline().clickable(enabled=enabled,role=Role.Button,onClick=onClick),contentAlignment=Alignment.Center){
         val ink=if(enabled)Color.White else TextMuted
         if(LocalDensity.current.fontScale>1.25f)Column(horizontalAlignment=Alignment.CenterHorizontally){
             Text(bpm.toString(),fontSize=10.sp,lineHeight=11.sp,color=ink,maxLines=1,softWrap=false)
@@ -1993,7 +2007,7 @@ private fun TempoChip(model:MidiProject,slowTick:LongState,enabled:Boolean,onCli
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup()){
                     existingChannels.sorted().forEach{ch->
                         Box(Modifier.sizeIn(minWidth=48.dp,minHeight=48.dp).semantics{contentDescription="Channel "+(ch+1)}
-                            .selectable(ch==channel,enabled=enabled,role=Role.RadioButton){onFocusChannel(ch)},contentAlignment=Alignment.Center){
+                            .dawFocusOutline().selectable(ch==channel,enabled=enabled,role=Role.RadioButton){onFocusChannel(ch)},contentAlignment=Alignment.Center){
                             Text("CH "+(ch+1),fontSize=11.sp,color=if(ch==channel)DawChrome.Ink else DawChrome.Muted)
                         }
                     }
@@ -2032,7 +2046,7 @@ private fun TempoChip(model:MidiProject,slowTick:LongState,enabled:Boolean,onCli
     val ink=if(enabled)DawChrome.Ink else DawChrome.Disabled
     val detail=if(enabled)DawChrome.Muted else DawChrome.Disabled
     Row(modifier.fillMaxWidth().heightIn(min=48.dp).semantics{if(value!=null)stateDescription=value}
-        .clickable(enabled=enabled,role=Role.Button,onClick=onClick)
+        .dawFocusOutline().clickable(enabled=enabled,role=Role.Button,onClick=onClick)
         .padding(horizontal=8.dp,vertical=4.dp),verticalAlignment=Alignment.CenterVertically,
         horizontalArrangement=Arrangement.spacedBy(6.dp)){
         Column(Modifier.weight(1f)){
