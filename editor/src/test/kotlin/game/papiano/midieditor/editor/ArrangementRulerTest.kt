@@ -1,5 +1,6 @@
 package game.papiano.midieditor.editor
 
+import game.papiano.midieditor.midi.MidiClip
 import game.papiano.midieditor.midi.MidiEvent
 import game.papiano.midieditor.midi.MidiMessage
 import game.papiano.midieditor.midi.MidiProject
@@ -7,6 +8,21 @@ import game.papiano.midieditor.midi.MidiTrack
 import org.junit.Test
 
 class ArrangementRulerTest {
+    @Test fun explicitRailContextResolvesTakeBeforeColdProjectionAndDistinguishesGaps(){
+        val first=MidiClip(1,7,0,960,480,1440)
+        val second=MidiClip(2,7,960,1920,1440,2400)
+        val deleted=MidiClip(3,8,0,0,0,960,deleted=true)
+        val clips=listOf(first,second,deleted)
+        check(explicitRailClip(clips,7,480)?.clip==first)
+        check(explicitRailClip(clips,7,1439)?.clip==first)
+        check(explicitRailClip(clips,7,1440)?.clip==second)
+        check(explicitRailClip(clips,7,2400)==ExplicitRailClip(null))
+        check(explicitRailClip(clips,8,480)==ExplicitRailClip(null))
+        check(explicitRailClip(clips,9,480)==null)
+        // Do not spend a dense-project scan on the UI thread.
+        check(explicitRailClip(List(257){first},7,480)==null)
+    }
+
     @Test fun labelsNeverOverlapAcrossDenseZoomAndMeterChanges() {
         val events=(0 until 100).map{i->
             MidiEvent(i.toLong()*9600,i.toLong(),MidiMessage.Meta(0x58,

@@ -1,4 +1,4 @@
-# Verify compact New action, shared-channel sustain dialog, and editor regression gates [minidaw-ci].
+# Verify immediate recorded-track context and full editor regression gates [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:

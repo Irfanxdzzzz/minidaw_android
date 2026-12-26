@@ -92,6 +92,20 @@ internal data class MidiPreviewBlock(val start: Long,val end: Long,val notes:Lis
     val noteIds:Set<Long> by lazy(LazyThreadSafetyMode.PUBLICATION){notes.mapTo(linkedSetOf()){it.onEventId}}
 }
 internal data class ClipSpan(val start:Long,val end:Long,val block:MidiPreviewBlock?)
+/** Non-null resolution distinguishes a known explicit gap from a cold implicit row.
+ * Bound the metadata work: dense/cold arrangements keep using worker projection. */
+internal data class ExplicitRailClip(val clip:MidiClip?)
+internal fun explicitRailClip(layout:List<MidiClip>,trackId:Long,tick:Long):ExplicitRailClip?{
+    if(layout.size>256)return null
+    var authored=false
+    for(clip in layout){
+        if(clip.trackId!=trackId)continue
+        authored=true
+        if(!clip.deleted&&tick in clip.startTick until clip.endTick)return ExplicitRailClip(clip)
+    }
+    return if(authored)ExplicitRailClip(null)else null
+}
+
 internal class TrackProjection(model:MidiProject,trackId:Long) {
     private val notes=model.noteIndex.notesForTrack(trackId)
     val blocks:List<MidiPreviewBlock> = model.clipsForTrack(trackId).sortedBy{it.startTick}.map{c->
@@ -679,18 +693,33 @@ internal fun ArrangementScreen(
                         val ch=track.channelNumbers.singleOrNull()
                         val rowColor=trackColor(ch?:index)
                         val showTrackContext={
-                            if(!isLocked){
-                            val gen=++ticket[0]
-                            fixedFrame=null;chooseClip(null);choose(track.id);select(emptySet())
-                            if(alias!=null){model.sustainChannelForTrack(alias)?.let(openPedal)}else{
-                            val t=lineAt(currentPlayhead())
-                            val y=(rulerPx+index*rowPx-scrollPx()+rowPx*.5f)/fullHeight
-                            selectScope.launch {
-                                val c=withContext(Dispatchers.Default){projection.row(track.id).blockAt(t)?.clip}
-                                if(input.projection===projection&&ticket[0]==gen&&!isLocked)
-                                    context(ArrangementContext(track.id,t,emptySet(),railAnchor.coerceIn(0f,1f),y.coerceIn(0f,1f),c))
-                            }
-                            }
+                            if(traceTaps)android.util.Log.d("MiniDawClipTarget","rail track=${track.id} locked=$isLocked current=${input.projection===projection}")
+                            if(!isLocked&&input.projection===projection){
+                                val gen=++ticket[0]
+                                fixedFrame=null;chooseClip(null);choose(track.id);select(emptySet())
+                                if(alias!=null){model.sustainChannelForTrack(alias)?.let(openPedal)}else{
+                                    val t=lineAt(currentPlayhead())
+                                    val y=(rulerPx+index*rowPx-scrollPx()+rowPx*.5f)/fullHeight
+                                    fun publishRail(c:MidiClip?,mode:String){
+                                        if(input.projection===projection&&ticket[0]==gen&&!isLocked){
+                                            context(ArrangementContext(track.id,t,emptySet(),railAnchor.coerceIn(0f,1f),y.coerceIn(0f,1f),c))
+                                            if(traceTaps)android.util.Log.d("MiniDawClipTarget","rail context g=$gen track=${track.id} marker=$t clip=${c?.id} mode=$mode")
+                                        }
+                                    }
+                                    // More/track options do not need a note projection. A ready
+                                    // row or small explicit layout resolves exact ownership now,
+                                    // including the freshly committed recording take and gaps.
+                                    val ready=projection.readyRow(track.id)
+                                    val explicit=if(ready==null)explicitRailClip(model.clipLayout,track.id,t)else null
+                                    when{
+                                        ready!=null->publishRail(ready.blockAt(t)?.clip,"warm")
+                                        explicit!=null->publishRail(explicit.clip,"explicit")
+                                        else->selectScope.launch {
+                                            val c=withContext(Dispatchers.Default){projection.row(track.id).blockAt(t)?.clip}
+                                            publishRail(c,"worker")
+                                        }
+                                    }
+                                }
                             }
                         }
                         Box(

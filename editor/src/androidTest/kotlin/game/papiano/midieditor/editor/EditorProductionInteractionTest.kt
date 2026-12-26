@@ -1816,8 +1816,64 @@ class EditorProductionInteractionTest {
         assertEquals(initial.tracks.single(),recorded.tracks.single{it.id==backing})
         // Put the real take before its backing track. The old shared-channel
         // writer selected the earlier take if its note was at the requested tick.
-        desc("Track 2: ${take.name}").performClick()
-        awaitDesc("More");desc("More").performClick()
+        val takeLabel="Track 2: ${take.name}"
+        val enabledRail=hasContentDescription(takeLabel) and isEnabled() and hasClickAction()
+        var stage="wait recording commit and real rail unlock"
+        try{
+            // Publication can arrive before the recording transaction clears its
+            // command lock. The Live record MIDI description alone is insufficient;
+            // a disabled rail must not be invoked by the test.
+            rule.waitUntil(10_000){
+                rule.onAllNodes(enabledRail).fetchSemanticsNodes().any{
+                    it.config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription].startsWith("Selected") &&
+                        it.boundsInRoot.width>8f && it.boundsInRoot.height>8f
+                } &&
+                    rule.onAllNodes(hasContentDescription("Live record MIDI") and isEnabled()).fetchSemanticsNodes().size==1 &&
+                    rule.onAllNodesWithContentDescription("Live piano keyboard.",substring=true).fetchSemanticsNodes().isEmpty() &&
+                    rule.onAllNodesWithText("Saving…").fetchSemanticsNodes().isEmpty() &&
+                    rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
+                    rule.runOnIdle{
+                        val decor=rule.activity.window.decorView
+                        decor.hasWindowFocus() &&
+                            androidx.core.view.ViewCompat.getRootWindowInsets(decor)
+                                ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime())==false
+                    }
+            }
+            assertEquals(recorded,changed.get())
+            val row=rule.onNode(enabledRail).assertIsDisplayed().assertIsEnabled()
+            val rowBounds=row.fetchSemanticsNode().boundsInRoot
+            val arrangementBounds=desc("MIDI arrangement.").fetchSemanticsNode().boundsInRoot
+            assertTrue("Take rail is outside the playable timeline: $rowBounds / $arrangementBounds",
+                rowBounds.right<=arrangementBounds.left+1 || rowBounds.left>=arrangementBounds.right-1)
+            stage="single physical take rail tap: $rowBounds"
+            android.util.Log.i("MiniDawTakeRail",stage)
+            visualEvidence("recorded-take-rail-ready")
+            row.performTouchInput{click(center)}
+            stage="await context More on the selected take"
+            rule.waitUntil(10_000){
+                rule.onAllNodes(hasContentDescription("More") and hasClickAction() and isEnabled()).fetchSemanticsNodes().size==1 &&
+                    rule.onAllNodes(enabledRail).fetchSemanticsNodes().any{
+                        it.config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription].startsWith("Selected")
+                    }
+            }
+            assertEquals(recorded,changed.get())
+            visualEvidence("recorded-take-rail-context")
+            desc("More").performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+        }catch(e:Throwable){
+            android.util.Log.e("MiniDawTakeRail","Failure at $stage",e)
+            runCatching{dialogEvidence("recorded-take-rail-failure")}
+            runCatching{
+                val windows=rule.runOnIdle{android.view.inspector.WindowInspector.getGlobalWindowViews().map{
+                    "${it.javaClass.simpleName} focused=${it.hasWindowFocus()} shown=${it.isShown} ime="+
+                        androidx.core.view.ViewCompat.getRootWindowInsets(it)?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime())
+                }}
+                android.util.Log.e("MiniDawTakeRail","Native windows: $windows")
+                val roots=rule.onAllNodes(isRoot(),useUnmergedTree=true)
+                for(i in 0 until roots.fetchSemanticsNodes().size)
+                    roots[i].printToString().chunked(2400).forEach{android.util.Log.i("MiniDawTakeRail","Compose root $i: $it")}
+            }
+            throw e
+        }
         rule.onNodeWithText("Track properties").performScrollTo().performClick()
         desc("Move track earlier").performClick()
         rule.waitUntil(10_000){changed.get().tracks.first().id==take.id}
