@@ -236,6 +236,8 @@ data class MidiProject(
     fun clipsForTrack(trackId: Long): List<MidiClip> = arrangement.clipsFor(trackId)
     fun playbackView(): MidiProject = if (clipLayout.isEmpty()) this else audible
     val playbackDurationTicks: Long get() = playbackView().durationTicks
+    /** Viewport geometry only; does not project, intersect or copy any notes/controllers. */
+    val geometryEndTicks: Long by lazy { maxOf(durationTicks,clipLayout.maxOfOrNull{it.endTick} ?: 0L) }
     fun sourceTickForTimeline(trackId: Long, tick: Long): Long = arrangement.toSource(trackId,tick)
     /** Audible timeline slices. These retain raw event IDs for selection; not new mutable events. */
     fun visibleParts(n:MidiNote):List<MidiNote> = arrangement.visibleParts(n)

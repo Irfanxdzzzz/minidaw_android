@@ -150,14 +150,20 @@ class MidiTransport internal constructor(private val engine:PlaybackOutput):Clos
         position=PositionSnapshot(stoppedTick,p.project,startNs,startUs,p.endTick)
     }
 
+    // Reserve synchronously at the UI intent, before dispatching any cold project projection.
+    // Stop, pause, close or a newer intent invalidates a worker even before it enters play.
+    fun reserveRequest():Long = synchronized(lock){++request}
+
     /** Reuse an existing schedule even if recording extends endTick or playback resumes. */
     fun play(project:MidiProject,tick:Long=0L,minimumEndTick:Long=0L):Boolean {
-        val ticket=synchronized(lock){
-            if(closed || tick<0L || minimumEndTick<0L)return false
-            request++
+        return playReserved(reserveRequest(),project,tick,minimumEndTick)
+    }
+
+    fun playReserved(ticket:Long,project:MidiProject,tick:Long=0L,minimumEndTick:Long=0L):Boolean {
+        synchronized(lock){
+            if(closed || ticket!=request || tick<0L || minimumEndTick<0L)return false
             if(isPlaying){stoppedTick=positionTick;cancelLocked();engine.allNotesOff()}else cancelLocked()
             if(!engine.isReady){lastError="Audio output is not ready.";return false}
-            request
         }
         // A large file is built outside the scheduler/UI-position lock.
         val audible=project.playbackView()
@@ -256,11 +262,13 @@ class MidiTransport internal constructor(private val engine:PlaybackOutput):Clos
 
     /** Restore only once for a committed seek. A stopped cursor is inexpensive. */
     fun seek(tick:Long):Boolean {
-        val ticket:Long
+        return seekReserved(reserveRequest(),tick)
+    }
+
+    fun seekReserved(ticket:Long,tick:Long):Boolean {
         val p:PlaybackPlan
         synchronized(lock){
-            if(closed || tick<0L)return false
-            request++;ticket=request
+            if(closed || ticket!=request || tick<0L)return false
             val current=plan
             if(!isPlaying || current==null){stoppedTick=tick;publishStopped();return true}
             if(tick>=current.endTick && current.rewindAtEnd){stoppedTick=0;cancelLocked();engine.allNotesOff();return true}

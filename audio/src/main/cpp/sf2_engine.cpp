@@ -3,31 +3,101 @@
 #include "tsf.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <limits>
-#include <vector>
+#include <fcntl.h>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace minidaw {
 namespace {
 constexpr size_t MaxFontBytes = 128 * 1024 * 1024;
-using Bytes = std::vector<unsigned char>;
+// Bank files are copied into app-private storage before loading. Validate and decode
+// through the same open regular file: replacing its pathname cannot swap the input.
+// Only a small page of validation data is retained alongside TSF's actual sample buffer.
+class FontSource {
+    std::unique_ptr<FILE, int(*)(FILE*)> file_{nullptr,std::fclose};
+    struct stat initial_{};
+    mutable std::array<unsigned char,16384> page_{};
+    mutable size_t pageAt_=0, pageSize_=0;
+    size_t cursor_=0;
+    bool failed_=false;
+    static bool sameTime(timespec a,timespec b) {
+        return a.tv_sec==b.tv_sec && a.tv_nsec==b.tv_nsec;
+    }
+public:
+    explicit FontSource(const char* path) {
+        const int fd=::open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+        if(fd<0) throw std::runtime_error("Cannot open SoundFont");
+        file_.reset(::fdopen(fd,"rb"));
+        if(!file_) { ::close(fd); throw std::runtime_error("Cannot read SoundFont"); }
+        if(::fstat(fd,&initial_)!=0 || !S_ISREG(initial_.st_mode) ||
+           initial_.st_size<=0 || static_cast<uint64_t>(initial_.st_size)>MaxFontBytes)
+            throw std::runtime_error("Invalid SoundFont file");
+    }
+    size_t size() const { return static_cast<size_t>(initial_.st_size); }
+    unsigned char operator[](size_t offset) const {
+        if(offset>=size()) throw std::runtime_error("Invalid SoundFont offset");
+        if(offset<pageAt_ || offset-pageAt_>=pageSize_) {
+            pageAt_=offset-offset%page_.size();
+            pageSize_=std::min(page_.size(),size()-pageAt_);
+            if(std::fseek(file_.get(),static_cast<long>(pageAt_),SEEK_SET)!=0 ||
+               std::fread(page_.data(),1,pageSize_,file_.get())!=pageSize_)
+                throw std::runtime_error("Incomplete SoundFont");
+        }
+        return page_[offset-pageAt_];
+    }
+    bool unchanged() const {
+        struct stat now{};
+        return ::fstat(::fileno(file_.get()),&now)==0 && initial_.st_size==now.st_size &&
+               sameTime(initial_.st_mtim,now.st_mtim) && sameTime(initial_.st_ctim,now.st_ctim);
+    }
+    bool rewindForDecode() {
+        return unchanged() && std::fseek(file_.get(),0,SEEK_SET)==0;
+    }
+    bool complete() const { return !failed_ && cursor_==size() && unchanged(); }
+    static int read(void* source,void* dst,unsigned count) {
+        auto& s=*static_cast<FontSource*>(source);
+        // The TSF callback convention is all-or-nothing; never return a partial header.
+        if(!s.failed_ && count<=s.size()-s.cursor_ &&
+           std::fread(dst,1,count,s.file_.get())==count) {
+            s.cursor_+=count;
+            return static_cast<int>(count);
+        }
+        s.failed_=true;
+        std::memset(dst,0,count);
+        return 0;
+    }
+    static int skip(void* source,unsigned count) {
+        auto& s=*static_cast<FontSource*>(source);
+        if(!s.failed_ && count<=s.size()-s.cursor_ &&
+           std::fseek(s.file_.get(),static_cast<long>(count),SEEK_CUR)==0) {
+            s.cursor_+=count;
+            return 1;
+        }
+        s.failed_=true;
+        return 0;
+    }
+};
 struct Table {
     size_t offset = 0, count = 0, width = 0;
 };
-bool four(const Bytes& b, size_t at, const char* fourcc) {
-    return at <= b.size() && b.size() - at >= 4 && !std::memcmp(b.data() + at, fourcc, 4);
+bool four(const FontSource& b, size_t at, const char* fourcc) {
+    return at <= b.size() && b.size() - at >= 4 && b[at]==fourcc[0] && b[at+1]==fourcc[1] &&
+           b[at+2]==fourcc[2] && b[at+3]==fourcc[3];
 }
-uint32_t little32(const Bytes& b, size_t at) {
+uint32_t little32(const FontSource& b, size_t at) {
     return uint32_t(b[at]) | uint32_t(b[at+1]) << 8 |
            uint32_t(b[at+2]) << 16 | uint32_t(b[at+3]) << 24;
 }
-uint16_t little16(const Bytes& b, size_t at) {
+uint16_t little16(const FontSource& b, size_t at) {
     return uint16_t(b[at]) | uint16_t(b[at+1]) << 8;
 }
 // Bound allocations and validate terminal indices before entering the third-party parser.
 // Reject compressed SF3 data, ROM samples and malformed/oversized banks instead of fake playback.
-bool validate(const Bytes& b, size_t& samples) {
+bool validate(const FontSource& b, size_t& samples) {
     if (b.size() < 12 || !four(b,0,"RIFF") || !four(b,8,"sfbk") ||
         little32(b,4) != b.size()-8) return false;
     constexpr const char* names[] = {"phdr","pbag","pmod","pgen","inst","ibag","imod","igen","shdr"};
@@ -97,18 +167,12 @@ bool validate(const Bytes& b, size_t& samples) {
 std::unique_ptr<Sf2Engine> Sf2Engine::load(const char* file, int rate) {
     if (!file || rate<8000 || rate>192000) return {};
     try {
-        std::ifstream stream(file,std::ios::binary|std::ios::ate);
-        if (!stream.good()) return {};
-        auto length=stream.tellg();
-        if (length<=0 || static_cast<uint64_t>(length)>MaxFontBytes) return {};
-        Bytes bytes(static_cast<size_t>(length));
-        stream.seekg(0);
-        if (!stream.read(reinterpret_cast<char*>(bytes.data()), length)) return {};
+        FontSource source(file);
         size_t samples=0;
-        if (!validate(bytes,samples)) return {};
-        auto font = std::unique_ptr<tsf, void(*)(tsf*)>(
-            tsf_load_memory(bytes.data(), static_cast<int>(bytes.size())), tsf_close);
-        if(!font || tsf_get_presetcount(font.get())<1) return {};
+        if(!validate(source,samples) || !source.rewindForDecode()) return {};
+        tsf_stream stream{&source,&FontSource::read,&FontSource::skip};
+        auto font=std::unique_ptr<tsf,decltype(&tsf_close)>(tsf_load(&stream),tsf_close);
+        if(!font || !source.complete() || tsf_get_presetcount(font.get())<1) return {};
         // Guard against generator offsets escaping the sample chunk.
         for(int p=0;p<font->presetNum;++p) {
             auto& preset=font->presets[p];

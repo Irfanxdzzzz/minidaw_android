@@ -220,7 +220,7 @@ fun EditorScreen(
     fun changeRoll(v:RollViewport){rollViewport.value=clampRoll(v)}
     fun changeAutomation(v:RollViewport){
         val r=clipBounds()
-        automationViewport.value=if(r==null)v.clamped(model.ppq,model.playbackDurationTicks)else{
+        automationViewport.value=if(r==null)v.clamped(model.ppq,model.geometryEndTicks)else{
             val span=v.span.coerceIn(1.0,(r.last-r.first).coerceAtLeast(1L).toDouble())
             v.copy(span=span,left=v.left.coerceIn(r.first.toDouble(),r.last-span))
         }
@@ -238,7 +238,7 @@ fun EditorScreen(
         }
     }
     fun changeArrangement(left:Long,span:Long){
-        val extent=maxOf(model.ppq*4096L,(model.playbackDurationTicks.toDouble()+model.ppq*16.0).toLong())
+        val extent=arrangementExtent(model)
         arrangementSpan=span.coerceIn((model.ppq/2L).coerceAtLeast(1),extent)
         arrangementLeft=left.coerceIn(0,(extent-arrangementSpan).coerceAtLeast(0))
     }
@@ -477,9 +477,9 @@ fun EditorScreen(
         val target=tick.coerceAtLeast(0L)
         releaseHeld(silenceBacking=!playing)
         livePedalOverride=null;setCursor(target)
-        val request=++transportRequest[0];transportPending=true
+        val request=++transportRequest[0];val ticket=transport.reserveRequest();transportPending=true
         scope.launch {
-            val ok=withContext(Dispatchers.Default){transport.seek(target)}
+            val ok=withContext(Dispatchers.Default){transport.seekReserved(ticket,target)}
             if(request==transportRequest[0]){
                 transportPending=false;playing=transport.isPlaying
                 if(!ok)message=transport.lastError?:"Seek failed."
@@ -582,7 +582,7 @@ fun EditorScreen(
             val center=arrangementLeft+arrangementSpan*.5
             val span=(arrangementSpan/factor).roundToLong().coerceAtLeast(1)
             changeArrangement((center-span*.5).roundToLong(),span)
-        }else if(automationView)changeAutomation(automationViewport.value.transform(.5,.5,.5,.5,factor,1.0,model.ppq,model.playbackDurationTicks))
+        }else if(automationView)changeAutomation(automationViewport.value.transform(.5,.5,.5,.5,factor,1.0,model.ppq,model.geometryEndTicks))
         else changeRoll(rollViewport.value.transform(.5,.5,.5,.5,factor,1.0,model.ppq,model.durationTicks))
     }
     val protectedInlinePedal=if(!sustainOpen)false else remember(modelPublication,channel){
@@ -621,23 +621,25 @@ fun EditorScreen(
         if(editBusy){transportError="Finishing edits…";message=transportError!!;return}
         releaseHeld()
         val snapshot=model
-        val tick=if(cursorTick()>=snapshot.playbackDurationTicks && snapshot.playbackDurationTicks>0L){
-            setCursor(0L)
-            if(songView)changeArrangement(0L,arrangementSpan)else if(automationView)changeAutomation(automationViewport.value.copy(left=0.0))else changeRoll(rollViewport.value.copy(left=0.0))
-            0L
-        }else cursorTick()
+        val tick=cursorTick()
         val request=++transportRequest[0]
+        val ticket=transport.reserveRequest()
         transportPending=true
         scope.launch{
             val prepared=withContext(Dispatchers.Default){
                 val playback=snapshot.playbackView()
                 val finalTick=playback.durationTicks
                 val requested=if(finalTick>0L && tick>=finalTick)0L else tick
-                Triple(transport.play(playback,requested),requested,finalTick)
+                Triple(transport.playReserved(ticket,playback,requested),requested,finalTick)
             }
             if(request==transportRequest[0]){
                 exactPlaybackEnd[0]=prepared.third
-                if(prepared.second!=tick)setCursor(prepared.second)
+                if(prepared.first && prepared.second!=tick){
+                    setCursor(prepared.second)
+                    if(songView)changeArrangement(0L,arrangementSpan)
+                    else if(automationView)changeAutomation(automationViewport.value.copy(left=0.0))
+                    else changeRoll(rollViewport.value.copy(left=0.0))
+                }
                 transportPending=false;playing=prepared.first&&transport.isPlaying
                 if(debugUi)android.util.Log.d("MiniDawGrip","play request result started=${prepared.first} playing=$playing ready=${engine.isReady} error=${transport.lastError}")
                 if(!playing){
@@ -663,10 +665,10 @@ fun EditorScreen(
         selectTrack(representative.id);channel=ch
         selectedClipId=null;automationView=false;velocityOpen=false;songView=true;selection=emptySet()
         transportExpanded=true;contextTarget=null
-        val request=++transportRequest[0];val snapshot=model;val start=cursorTick()
+        val request=++transportRequest[0];val ticket=transport.reserveRequest();val snapshot=model;val start=cursorTick()
         transportPending=true
         scope.launch{
-            val started=withContext(Dispatchers.Default){transport.play(snapshot.playbackView(),start,minimumEndTick=start+snapshot.ppq*4096L)}
+            val started=withContext(Dispatchers.Default){transport.playReserved(ticket,snapshot.playbackView(),start,minimumEndTick=start+snapshot.ppq*4096L)}
             if(request==transportRequest[0]){
                 transportPending=false
                 if(debugUi)android.util.Log.d("MiniDawGrip","record request channel=$ch started=$started playing=${transport.isPlaying} ready=${engine.isReady} error=${transport.lastError}")
@@ -947,14 +949,18 @@ fun EditorScreen(
                             playheadProvider={playheadState.longValue}
                         )
                     }else if(automationView){
+                        val snapshot=model
+                        val pedalClip=activeClip()
+                        val pedalChannel=channel
                         Cc64Automation(Modifier.fillMaxSize(),controlIndex,modelPublication,channel,automationViewport,model.ppq,
-                            model.playbackDurationTicks,grid,rollMeters,color,ccSelected,
+                            model.geometryEndTicks,grid,rollMeters,color,ccSelected,
                             !recording&&!transportPending,{activeClip()?.sourceAt(playheadState.longValue)?:playheadState.longValue},
                             onSeek={seek(activeClip()?.timelineAt(it)?:it)},onSelect={ccSelected=it},onEdit={point,tick,value,done->
                                 ccEdit(point,tick,value){ok->done(ok,modelPublication)}
-                            },onViewportChanged={follow=false},timeBounds=clipBounds(),isPointEditable={id->!model.isRecordedTake(id)},
-                            timelineOffset=activeClip()?.offset?:0L,
-                            initialValue={source->model.playbackView().controlIndex.valueAt(channel,64,activeClip()?.timelineAt(source)?:source)})
+                            },onViewportChanged={follow=false},timeBounds=clipBounds(),isPointEditable={id->!snapshot.isRecordedTake(id)},
+                            timelineOffset=pedalClip?.offset?:0L,
+                            // Cc64Automation resolves this exact audible initial value on its worker.
+                            initialValue={source->snapshot.playbackView().controlIndex.valueAt(pedalChannel,64,pedalClip?.timelineAt(source)?:source)})
                     }else{
                         PianoRollCanvas(
                             modifier=Modifier.fillMaxSize(),index=noteIndex,trackId=track.id,ghost=ghost,selected=selection,color=color,
@@ -1028,8 +1034,17 @@ fun EditorScreen(
                     Box(Modifier.fillMaxWidth().height(heights.sustain.dp)){
                         // A recorded take or arranged pedal can contribute synthetic boundaries and
                         // shifted events. Render what plays; never pass derived IDs into source edits.
-                        val laneIndex=if(protectedInlinePedal)model.playbackView().controlIndex else controlIndex
-                        SustainCanvas(Modifier.fillMaxSize(),laneIndex,channel,color,timelineView,
+                        val laneIndex=if(protectedInlinePedal){
+                            val snapshot=model
+                            // New revision owns a new slot immediately. Old projected data never
+                            // becomes an editable fallback while the replacement is being prepared.
+                            val prepared=remember(modelPublication){mutableStateOf<MidiControlIndex?>(null)}
+                            LaunchedEffect(modelPublication){prepared.value=withContext(Dispatchers.Default){snapshot.playbackView().controlIndex}}
+                            prepared.value
+                        }else controlIndex
+                        if(laneIndex==null)Text("Loading pedal preview…",color=TextMuted,
+                            modifier=Modifier.align(Alignment.Center).semantics{liveRegion=LiveRegionMode.Polite})
+                        else SustainCanvas(Modifier.fillMaxSize(),laneIndex,channel,color,timelineView,
                             model.ppq,grid,{interaction.scrub.value?.let{displayClip?.timelineAt(it)?:it}?:playheadState.longValue},sustainSelected,!recording&&!editBusy&&!transportPending&&!protectedInlinePedal,
                             onAdd=::addSustain,onSelect={sustainSelected=it},onEdit=::editSustain,
                             projectedReadOnly=protectedInlinePedal,onInspect={dialog=EditorDialog.CC_MENU})

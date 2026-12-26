@@ -178,9 +178,12 @@ private class PreparedRow(val keyRange: Pair<Int,Int>, val spans: List<DisplayCl
 private class PreparedArrangement(val projection:ArrangementProjection,val request:PreviewRequest,val rows:Map<Long,PreparedRow>)
 private data class ArrangementViewport(val left:Long,val visible:Long)
 private class ViewportGesture { var active=false }
+internal fun arrangementExtent(project:MidiProject):Long {
+    val geometricEnd=project.geometryEndTicks
+    return max(safeAdd(geometricEnd,project.ppq.toLong()*16),project.ppq.toLong()*4096)
+}
 private fun limitViewport(project:MidiProject,left:Double,visible:Double):ArrangementViewport {
-    val geometricEnd=maxOf(project.durationTicks,project.clipLayout.maxOfOrNull { it.endTick } ?: 0L)
-    val extent=max(safeAdd(geometricEnd,project.ppq.toLong()*16),project.ppq.toLong()*4096)
+    val extent=arrangementExtent(project)
     val span=visible.roundToLong().coerceIn((project.ppq/2L).coerceAtLeast(1L),extent)
     return ArrangementViewport(left.roundToLong().coerceIn(0L,extent - span),span)
 }

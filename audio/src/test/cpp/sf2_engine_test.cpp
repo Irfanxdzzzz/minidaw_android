@@ -6,6 +6,11 @@
 #include <chrono>
 #include <array>
 #include <vector>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <unistd.h>
 using minidaw::Sf2Engine;
 
 static std::vector<int16_t> render(Sf2Engine& e,int frames) {
@@ -22,8 +27,47 @@ static double rms(const std::vector<int16_t>& pcm,int side=-1) {
 static void clean(Sf2Engine& e) {
     e.enqueue({0x100,0,0}); render(e,8192);
 }
+// Build disposable SF2s from the included bank. No fixture audio ships with the app.
+// Appending an ignored, valid INFO field exercises both validator and decoder skips.
+static void importContract(const char* stock) {
+    char name[]="/tmp/minidaw-sf2-contract-XXXXXX";
+    const int fd=::mkstemp(name); assert(fd>=0); ::close(fd);
+    struct Remove { const char* name; ~Remove(){std::remove(name);} } guard{name};
+    std::ifstream input(stock,std::ios::binary);
+    std::vector<unsigned char> bytes{std::istreambuf_iterator<char>(input),{}};
+    assert(bytes.size()>64 && bytes.size()<128u*1024u*1024u);
+    const size_t original=bytes.size();
+    auto le=[&](size_t at,unsigned n){
+        for(int i=0;i<4;++i)bytes[at+i]=static_cast<unsigned char>(n>>(8*i));
+    };
+    auto write=[&](size_t n){
+        std::ofstream dest(name,std::ios::binary|std::ios::trunc);
+        dest.write(reinterpret_cast<const char*>(bytes.data()),n);assert(dest.good());
+    };
+    constexpr unsigned pad=32768;
+    const unsigned char list[]={'L','I','S','T',0,0,0,0,'I','N','F','O','I','C','M','T',0,0,0,0};
+    bytes.insert(bytes.end(),std::begin(list),std::end(list));
+    bytes.resize(bytes.size()+pad,0);
+    le(original+4,12+pad);le(original+16,pad);le(4,static_cast<unsigned>(bytes.size()-8));
+    write(bytes.size());
+    auto reference=Sf2Engine::load(stock,48000);
+    auto candidate=Sf2Engine::load(name,48000);
+    assert(reference && candidate && reference->presetCount()==candidate->presetCount());
+    auto checkSound=[&](int key){
+        assert(reference->enqueue({0x90,key,83}) && candidate->enqueue({0x90,key,83}));
+        const auto expected=render(*reference,8192);
+        assert(rms(expected)>0 && expected==render(*candidate,8192));
+    };
+    checkSound(62);
+    // Reject truncated, inconsistent chunk and over-cap files before replacing any engine.
+    write(bytes.size()-1); assert(!Sf2Engine::load(name,48000));
+    le(original+16,pad+4);write(bytes.size());assert(!Sf2Engine::load(name,48000));
+    assert(::truncate(name,128L*1024L*1024L+1L)==0);assert(!Sf2Engine::load(name,48000));
+    checkSound(67);
+}
 int main(int argc,char** argv) {
     assert(argc==2);
+    importContract(argv[1]);
     auto e=Sf2Engine::load(argv[1],48000);
     assert(e && e->presetCount()>=128 && e->hasPreset(0,0) &&
            e->hasPreset(0,41) && e->hasPreset(128,0));
