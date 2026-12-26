@@ -1,4 +1,4 @@
-# 08:00 audit: verify deterministic double-tap cursor and exact exported pedal ticks.
+# 08:00 audit: distinguish velocity bar ink from the persistent playback marker [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:

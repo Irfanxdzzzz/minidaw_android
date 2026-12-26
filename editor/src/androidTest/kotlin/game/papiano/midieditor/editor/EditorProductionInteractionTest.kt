@@ -363,35 +363,118 @@ class EditorProductionInteractionTest {
         enter()
         desc("Swipe up to show velocity lane").performClick()
         val lane = desc("Velocity lane.")
+        // Opening the clip now deterministically puts the playhead at the old
+        // note's onset. A full-height *white cursor* isn't a ghost velocity bar.
+        // Move it somewhere else using the same accessible command as the user.
+        fun seekDialog() {
+            desc("Editing tools").performClick()
+            rule.onNodeWithText("View").performScrollTo().performClick()
+            rule.onNodeWithText("Seek to tick").performScrollTo().performClick()
+        }
+        val tick=rule.onNode(hasSetTextAction() and hasText("Tick"))
+        seekDialog()
+        tick.performTextClearance();tick.performTextInput("480")
+        rule.onNodeWithText("Seek").performClick()
+        rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Editing tools") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
+        seekDialog()
+        tick.assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.EditableText,androidx.compose.ui.text.AnnotatedString("480")))
+        rule.onNodeWithText("Cancel").performClick()
+
+        val originalProject=changed.get()
+        val original=originalProject.notes().single()
         val old = waitForInk()
         val rollLeft = roll.fetchSemanticsNode().boundsInRoot.left
-        val laneLeft = lane.fetchSemanticsNode().boundsInRoot.left
+        val laneBounds = lane.fetchSemanticsNode().boundsInRoot
+        val laneLeft = laneBounds.left
         val oldX = old.left + rollLeft - laneLeft
-        fun barAt(x: Float): Boolean {
-            val pm = lane.captureToImage().toPixelMap()
-            val y = (pm.height * .86f).toInt()
-            val mid = x.toInt()
-            for (pos in (mid - 3).coerceAtLeast(0)..(mid + 3).coerceAtMost(pm.width - 1)) {
-                val c = pm[pos, y]
-                if (isNote(c) || (c.red > .82f && c.green > .82f && c.blue > .82f)) return true
+        val gutter=desc("Velocity options").fetchSemanticsNode().boundsInRoot.right-laneLeft
+        val cursorX=gutter+(laneBounds.width-gutter)*480f/7680f
+        data class LaneInk(val above:Int,val below:Int,val fullHeight:Int,val bar:Int)
+        fun laneInk(pm:androidx.compose.ui.graphics.PixelMap,x:Float):LaneInk {
+            val top=(pm.height*.07f).toInt()
+            val bottom=(pm.height*.86f).toInt()
+            val mid=x.toInt()
+            var above=0;var below=0;var fullHeight=0;var bar=0
+            fun white(c:Color)=c.red>.82f&&c.green>.82f&&c.blue>.82f
+            // A 1.5px marker may occupy two antialiased pixels, neither fully white.
+            fun marker(c:Color)=c.red>.55f&&c.green>.55f&&c.blue>.55f&&
+                kotlin.math.abs(c.red-c.green)<.08f&&kotlin.math.abs(c.green-c.blue)<.08f
+            for(pos in (mid-3).coerceAtLeast(0)..(mid+3).coerceAtMost(pm.width-1)){
+                val high=pm[pos,top];val low=pm[pos,bottom]
+                if(marker(high))above++
+                if(marker(low))below++
+                if(marker(high)&&marker(low))fullHeight++
+                if((isNote(low)||white(low))&&!marker(high))bar++
             }
-            return false
+            return LaneInk(above,below,fullHeight,bar)
         }
-        rule.waitUntil(5_000) { barAt(oldX) }
+        var lastDiagnostic=""
+        fun barAt(pm:androidx.compose.ui.graphics.PixelMap,x:Float)=laneInk(pm,x).bar>0
+        fun checkCursor(pm:androidx.compose.ui.graphics.PixelMap):Boolean{
+            val mark=laneInk(pm,cursorX)
+            // At least one same-column full-height white pixel must be visible.
+            return mark.fullHeight>0&&mark.bar==0
+        }
+        try {
+            rule.waitUntil(5_000) {
+                val pm=lane.captureToImage().toPixelMap()
+                lastDiagnostic="initial oldX=$oldX ${laneInk(pm,oldX)} cursorX=$cursorX ${laneInk(pm,cursorX)}"
+                checkCursor(pm)&&barAt(pm,oldX)
+            }
+        }catch(e:Throwable){
+            android.util.Log.e("MiniDawFrame",lastDiagnostic,e);runCatching{visualEvidence("velocity-noop-before-failure")};throw e
+        }
+        visualEvidence("velocity-noop-before")
         // 100 is the current velocity. There must be no revision just to clear a preview.
         lane.performTouchInput { click(Offset(oldX, height * (1f - 100f / 127f))) }
-        rule.waitForIdle()
-        assertEquals(100, changed.get().notes().single().velocity)
+        rule.waitUntil(10_000){rule.onAllNodesWithText("Saving…").fetchSemanticsNodes().isEmpty()}
+        rule.runOnIdle {
+            assertSame("No-op velocity must not publish a new project revision",originalProject,changed.get())
+            assertEquals(original,changed.get().notes().single())
+        }
+        val noOpPixels=lane.captureToImage().toPixelMap()
+        assertTrue("The selected no-op bar remains at the original onset: ${laneInk(noOpPixels,oldX)}",barAt(noOpPixels,oldX))
         val delta = 120f * pxPerDp
         roll.performTouchInput { down(old.middle); moveBy(Offset(delta / 2, 0f)); moveBy(Offset(delta / 2, 0f)) }
         try {
             rule.waitUntil(5_000) {
                 val moved = ink()
-                moved != null && moved.left > old.right && !barAt(oldX) && barAt(moved.left + rollLeft - laneLeft)
+                val pm=lane.captureToImage().toPixelMap()
+                val newX=moved?.let{it.left+rollLeft-laneLeft}
+                lastDiagnostic="drag old=$old oldX=$oldX ${laneInk(pm,oldX)} moved=$moved newX=$newX newInk=${newX?.let{laneInk(pm,it)}} cursorX=$cursorX ${laneInk(pm,cursorX)}"
+                moved != null && moved.left > old.right && !barAt(pm,oldX) && barAt(pm,newX!!) && checkCursor(pm)
             }
+            visualEvidence("velocity-noop-during-move")
+        } catch(e:Throwable){
+            android.util.Log.e("MiniDawFrame",lastDiagnostic,e)
+            runCatching{visualEvidence("velocity-noop-drag-failure")}
+            throw e
         } finally { roll.performTouchInput { up() } }
-        rule.waitUntil(10_000) { changed.get().notes().single().startTick > 960L }
-        assertEquals(100, changed.get().notes().single().velocity)
+        rule.waitUntil(10_000) { changed.get().notes().single().startTick > original.startTick }
+        val moved=changed.get().notes().single()
+        assertEquals(original.onEventId,moved.onEventId)
+        assertEquals(original.offEventId,moved.offEventId)
+        assertEquals(original.key,moved.key);assertEquals(original.channel,moved.channel)
+        assertEquals(original.velocity,moved.velocity)
+        assertEquals(original.endTick-original.startTick,moved.endTick-moved.startTick)
+        val rendered=waitForInk()
+        assertTrue("Moved note must not leave old visible geometry",rendered.left>old.right)
+        val finalX=rendered.left+rollLeft-laneLeft
+        try{
+            rule.waitUntil(5_000){
+                val pm=lane.captureToImage().toPixelMap()
+                lastDiagnostic="release oldX=$oldX ${laneInk(pm,oldX)} finalX=$finalX ${laneInk(pm,finalX)} cursorX=$cursorX ${laneInk(pm,cursorX)}"
+                !barAt(pm,oldX)&&barAt(pm,finalX)&&checkCursor(pm)
+            }
+            visualEvidence("velocity-noop-after-move")
+        }catch(e:Throwable){
+            android.util.Log.e("MiniDawFrame",lastDiagnostic,e);runCatching{visualEvidence("velocity-noop-release-failure")};throw e
+        }
+        val bytes=MidiCodec.write(changed.get())
+        assertEquals(1 to 1,rawNoteCounts(bytes))
+        val wire=MidiCodec.read(bytes).notes().single()
+        assertEquals(moved.startTick to moved.endTick,wire.startTick to wire.endTick)
+        assertEquals(moved.key,wire.key);assertEquals(moved.channel,wire.channel);assertEquals(moved.velocity,wire.velocity)
     }
 
     @Test fun playbackCompletionRewindsToZeroAndLiveRecordAloneShowsKeyboard() {
