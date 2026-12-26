@@ -708,10 +708,7 @@ internal fun ArrangementScreen(
                                 drawLine(Line,Offset(0f,size.height-1f),Offset(size.width,size.height-1f),1f)
                             }
                             Row(Modifier.fillMaxSize().padding(start=leadingInset+11.dp,end=8.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                                if(model.sustainChannelForTrack(track.id)!=null) Canvas(Modifier.size(18.dp)){
-                                    val w=size.width;val h=size.height
-                                    drawPath(Path().apply{moveTo(0f,h*.75f);lineTo(w*.3f,h*.75f);lineTo(w*.3f,h*.25f);lineTo(w*.72f,h*.25f);lineTo(w*.72f,h*.75f);lineTo(w,h*.75f)},rowColor,style=Stroke(1.5.dp.toPx()))
-                                } else ArrangementInstrumentIcon(rowColor,Modifier.size(18.dp))
+                                DawIcon(if(model.sustainChannelForTrack(track.id)!=null)DawGlyph.AUDIO_LINES else DawGlyph.PIANO,Modifier.size(18.dp),rowColor)
                                 Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(1.dp)){
                                     // Do not inherit Material's larger body line height. Keep a
                                     // channel's second line inside even the compact 60dp row
@@ -742,11 +739,7 @@ internal fun ArrangementScreen(
                         verticalAlignment=Alignment.CenterVertically,
                         horizontalArrangement=Arrangement.spacedBy(8.dp)
                     ) {
-                        Canvas(Modifier.size(20.dp)) {
-                            val c=size.width/2f
-                            drawLine(Color.White,Offset(c,3.dp.toPx()),Offset(c,size.height-3.dp.toPx()),1.8.dp.toPx())
-                            drawLine(Color.White,Offset(3.dp.toPx(),c),Offset(size.width-3.dp.toPx(),c),1.8.dp.toPx())
-                        }
+                        DawIcon(DawGlyph.PLUS,Modifier.size(20.dp),DawChrome.Ink)
                         Text("Add channel",fontSize=12.sp,color=Color.White,maxLines=1)
                     }
                     }
@@ -1296,20 +1289,5 @@ internal fun ArrangementScreen(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun ArrangementInstrumentIcon(color:Color,modifier:Modifier=Modifier) {
-    Canvas(modifier) {
-        val w=size.width
-        val h=size.height
-        val top=h*.15f
-        val bottom=h*.85f
-        val edge=1.1.dp.toPx()
-        // Neutral keyboard glyph identifies a MIDI instrument, not an inferred GM preset.
-        drawRoundRect(color,Offset(edge,top),Size(w-edge*2,bottom-top),CornerRadius(1.dp.toPx()),style=Stroke(edge))
-        for(i in 1..3)drawLine(color,Offset(w*i/4f,top),Offset(w*i/4f,bottom),edge)
-        for(i in listOf(1,3))drawRect(color,Offset(w*i/4f-w*.065f,top),Size(w*.13f,(bottom-top)*.58f))
     }
 }

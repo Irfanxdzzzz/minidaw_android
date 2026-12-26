@@ -32,6 +32,7 @@ import game.papiano.midieditor.midi.MidiMessage
 import game.papiano.midieditor.midi.MidiEditor
 import game.papiano.midieditor.midi.MidiProject
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
@@ -992,6 +993,16 @@ class EditorProductionInteractionTest {
         rule.onNode(hasText("Create MIDI channel") and hasAnyAncestor(isDialog())).assertIsDisplayed()
         rule.onNodeWithText("1").assertIsNotEnabled()
         rule.onNodeWithText("2").performScrollTo().performClick()
+        val optionalName=rule.onNode(hasSetTextAction() and hasText("Track name (optional)"))
+        optionalName.performScrollTo().assertIsDisplayed()
+        val channelCreate=rule.onNodeWithText("Create channel").assertIsDisplayed()
+        val channelCancel=rule.onNodeWithText("Cancel").assertIsDisplayed()
+        val createBounds=channelCreate.fetchSemanticsNode().boundsInRoot
+        val cancelBounds=channelCancel.fetchSemanticsNode().boundsInRoot
+        assertTrue("Channel footer actions must have real separate 48dp targets: $createBounds / $cancelBounds",
+            createBounds.height>=48*pxPerDp-1f&&cancelBounds.height>=48*pxPerDp-1f&&
+            (cancelBounds.right<=createBounds.left+1f||createBounds.right<=cancelBounds.left+1f))
+        dialogEvidence("channel-chooser-visible-fields-and-footer")
         val search=rule.onNode(hasSetTextAction() and hasText("Find instrument"))
         // The landscape chooser now keeps the search box fixed above its own result list.
         search.assertIsDisplayed().performTextInput("Viola")
@@ -1048,11 +1059,15 @@ class EditorProductionInteractionTest {
                     val children=(0 until node.childCount).mapNotNull{node.getChild(it)}
                     if(node.packageName?.toString()==expectedPackage && node.isClickable){
                         val bounds=android.graphics.Rect().also{node.getBoundsInScreen(it)}
-                        val hasLabel=children.any{child->
+                        // A selectable row with a decorative check may expose the
+                        // native RadioButton role on the actual clickable row or its
+                        // same-bounds virtual role child. Both require the exact
+                        // instrument label and actual native role, not the search field.
+                        val hasLabel=node.text?.toString()=="Viola"||children.any{child->
                             child.packageName?.toString()==expectedPackage && child.isVisibleToUser &&
                                 child.className?.toString()=="android.widget.TextView" && child.text?.toString()=="Viola"
                         }
-                        val hasRadio=children.any{child->
+                        val hasRadio=node.className?.toString()=="android.widget.RadioButton"||children.any{child->
                             child.packageName?.toString()==expectedPackage && child.isVisibleToUser &&
                                 child.className?.toString()=="android.widget.RadioButton" &&
                                 android.graphics.Rect().also{child.getBoundsInScreen(it)}==bounds
@@ -1136,7 +1151,37 @@ class EditorProductionInteractionTest {
         assertEquals(original,changed.get())
         rule.onNodeWithText("Instrument").assertIsDisplayed()
         rule.onNodeWithText("Volume").performScrollTo().performClick()
-        rule.onNodeWithText("Cancel").performClick()
+        val volumeField=rule.onNode(hasSetTextAction() and hasText("Value (0–127)"))
+        val slider=rule.onNode(SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.ProgressBarRangeInfo) and hasAnyAncestor(isDialog()))
+        slider.performScrollTo().assertIsDisplayed()
+        val progress=slider.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ProgressBarRangeInfo]
+        assertEquals(0f..127f,progress.range)
+        val sliderPixels=slider.captureToImage().toPixelMap()
+        var activeInk=0;var inactiveInk=0;var tintedInk=0
+        for(y in 0 until sliderPixels.height)for(x in 0 until sliderPixels.width){
+            val pixel=sliderPixels[x,y]
+            if(pixel.red>.88f&&pixel.green>.88f&&pixel.blue>.88f)activeInk++
+            if(kotlin.math.abs(pixel.red-DawChrome.Border.red)<.025f&&kotlin.math.abs(pixel.green-DawChrome.Border.green)<.025f&&kotlin.math.abs(pixel.blue-DawChrome.Border.blue)<.025f)inactiveInk++
+            if(kotlin.math.abs(pixel.red-pixel.green)>.06f||kotlin.math.abs(pixel.green-pixel.blue)>.06f)tintedInk++
+        }
+        assertTrue("Rendered slider must have real neutral active and inactive rails: $activeInk / $inactiveInk",activeInk>4&&inactiveInk>4)
+        assertEquals("No purple/default Material track or thumb",0,tintedInk)
+        val beforeValue=progress.current
+        slider.performTouchInput{click(Offset(width*.43f,height*.5f))}
+        rule.waitUntil(5_000){slider.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ProgressBarRangeInfo].current!=beforeValue}
+        val changedValue=slider.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ProgressBarRangeInfo].current
+        volumeField.assertTextContains(changedValue.roundToInt().toString())
+        val applyPreview=rule.onNodeWithText("Apply").assertIsDisplayed()
+        val cancelPreview=rule.onNodeWithText("Cancel").assertIsDisplayed()
+        val applyBounds=applyPreview.fetchSemanticsNode().boundsInRoot
+        val cancelBounds=cancelPreview.fetchSemanticsNode().boundsInRoot
+        assertTrue("Large-text short dialog footer must fit separate 48dp controls: $applyBounds / $cancelBounds",
+            applyBounds.height>=48*pxPerDp-1f&&cancelBounds.height>=48*pxPerDp-1f&&
+            (cancelBounds.right<=applyBounds.left+1f||applyBounds.right<=cancelBounds.left+1f))
+        dialogEvidence("neutral-slider-physical-preview-large-text")
+        assertSame(original,changed.get())
+        cancelPreview.performTouchInput{click(center)}
+        rule.waitUntil(5_000){rule.onAllNodesWithText("Channel 1 volume • CC7").fetchSemanticsNodes().isEmpty()}
         assertEquals(original,changed.get())
         // Reopen if setting dialog intentionally dismissed drawer.
         if(rule.onAllNodesWithContentDescription("Open settings drawer").fetchSemanticsNodes().isNotEmpty())open.performClick()

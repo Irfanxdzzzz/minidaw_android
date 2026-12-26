@@ -122,11 +122,9 @@ internal fun allocatePanes(available:Float, piano:Float, velocity:Float, sustain
         }
     },contentAlignment=if(opened)Alignment.Center else Alignment.BottomCenter){
         // Only the 22dp thumb is painted; unused gutter stays identical to the keys.
-        Canvas(Modifier.padding(vertical=3.dp).size(22.dp,15.dp)){
-            drawRoundRect(Color(0xFF323538),cornerRadius=androidx.compose.ui.geometry.CornerRadius(4.dp.toPx()))
-            val ink=Color.White;val x=size.width*.5f;val y=size.height*.5f
-            drawLine(ink,Offset(x-4.dp.toPx(),y+1.dp.toPx()),Offset(x,y-2.dp.toPx()),1.5.dp.toPx(),StrokeCap.Round)
-            drawLine(ink,Offset(x,y-2.dp.toPx()),Offset(x+4.dp.toPx(),y+1.dp.toPx()),1.5.dp.toPx(),StrokeCap.Round)
+        Box(Modifier.padding(vertical=3.dp).size(22.dp,15.dp).background(DawChrome.Border,RoundedCornerShape(4.dp)),
+            contentAlignment=Alignment.Center){
+            DawIcon(DawGlyph.CHEVRON_UP,Modifier.size(15.dp),DawChrome.Ink)
         }
     }
 }
@@ -163,14 +161,9 @@ private fun Modifier.actionKey(action:()->Unit):Modifier=onKeyEvent { e->
             }while(last.pressed)
         }
     },contentAlignment=Alignment.CenterEnd){
-        Canvas(Modifier.padding(end=3.dp).size(16.dp,24.dp)){
-            val a=if(expanded)size.width*.28f else size.width*.74f
-            val b=size.width-a
-            val top=Offset(a,size.height*.27f);val mid=Offset(b,size.height*.50f);val bottom=Offset(a,size.height*.73f)
-            // Outline only the strokes so the glyph stays readable over light clips.
-            for((ink,stroke) in listOf(Color.Black to 4.dp.toPx(), Color.White to 1.75.dp.toPx())){
-                drawLine(ink,top,mid,stroke,StrokeCap.Round);drawLine(ink,mid,bottom,stroke,StrokeCap.Round)
-            }
+        Box(Modifier.padding(end=3.dp).size(16.dp,24.dp),contentAlignment=Alignment.Center){
+            // Official chevron with a contrast outline; no additional rail or touch target.
+            DawEdgeChevron(expanded,Modifier.requiredSize(24.dp))
         }
     }
 }

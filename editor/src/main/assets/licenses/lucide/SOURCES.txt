@@ -1,0 +1,33 @@
+Lucide Icons 1.96.0
+Pinned commit: 92e9f3192b35c5ef10375626234e68bf29afde52
+Official release: https://github.com/lucide-icons/lucide/releases/tag/1.96.0
+License: https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/LICENSE
+License original SHA-256: b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57
+Original SVG SHA-256 and source URL for each local Android VectorDrawable.
+All assets sourced from the pinned official Lucide repository. XML converts the same path/circle/rect/line shapes to VectorDrawable with round caps and joins; play/pause/square/circle are filled transport treatments. No runtime download.
+
+mdw_ic_chevron_left.xml  83b0681aa38bf55e9d52a1e4b4cced624abe1fe7678ecafda133a574f1161d93  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/chevron-left.svg
+mdw_ic_chevron_right.xml  2758143d7b2434e4aa7307dfd34405c87909ff4052f21b5f3f40d45224b4f19b  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/chevron-right.svg
+mdw_ic_chevron_up.xml  d09f13fcbef3c493ead7e4663b5ee91804fec38d5edb5e7cc3acfbd547641cf4  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/chevron-up.svg
+mdw_ic_x.xml  4a9cdab38fbb96162e7dace28e33f4ca0e49d8963a6162abc3d4691b7d675117  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/x.svg
+mdw_ic_ellipsis.xml  4f495cc72013ffdfec677f03b33a150f7b4dd741979283fd6853a09024bca112  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/ellipsis.svg
+mdw_ic_ellipsis_vertical.xml  655ee2104d9540cc9377c83f3b9fea628d78d9f4e1cdca7c1b36e952599944d7  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/ellipsis-vertical.svg
+mdw_ic_sliders_vertical.xml  18b998ba7147e7b92288a599ce204efd1e829b2d0b4abeb74218d62d98051940  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/sliders-vertical.svg
+mdw_ic_plus.xml  7f6af73bf1ff6c4bca3f18351c8d1bdec6749c0c2530c4de5da85d520c21df17  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/plus.svg
+mdw_ic_download.xml  3daeee13ded5a3afa2198b1bb4e2262d163922f97d96ac6ff9953e8ed4fe039d  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/download.svg
+mdw_ic_file_music.xml  3590a42fac78e9d87e28062cf5572ddb963ba501b197c983033745cad0793954  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/file-music.svg
+mdw_ic_piano.xml  6e3e94880be5523eb4ce0a46993e0bbfb0bfccab162efd5b8614851805b746a0  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/piano.svg
+mdw_ic_circle.xml  3a991bd47beaf9874fba6fdf87bbba442970a89b5e6aa391558bc8b0a00a0513  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/circle.svg
+mdw_ic_play.xml  d7c34786135922a92b6896f6c2384ceeb0346afbf6041dc79982011411409833  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/play.svg
+mdw_ic_pause.xml  f122ec4ea7f5693a0b1baafa9c708b53980dc87b4aacb297c6e6f71c1a4c115c  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/pause.svg
+mdw_ic_square.xml  bd979354f0ab184b95cecf03eedefe40c2dc65830ac6d7e60017b2b25a354acb  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/square.svg
+mdw_ic_check.xml  7f33acc9a77a61659531044525fc008edebe215bf4dcf1c789c8674ad3277db0  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/check.svg
+mdw_ic_pencil.xml  7e1ca7a6f5c1eb949671df762f2baadd32f5bd841d43153c3a15279af7d78d0c  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/pencil.svg
+mdw_ic_trash.xml  27299f69ad7c6272be64b1b8e2d48cbd6dcf0ef0d4f92827a1affa945c91700e  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/trash.svg
+mdw_ic_volume_2.xml  fb404f9c128a0579de67b399177631e5edb3502fdc247ceb30e8b15754b46071  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/volume-2.svg
+mdw_ic_search.xml  283d371c2e433817bb9c0c8310caa6c77fa4177c0f4f1168d9c83b97af7389dc  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/search.svg
+mdw_ic_copy.xml  ea80e566c7a12628a447cb53179b19aea4f60b9143e2becd0d0f20bf260e5718  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/copy.svg
+mdw_ic_scissors.xml  4c831fc2c903825f68565c28ffab945c34b2c60b6c564e2ae54250e1099fa550  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/scissors.svg
+mdw_ic_audio_lines.xml  3942b8a5d6bccc927a55f857f0d44b90e2663470cd2d569000c9b60c37578dfa  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/audio-lines.svg
+mdw_ic_chevron_left_edge.xml  83b0681aa38bf55e9d52a1e4b4cced624abe1fe7678ecafda133a574f1161d93  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/chevron-left.svg  (same official path; black outline for legibility on clips)
+mdw_ic_chevron_right_edge.xml  2758143d7b2434e4aa7307dfd34405c87909ff4052f21b5f3f40d45224b4f19b  https://raw.githubusercontent.com/lucide-icons/lucide/92e9f3192b35c5ef10375626234e68bf29afde52/icons/chevron-right.svg  (same official path; black outline for legibility on clips)

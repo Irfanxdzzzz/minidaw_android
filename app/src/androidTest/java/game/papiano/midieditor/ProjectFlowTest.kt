@@ -53,9 +53,20 @@ class ProjectFlowTest {
             assertEquals(expectedCutoutMode, compose.activity.window.attributes.layoutInDisplayCutoutMode)
         }
         compose.onNodeWithContentDescription("MIDI arrangement.", substring = true).assertExists()
+        assertFirstFrame(true)
         compose.onNodeWithContentDescription("Project menu").assertExists()
         // Secondary actions are not permanent toolbar buttons.
         compose.onNodeWithText("Export MIDI").assertDoesNotExist()
+    }
+
+    private fun assertFirstFrame(editor:Boolean){
+        val frame=compose.onNode(SemanticsMatcher.keyIsDefined(RouteFirstFrameKey),useUnmergedTree=true)
+            .fetchSemanticsNode().config[RouteFirstFrameKey]
+        android.util.Log.i("MiniDawFrame","First placed project route: editor="+frame.editor+" size="+frame.size+" configuration="+frame.orientation)
+        assertEquals(editor,frame.editor)
+        val expected=if(editor)android.content.res.Configuration.ORIENTATION_LANDSCAPE else android.content.res.Configuration.ORIENTATION_PORTRAIT
+        assertEquals("Unexpected configuration on first placed route frame: $frame",expected,frame.orientation)
+        assertTrue("First real route size was wrong: $frame",if(editor)frame.size.width>frame.size.height else frame.size.height>frame.size.width)
     }
 
     private fun awaitHome() {
@@ -67,11 +78,12 @@ class ProjectFlowTest {
                 val activity = compose.activity
                 val bars = ViewCompat.getRootWindowInsets(activity.window.decorView)
                 activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT &&
-                    bars != null &&
+                    activity.window.decorView.height>activity.window.decorView.width && bars != null &&
                     bars.isVisible(WindowInsetsCompat.Type.statusBars()) &&
                     bars.isVisible(WindowInsetsCompat.Type.navigationBars())
             }
         }
+        assertFirstFrame(false)
     }
 
     /** Semantics still existed when the foreground was black on black. Sample only

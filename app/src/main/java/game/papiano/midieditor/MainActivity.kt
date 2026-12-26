@@ -47,27 +47,34 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import game.papiano.midieditor.editor.EditorScreen
+import game.papiano.midieditor.editor.DawChrome
+import game.papiano.midieditor.editor.DawGlyph
+import game.papiano.midieditor.editor.DawIcon
+import game.papiano.midieditor.editor.DawAction
+import game.papiano.midieditor.editor.DawActionKind
+import game.papiano.midieditor.editor.DawModal
+import game.papiano.midieditor.editor.DawTextField
 import kotlinx.coroutines.delay
 import java.text.DateFormat
 import java.util.Date
 
-private val SurfaceBlack = Color(0xFF000000)
-private val SurfacePanel = Color(0xFF101010)
-private val SurfaceLine = Color(0xFF2A2A2A)
-private val White = Color(0xFFF5F5F5)
-private val TextMuted = Color(0xFFAAAAAA)
+private val SurfaceBlack = DawChrome.Background
+private val SurfacePanel = DawChrome.Panel
+private val SurfaceLine = DawChrome.Line
+private val White = DawChrome.Ink
+private val TextMuted = DawChrome.Muted
 private val AppColors = darkColorScheme(
-    primary = White,
-    onPrimary = SurfaceBlack,
-    secondary = Color(0xFFC4C4C4),
-    onSecondary = SurfaceBlack,
-    background = SurfaceBlack,
-    onBackground = White,
-    surface = SurfacePanel,
-    onSurface = White,
-    surfaceVariant = Color(0xFF1B1B1B),
-    onSurfaceVariant = TextMuted,
-    outline = Color(0xFF484848)
+    primary=White,onPrimary=SurfaceBlack,primaryContainer=DawChrome.Selected,onPrimaryContainer=White,
+    secondary=TextMuted,onSecondary=SurfaceBlack,secondaryContainer=DawChrome.Selected,onSecondaryContainer=White,
+    tertiary=TextMuted,onTertiary=SurfaceBlack,tertiaryContainer=DawChrome.Selected,onTertiaryContainer=White,
+    background=SurfaceBlack,onBackground=White,surface=SurfacePanel,onSurface=White,
+    surfaceVariant=DawChrome.Field,onSurfaceVariant=TextMuted,surfaceTint=Color.Transparent,
+    surfaceContainer=SurfacePanel,surfaceContainerLow=SurfacePanel,surfaceContainerLowest=SurfaceBlack,
+    surfaceContainerHigh=DawChrome.Field,surfaceContainerHighest=DawChrome.Selected,
+    surfaceBright=DawChrome.Selected,surfaceDim=SurfacePanel,
+    inverseSurface=White,inverseOnSurface=SurfaceBlack,inversePrimary=SurfaceBlack,
+    outline=DawChrome.Border,outlineVariant=DawChrome.Line,error=DawChrome.Danger,
+    onError=SurfaceBlack,errorContainer=DawChrome.DangerPanel,onErrorContainer=DawChrome.Danger
 )
 
 class MainActivity : ComponentActivity() {
@@ -75,17 +82,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         enableEdgeToEdge()
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.isNavigationBarContrastEnforced = false
-        applyBars(false)
+        presentEditor(model.current != null)
         setContent {
             MaterialTheme(colorScheme = AppColors) {
                 // The fullscreen root paints its own background, so it must also provide the
                 // matching foreground for project titles and other unstyled Material text.
                 CompositionLocalProvider(LocalContentColor provides AppColors.onBackground) {
-                    MiniDawApp(model, ::presentEditor)
+                    MiniDawApp(model, ::presentEditor, { isInMultiWindowMode })
                 }
             }
         }
@@ -160,7 +166,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
+private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMultiWindow: () -> Boolean) {
     val current = model.current
     val inEditor = current != null
     val importMidi = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -188,7 +194,7 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
     }
     val snack = remember { SnackbarHostState() }
     var editorNotice by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(inEditor) { presentEditor(inEditor) }
+    DisposableEffect(inEditor) { presentEditor(inEditor); onDispose { } }
     LaunchedEffect(inEditor,model.message) {
         val message=model.message
         if(!inEditor)editorNotice=null
@@ -212,6 +218,8 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
         if (inEditor) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
     )
     Box(screenModifier) {
+        key(current?.id){
+        ProjectRouteSurface(inEditor,inMultiWindow,model::home){
         if (current == null) {
             ProjectHome(
                 projects = model.projects,
@@ -249,6 +257,8 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
                     }
                 )
             }
+        }
+        }
         }
         if (model.busy && inEditor) {
             CircularProgressIndicator(
@@ -301,31 +311,28 @@ private fun ProjectHome(
         ) {
             Text("Projects", fontSize = 24.sp, fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f).semantics { heading() })
-            Button(
-                onClick = { dialog = HomeDialog.New },
-                enabled = !busy,
-                modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "New project" },
-                shape = RoundedCornerShape(28.dp),
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
-            ) { Text("+ New", fontWeight = FontWeight.SemiBold) }
+            DawAction("New",onClick={dialog=HomeDialog.New},enabled=!busy,
+                kind=DawActionKind.PRIMARY,description="New project",icon=DawGlyph.PLUS)
             Box {
                 IconButton(
                     onClick = { homeMenu = true },
                     enabled = !busy,
                     modifier = Modifier.size(48.dp).semantics { contentDescription = "Project actions" }
                 ) { MenuDots() }
-                DropdownMenu(expanded = homeMenu, onDismissRequest = { homeMenu = false }) {
+                DropdownMenu(expanded=homeMenu,onDismissRequest={homeMenu=false},
+                    shape=DawChrome.ActionShape,containerColor=SurfacePanel,
+                    tonalElevation=0.dp,border=BorderStroke(1.dp,SurfaceLine)) {
                     DropdownMenuItem(text = {
                         Column {
                             Text("SoundFont")
                             Text(soundFontStatus, style = MaterialTheme.typography.bodySmall,
                                 color = TextMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
-                    }, onClick = {
-                        homeMenu = false
+                    },leadingIcon={DawIcon(DawGlyph.PIANO)},onClick={
+                        homeMenu=false
                         onPickSoundFont()
                     })
-                    DropdownMenuItem(text={Text("Use included SoundFont")},onClick={homeMenu=false;onRestoreSoundFont()})
+                    DropdownMenuItem(text={Text("Use included SoundFont")},leadingIcon={DawIcon(DawGlyph.DOWNLOAD)},onClick={homeMenu=false;onRestoreSoundFont()})
                 }
             }
         }
@@ -345,15 +352,7 @@ private fun ProjectHome(
                     Row(Modifier.fillMaxWidth().heightIn(min = 76.dp)
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        Canvas(Modifier.size(26.dp)) {
-                            val w = size.width; val h = size.height; val line = 1.6.dp.toPx()
-                            drawLine(White, Offset(w*.5f,h*.06f), Offset(w*.5f,h*.60f), line)
-                            drawLine(White, Offset(w*.29f,h*.40f), Offset(w*.5f,h*.61f), line)
-                            drawLine(White, Offset(w*.5f,h*.61f), Offset(w*.71f,h*.40f), line)
-                            drawLine(White, Offset(w*.1f,h*.59f), Offset(w*.1f,h*.87f), line)
-                            drawLine(White, Offset(w*.1f,h*.87f), Offset(w*.9f,h*.87f), line)
-                            drawLine(White, Offset(w*.9f,h*.87f), Offset(w*.9f,h*.59f), line)
-                        }
+                        DawIcon(DawGlyph.DOWNLOAD,Modifier.size(26.dp),White)
                         Spacer(Modifier.width(15.dp))
                         Column(Modifier.weight(1f)) {
                             Text("Import MIDI", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
@@ -361,7 +360,7 @@ private fun ProjectHome(
                                 style = MaterialTheme.typography.bodySmall)
                         }
                         Spacer(Modifier.width(8.dp))
-                        Text("›", modifier = Modifier.clearAndSetSemantics {}, color = White, fontSize = 24.sp)
+                        DawIcon(DawGlyph.CHEVRON_RIGHT,Modifier.size(24.dp),White)
                     }
                 }
             }
@@ -393,47 +392,23 @@ private fun ProjectHome(
             dialog = null
             onRename(modal.project.id, it)
         }
-        is HomeDialog.Delete -> AlertDialog(
-            onDismissRequest = { dialog = null },
-            title = { Text("Delete project?") },
-            text = { Text("${modal.project.name} will be removed from this device. Exported MIDI files will not be affected.") },
-            confirmButton = {
-                TextButton(onClick = { dialog = null; onDelete(modal.project.id) }) {
-                    Text("Delete", color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = { TextButton(onClick = { dialog = null }) { Text("Cancel") } }
-        )
+        is HomeDialog.Delete -> DawModal("Delete project?",onDismiss={dialog=null},confirm="Delete",
+            onConfirm={dialog=null;onDelete(modal.project.id)},dangerous=true){
+            Text("${modal.project.name} will be removed from this device. Exported MIDI files will not be affected.")
+        }
         null -> Unit
     }
 }
 
-/** Quiet vector glyphs; no reference screenshot or image asset is shipped. */
+/** Pinned upstream vectors share the editor's icon family. */
 @Composable
-private fun ProjectGlyph(modifier: Modifier, tint: Color = White) {
-    Canvas(modifier) {
-        val w = size.width
-        val h = size.height
-        val stroke = 1.7.dp.toPx()
-        drawRoundRect(tint, Offset(w * .12f, h * .08f), Size(w * .76f, h * .84f),
-            CornerRadius(w * .08f, w * .08f), style = Stroke(stroke))
-        val left = w * .28f
-        val right = w * .72f
-        repeat(3) { index ->
-            val y = h * (.32f + index * .16f)
-            drawLine(tint, Offset(left, y), Offset(right, y), stroke)
-        }
-    }
+private fun ProjectGlyph(modifier:Modifier,tint:Color=White){
+    DawIcon(DawGlyph.FILE_MUSIC,modifier,tint)
 }
 
 @Composable
-private fun MenuDots() {
-    Canvas(Modifier.size(24.dp)) {
-        repeat(3) { index ->
-            drawCircle(White, radius = 1.7.dp.toPx(),
-                center = Offset(size.width * .5f, size.height * (.27f + .23f * index)))
-        }
-    }
+private fun MenuDots(){
+    DawIcon(DawGlyph.MORE_VERTICAL,Modifier.size(24.dp),White)
 }
 
 @Composable
@@ -461,9 +436,10 @@ private fun ProjectRow(info: ProjectInfo, busy: Boolean, open: () -> Unit, renam
             IconButton(onClick = { menu = true }, enabled = !busy,
                 modifier = Modifier.size(48.dp).semantics { contentDescription = "Options for ${info.name}" }
             ) { MenuDots() }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; rename() })
-                DropdownMenuItem(text = { Text("Delete") }, onClick = { menu = false; delete() })
+            DropdownMenu(expanded=menu,onDismissRequest={menu=false},shape=DawChrome.ActionShape,
+                containerColor=SurfacePanel,tonalElevation=0.dp,border=BorderStroke(1.dp,SurfaceLine)){
+                DropdownMenuItem(text={Text("Rename")},leadingIcon={DawIcon(DawGlyph.PENCIL)},onClick={menu=false;rename()})
+                DropdownMenuItem(text={Text("Delete",color=DawChrome.Danger)},leadingIcon={DawIcon(DawGlyph.TRASH,tint=DawChrome.Danger)},onClick={menu=false;delete()})
             }
         }
     }
@@ -474,17 +450,8 @@ private fun ProjectRow(info: ProjectInfo, busy: Boolean, open: () -> Unit, renam
 private fun NameDialog(title: String, initial: String, confirm: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
     var name by remember(initial) { mutableStateOf(initial) }
     val valid = name.isNotBlank() && name.length <= 80
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            OutlinedTextField(
-                value = name, onValueChange = { if (it.length <= 80) name = it },
-                label = { Text("Project name") }, singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done)
-            )
-        },
-        confirmButton = { TextButton(enabled = valid, onClick = { onConfirm(name.trim()) }) { Text(confirm) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
-    )
+    DawModal(title,onDismiss,confirm,enabled=valid,onConfirm={onConfirm(name.trim())}){
+        DawTextField(name,{if(it.length<=80)name=it},"Project name",Modifier.fillMaxWidth(),
+            keyboardOptions=KeyboardOptions(imeAction=ImeAction.Done))
+    }
 }

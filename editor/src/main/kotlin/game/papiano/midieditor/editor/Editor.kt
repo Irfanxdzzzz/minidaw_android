@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -1244,7 +1245,7 @@ fun EditorScreen(
             }
             if(!showTransport)Box(Modifier.align(Alignment.BottomEnd).windowInsetsPadding(controlInsets.only(WindowInsetsSides.End)).size(48.dp)
                 .semantics{contentDescription="Show transport"}.clickable(role=Role.Button){transportExpanded=true},contentAlignment=Alignment.Center){
-                Text("▲",fontSize=12.sp,color=TextMuted)
+                DawIcon(DawGlyph.CHEVRON_UP,Modifier.size(18.dp),DawChrome.Muted)
             }
             }
             if(drawerExpanded){
@@ -1603,13 +1604,13 @@ fun EditorScreen(
             },{event->hardwareReceive(event)})
             dialog=null
         })
-        EditorDialog.TAKE_RECOVERY -> AlertDialog(
-            onDismissRequest={dialog=null},
-            title={Text("Unsaved recording")},
-            text={Text("Your take is still available. Retry saving before leaving, or explicitly discard it.")},
-            confirmButton={TextButton(onClick={leaveAfterTake=failedTakeAction;failedTakeAction=null;takeFailure=false;dialog=null;commitTake()}){Text("Retry save")}},
-            dismissButton={Row{TextButton(onClick={dialog=null;failedTakeAction=null}){Text("Keep editing")};TextButton(onClick=::discardFailedTake){Text("Discard take")}}}
-        )
+        EditorDialog.TAKE_RECOVERY -> DawModal("Unsaved recording",
+            onDismiss={dialog=null;failedTakeAction=null},confirm="Retry save",
+            onConfirm={leaveAfterTake=failedTakeAction;failedTakeAction=null;takeFailure=false;dialog=null;commitTake()},
+            cancelLabel="Keep editing"){
+            Text("Your take is still available. Retry saving before leaving, or explicitly discard it.")
+            DawAction("Discard take",::discardFailedTake,modifier=Modifier.fillMaxWidth(),kind=DawActionKind.DANGER,icon=DawGlyph.TRASH)
+        }
         EditorDialog.RECORD_TARGET -> {
             val targets=remember(model.noteIndex,dialogTick){
                 model.tracks.asSequence().filter{model.pedalLaneForTrack(it.id)==null}
@@ -1628,14 +1629,18 @@ fun EditorScreen(
 }
 
 @Composable
-internal fun Control(text:String,description:String=text,active:Boolean=false,enabled:Boolean=true,modifier:Modifier=Modifier,onClick:()->Unit){
+internal fun Control(text:String,description:String=text,active:Boolean=false,enabled:Boolean=true,modifier:Modifier=Modifier,pill:Boolean=false,onClick:()->Unit){
+    val shape=if(pill)DawChrome.ChipShape else DawChrome.ActionShape
+    val fill=when{pill&&active&&enabled->DawChrome.Ink;active->DawChrome.Selected;pill->DawChrome.Field;else->Color.Transparent}
+    val ink=when{!enabled->DawChrome.Disabled;pill&&active->DawChrome.Background;else->DawChrome.Ink}
     Box(modifier.heightIn(min=48.dp).widthIn(min=48.dp)
-        .background(if(active)Color(0xFF242426) else Color.Transparent,RoundedCornerShape(6.dp))
+        .clip(shape).background(fill)
+        .then(if(active||pill)Modifier.border(1.dp,if(pill&&active&&enabled)fill else DawChrome.Border,shape) else Modifier)
         .semantics{contentDescription=description;if(active)stateDescription="Active"}
         .clickable(enabled=enabled,role=Role.Button,onClick=onClick)
         .padding(horizontal=8.dp,vertical=5.dp),
         contentAlignment=Alignment.Center){
-        Text(text,fontSize=12.sp,color=if(!enabled)TextMuted.copy(alpha=.45f)else Color.White,
+        Text(text,fontSize=12.sp,color=ink,
             fontWeight=if(active)FontWeight.SemiBold else FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
     }
 }
@@ -1648,48 +1653,62 @@ private fun TransportAction(icon:TransportIcon,description:String,active:Boolean
         .semantics{contentDescription=description;if(status!=null)stateDescription=status else if(active)stateDescription="Active"}
         .clickable(enabled=enabled,role=Role.Button,onClick=onClick),contentAlignment=Alignment.Center){
         if(active)Box(Modifier.size(30.dp).background(Color(0xFF28282A),RoundedCornerShape(6.dp)))
-        Canvas(Modifier.size(20.dp)){
-            val w=size.width;val h=size.height;val stroke=w*.085f
-            fun line(x1:Float,y1:Float,x2:Float,y2:Float)=drawLine(tint,Offset(x1*w,y1*h),Offset(x2*w,y2*h),stroke,cap=androidx.compose.ui.graphics.StrokeCap.Round)
-            when(icon){
-                TransportIcon.BACK->{line(.68f,.17f,.32f,.50f);line(.32f,.50f,.68f,.83f)}
-                TransportIcon.PLAY->{drawPath(Path().apply{moveTo(w*.28f,h*.16f);lineTo(w*.83f,h*.5f);lineTo(w*.28f,h*.84f);close()},tint)}
-                TransportIcon.PAUSE->{drawRect(tint,Offset(w*.25f,h*.18f),Size(w*.17f,h*.64f));drawRect(tint,Offset(w*.58f,h*.18f),Size(w*.17f,h*.64f))}
-                TransportIcon.STOP->drawRect(tint,Offset(w*.23f,h*.23f),Size(w*.54f,h*.54f))
-                TransportIcon.RECORD->if(active)drawRect(tint,Offset(w*.24f,h*.24f),Size(w*.52f,h*.52f))else drawCircle(tint,w*.31f)
-                TransportIcon.MORE->{for(i in 0..2)drawCircle(tint,w*.065f,Offset(w*(.2f+i*.3f),h*.5f))}
-                TransportIcon.CLOSE->{line(.23f,.23f,.77f,.77f);line(.23f,.77f,.77f,.23f)}
-                TransportIcon.TOOLS->{
-                    line(.2f,.18f,.2f,.82f);line(.5f,.18f,.5f,.82f);line(.8f,.18f,.8f,.82f)
-                    listOf(.2f to .38f,.5f to .65f,.8f to .43f).forEach{(x,y)->drawCircle(Panel,w*.10f,Offset(x*w,y*h));drawCircle(tint,w*.095f,Offset(x*w,y*h),style=Stroke(stroke))}
-                }
-            }
+        val glyph=when(icon){
+            TransportIcon.BACK->DawGlyph.CHEVRON_LEFT
+            TransportIcon.PLAY->DawGlyph.PLAY
+            TransportIcon.PAUSE->DawGlyph.PAUSE
+            TransportIcon.STOP->DawGlyph.STOP
+            TransportIcon.RECORD->if(active)DawGlyph.STOP else DawGlyph.RECORD
+            TransportIcon.MORE->DawGlyph.MORE
+            TransportIcon.CLOSE->DawGlyph.CLOSE
+            TransportIcon.TOOLS->DawGlyph.SLIDERS
         }
+        DawIcon(glyph,Modifier.size(20.dp),tint)
     }
+}
+
+private fun menuGlyph(label:String):DawGlyph?=when{
+    label.startsWith("Copy")->DawGlyph.COPY
+    label.startsWith("Split")->DawGlyph.SCISSORS
+    label.startsWith("Delete")||label.startsWith("Discard")->DawGlyph.TRASH
+    label=="Export MIDI"->DawGlyph.DOWNLOAD
+    label.startsWith("Rename")||label=="Edit notes"->DawGlyph.PENCIL
+    label.startsWith("Add track")||label.startsWith("Add channel")||label=="New clip"->DawGlyph.PLUS
+    label=="Instrument"->DawGlyph.PIANO
+    label=="Volume"->DawGlyph.VOLUME
+    label=="Sustain Pedal"->DawGlyph.AUDIO_LINES
+    label=="Grid"||label=="Grid & snap"||label=="Project settings"->DawGlyph.SLIDERS
+    else->null
 }
 
 @Composable
 private fun ActionMenu(title:String,items:List<MenuAction>,onDismiss:()->Unit){
     Dialog(onDismissRequest=onDismiss,properties=DialogProperties(usePlatformDefaultWidth=false)){
-        Surface(Modifier.widthIn(max=356.dp).fillMaxWidth(.9f).padding(vertical=12.dp),
-            shape=RoundedCornerShape(16.dp),color=Panel,contentColor=Color.White,border=androidx.compose.foundation.BorderStroke(1.dp,Line)){
-            Column(Modifier.heightIn(max=androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp-32.dp)){
-                Row(Modifier.fillMaxWidth().padding(start=16.dp),verticalAlignment=Alignment.CenterVertically){
-                    Text(title,Modifier.weight(1f),fontSize=17.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
-                    TransportAction(TransportIcon.CLOSE,"Close menu",onClick=onDismiss)
-                }
-                HorizontalDivider(color=Line)
-                Column(Modifier.weight(1f,fill=false).verticalScroll(rememberScrollState())){
-                    items.forEach{item->
-                        Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=item.enabled,role=Role.Button,onClick=item.action).padding(horizontal=16.dp,vertical=8.dp),
-                            verticalAlignment=Alignment.CenterVertically){
-                            Column(Modifier.weight(1f)){
-                                Text(item.label,color=if(item.enabled)Color.White else TextMuted.copy(alpha=.45f),fontSize=14.sp,fontWeight=FontWeight.Medium)
-                                item.detail?.let{Text(it,color=TextMuted,fontSize=11.sp,maxLines=2,overflow=TextOverflow.Ellipsis)}
+        BoxWithConstraints(Modifier.widthIn(max=390.dp).fillMaxWidth(.94f).padding(vertical=8.dp)){
+            Surface(Modifier.fillMaxWidth().heightIn(max=maxHeight.coerceAtMost(540.dp)),
+                shape=DawChrome.PanelShape,color=DawChrome.Panel,contentColor=DawChrome.Ink,
+                border=androidx.compose.foundation.BorderStroke(1.dp,DawChrome.Line)){
+                Column{
+                    Row(Modifier.fillMaxWidth().padding(start=16.dp),verticalAlignment=Alignment.CenterVertically){
+                        Text(title,Modifier.weight(1f).semantics{heading()},fontSize=17.sp,fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
+                        TransportAction(TransportIcon.CLOSE,"Close menu",onClick=onDismiss)
+                    }
+                    HorizontalDivider(color=DawChrome.Line)
+                    Column(Modifier.weight(1f,fill=false).verticalScroll(rememberScrollState())){
+                        items.forEach{item->
+                            val glyph=menuGlyph(item.label)
+                            val ink=if(!item.enabled)DawChrome.Disabled else if(glyph==DawGlyph.TRASH)DawChrome.Danger else DawChrome.Ink
+                            Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=item.enabled,role=Role.Button,onClick=item.action)
+                                .padding(horizontal=16.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically,
+                                horizontalArrangement=Arrangement.spacedBy(10.dp)){
+                                if(glyph!=null)DawIcon(glyph,Modifier.size(19.dp),ink)
+                                Column(Modifier.weight(1f)){
+                                    Text(item.label,color=ink,fontSize=14.sp,fontWeight=FontWeight.Medium)
+                                    item.detail?.let{Text(it,color=DawChrome.Muted,fontSize=12.sp,maxLines=2,overflow=TextOverflow.Ellipsis)}
+                                }
                             }
-                            if(item.detail!=null)Text("›",fontSize=20.sp,color=TextMuted)
+                            HorizontalDivider(color=DawChrome.Line.copy(alpha=.7f),thickness=.5.dp)
                         }
-                        HorizontalDivider(color=Line.copy(alpha=.55f),thickness=.5.dp)
                     }
                 }
             }
@@ -1718,7 +1737,7 @@ private fun ContextStrip(x:Float,y:Float,items:List<MenuAction>,arrangement:Bool
         val keepClear=if(arrangement) (if(maxHeight<250.dp)60f else 76f) else 6f
         val vertical=workspaceMenuTop(maxHeight.value,yDp,keepClear,safeTop,safeBottom)
         Row(Modifier.offset(anchor.dp,vertical.dp).widthIn(max=width)
-            .background(Panel,RoundedCornerShape(9.dp)).border(1.dp,Line,RoundedCornerShape(9.dp))
+            .clip(DawChrome.ActionShape).background(DawChrome.Panel).border(1.dp,DawChrome.Border,DawChrome.ActionShape)
             .horizontalScroll(rememberScrollState()).padding(horizontal=3.dp),verticalAlignment=Alignment.CenterVertically){
             items.forEachIndexed{i,item->
                 Control(item.label,item.label,enabled=item.enabled,onClick=item.action)

@@ -1,4 +1,4 @@
-# Verify mixed backing sustain ownership after live takes [minidaw-ci].
+# Verify adaptive project transitions and themed in-app controls [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:

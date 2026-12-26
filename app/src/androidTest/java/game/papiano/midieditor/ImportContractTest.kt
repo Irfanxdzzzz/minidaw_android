@@ -53,16 +53,38 @@ class ImportContractTest {
     private fun openDocument(uri: Uri?) = dispatch(Intent.ACTION_OPEN_DOCUMENT, uri) {
         rule.onNodeWithText("Import MIDI").assertHasClickAction().performClick()
     }
-    private fun home() { rule.onNodeWithContentDescription("New project").assertIsDisplayed() }
+    private fun home() {
+        try {
+            rule.waitUntil(15_000) {
+                val ready=rule.runOnIdle {
+                    val activity=rule.activity
+                    val decor=activity.window.decorView
+                    val bars=androidx.core.view.ViewCompat.getRootWindowInsets(decor)
+                    androidx.lifecycle.ViewModelProvider(activity)[AppModel::class.java].current==null &&
+                        activity.resources.configuration.orientation==android.content.res.Configuration.ORIENTATION_PORTRAIT &&
+                        decor.width>0 && decor.height>decor.width && decor.hasWindowFocus() &&
+                        bars!=null && bars.isVisible(androidx.core.view.WindowInsetsCompat.Type.statusBars()) &&
+                        bars.isVisible(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+                }
+                ready && rule.onNodeWithContentDescription("New project").isDisplayed()
+            }
+            rule.onNodeWithContentDescription("New project").assertIsDisplayed()
+            rule.onNodeWithText("Import MIDI").assertIsDisplayed().assertHasClickAction()
+        } catch(t:Throwable) {
+            rule.onRoot().printToLog("MiniDawImportHome")
+            runCatching { captureDashboardOnCleanCi("import-home-failure.png") }
+            throw t
+        }
+    }
     private fun awaitText(label: String) = rule.waitUntil(15_000) {
         rule.onAllNodesWithText(label, substring = true).fetchSemanticsNodes().isNotEmpty()
     }
 
-    private fun captureDashboardOnCleanCi() {
+    private fun captureDashboardOnCleanCi(name:String="dashboard-import.png",dialog:Boolean=false) {
         if (InstrumentationRegistry.getArguments().getString("minidawEvidence") != "true") return
-        val image = rule.onRoot().captureToImage().asAndroidBitmap()
+        val image = (if(dialog)rule.onNode(isDialog()) else rule.onRoot()).captureToImage().asAndroidBitmap()
         val uri = checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "dashboard-import.png"); put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name); put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
             put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/minidaw-ui-evidence/")
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }))
@@ -84,8 +106,27 @@ class ImportContractTest {
         rule.onNodeWithText("Import MIDI").assertIsEnabled()
         // Recover without restarting the activity.
         rule.onNodeWithContentDescription("New project").performClick()
-        rule.onNode(hasSetTextAction()).assertIsDisplayed()
-        rule.onNodeWithText("Cancel").performClick()
+        val field=rule.onNode(hasSetTextAction()).assertIsDisplayed()
+        val confirm=rule.onNodeWithText("Create").assertHasClickAction()
+        val cancel=rule.onNodeWithText("Cancel").assertHasClickAction()
+        captureDashboardOnCleanCi("home-create-dialog.png",true)
+        field.performTouchInput{click(center)}
+        field.performTextReplacement("")
+        confirm.assertIsNotEnabled()
+        field.performTextReplacement("A local draft")
+        confirm.assertIsEnabled()
+        field.performImeAction()
+        // The native keyboard may finish animating after the semantics action. Verify the
+        // actual input service has hidden it before evaluating the app-owned action target.
+        var hidden=0
+        rule.waitUntil(6000){
+            val dump=android.os.ParcelFileDescriptor.AutoCloseInputStream(inst.uiAutomation.executeShellCommand("dumpsys input_method"))
+                .bufferedReader().use{it.readText()}
+            val flags=Regex("""\bmInputShown\s*=\s*(true|false)\b""").findAll(dump).map{it.groupValues[1]}.toSet()
+            hidden=if(flags==setOf("false"))hidden+1 else 0
+            hidden>=2
+        }
+        cancel.assertIsDisplayed().performTouchInput{click(center)}
         home()
     }
 
@@ -122,8 +163,14 @@ class ImportContractTest {
         assertEquals(111, restored.channelStateAt(ch, 220L).sustain)
         assertEquals(0, restored.channelStateAt(ch, 500L).sustain)
         assertArrayEquals(source, resolver.openInputStream(input)?.use { it.readBytes() })
-        rule.onNodeWithContentDescription("Back to projects").performClick()
-        awaitText(stem)
+        // Fully readable bytes do not guarantee finishExport() has released its operation.
+        // Use Back once when the app can actually honor it; do not retry while rotating.
+        rule.waitUntil(10_000){rule.runOnIdle{!androidx.lifecycle.ViewModelProvider(rule.activity)[AppModel::class.java].busy}}
+        rule.onNodeWithContentDescription("Back to projects").assertIsEnabled().performClick()
         home()
+        // A matching project title in the editor is not evidence of a finished return.
+        val libraryRow=rule.onNodeWithContentDescription("Options for $stem",substring=true)
+        libraryRow.assertIsDisplayed()
+        rule.onNodeWithContentDescription("MIDI arrangement.",substring=true).assertDoesNotExist()
     }
 }

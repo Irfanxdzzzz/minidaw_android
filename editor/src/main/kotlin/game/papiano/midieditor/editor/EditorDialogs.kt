@@ -1,6 +1,9 @@
 package game.papiano.midieditor.editor
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.horizontalScroll
@@ -37,32 +40,30 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-private fun Modal(title:String,onDismiss:()->Unit,confirm:String="Done",enabled:Boolean=true,onConfirm:()->Unit,content:@Composable ColumnScope.()->Unit){
-    val height=LocalConfiguration.current.screenHeightDp
-    AlertDialog(onDismissRequest=onDismiss,title={Text(title,fontSize=18.sp)},
-        text={Column(Modifier.fillMaxWidth().heightIn(max=(height-145).coerceAtLeast(105).dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp),content=content)},
-        confirmButton={TextButton(onClick=onConfirm,enabled=enabled,modifier=Modifier.heightIn(min=48.dp)){Text(confirm)}},
-        dismissButton={TextButton(onClick=onDismiss,modifier=Modifier.heightIn(min=48.dp)){Text("Cancel")}},
-        containerColor=Panel,titleContentColor=Color.White,textContentColor=Color(0xFFE1E4E8))
+private fun Modal(title:String,onDismiss:()->Unit,confirm:String="Done",enabled:Boolean=true,onConfirm:()->Unit,
+                  dangerous:Boolean=false,content:@Composable ColumnScope.()->Unit){
+    DawModal(title,onDismiss,confirm,enabled,onConfirm,dangerous=dangerous,showCancel=confirm!="Close",content=content)
 }
 @Composable
 private fun NumberField(value:String,onChange:(String)->Unit,label:String,modifier:Modifier=Modifier,error:Boolean=false,decimal:Boolean=false){
-    OutlinedTextField(value,onValueChange={s->if(s.all{it.isDigit()||(decimal&&it=='.')} && s.length<=18)onChange(s)},modifier=modifier,
-        label={Text(label,maxLines=1)},singleLine=true,isError=error,
-        keyboardOptions=KeyboardOptions(keyboardType=if(decimal)KeyboardType.Decimal else KeyboardType.Number))
+    DawTextField(value,onValueChange={s->if(s.all{it.isDigit()||(decimal&&it=='.')} && s.length<=18)onChange(s)},label=label,modifier=modifier,
+        isError=error,keyboardOptions=KeyboardOptions(keyboardType=if(decimal)KeyboardType.Decimal else KeyboardType.Number))
 }
 @Composable
 private fun ChoiceRow(text:String,selected:Boolean,onClick:()->Unit){
-    Row(Modifier.fillMaxWidth().heightIn(min=48.dp).selectable(selected=selected,role=Role.RadioButton,onClick=onClick),verticalAlignment=Alignment.CenterVertically){
-        RadioButton(selected=selected,onClick=null,modifier=Modifier.padding(horizontal=8.dp))
-        Text(text,fontSize=13.sp)
+    Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clip(DawChrome.ActionShape)
+        .background(if(selected)DawChrome.Selected else Color.Transparent)
+        .selectable(selected=selected,role=Role.RadioButton,onClick=onClick).padding(horizontal=8.dp,vertical=6.dp),
+        verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
+        DawSelectionIndicator(selected)
+        Text(text,fontSize=13.sp,color=DawChrome.Ink)
     }
 }
 @Composable
 internal fun TextDialog(title:String,initial:String,action:String,onDismiss:()->Unit,onSave:(String)->Unit){
     var text by remember{mutableStateOf(initial)}
     Modal(title,onDismiss,action,text.isNotBlank() && text.length<=100,{onSave(text.trim())}){
-        OutlinedTextField(text,{text=it.take(100)},label={Text("Name")},singleLine=true,modifier=Modifier.fillMaxWidth())
+        DawTextField(text,{text=it.take(100)},"Name",modifier=Modifier.fillMaxWidth())
     }
 }
 @Composable
@@ -81,7 +82,7 @@ internal fun TempoDialog(initial:Double,playhead:Long,onDismiss:()->Unit,onSave:
 internal fun NewTrackDialog(initial:String,defaultChannel:Int,used:Set<Int>,onDismiss:()->Unit,onAdd:(String,Int)->Unit){
     var name by remember{mutableStateOf(initial)};var ch by remember{mutableIntStateOf(defaultChannel)}
     Modal("New MIDI track",onDismiss,"Create",name.isNotBlank(),{onAdd(name.trim(),ch)}){
-        OutlinedTextField(name,{name=it.take(100)},label={Text("Track name")},singleLine=true,modifier=Modifier.fillMaxWidth())
+        DawTextField(name,{name=it.take(100)},"Track name",modifier=Modifier.fillMaxWidth())
         Text("Channel (1–16)",fontSize=13.sp)
         ChannelGrid(ch){ch=it}
         Text(if(ch in used)"Channel ${ch+1} is shared. Its current instrument, pedal and channel controls stay shared." else if(ch==9)"Channel 10 is the General MIDI percussion channel." else "Unused MIDI channel. Set its instrument in the channel panel.",fontSize=12.sp,color=TextMuted)
@@ -89,14 +90,9 @@ internal fun NewTrackDialog(initial:String,defaultChannel:Int,used:Set<Int>,onDi
 }
 @Composable
 private fun ChannelGrid(selected:Int,onChoose:(Int)->Unit){
-    Column {
-        for(row in 0..3){
-            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(1.dp)){
-                for(c in row*4 until row*4+4){
-                    Box(Modifier.weight(1f).heightIn(min=48.dp).background(if(c==selected)Accent.copy(alpha=.2f)else SurfaceDark)
-                        .semantics{this.selected=c==selected}.clickable(role=Role.RadioButton){onChoose(c)},contentAlignment=Alignment.Center){Text((c+1).toString(),color=if(c==selected)Accent else Color.White,fontSize=13.sp)}
-                }
-            }
+    Column(Modifier.selectableGroup(),verticalArrangement=Arrangement.spacedBy(4.dp)){
+        for(row in 0..3)Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)){
+            for(c in row*4 until row*4+4)ChannelChoice(c,selected,true,Modifier.weight(1f)){onChoose(c)}
         }
     }
 }
@@ -114,10 +110,10 @@ internal fun ChannelDialog(current:Int,existing:List<Int>,onDismiss:()->Unit,onS
 @Composable
 internal fun TrackDialog(initial:String,index:Int,count:Int,onDismiss:()->Unit,onRename:(String)->Unit,onMove:(Int)->Unit,onDelete:()->Unit){
     var name by remember{mutableStateOf(initial)};var confirmDelete by remember{mutableStateOf(false)}
-    Modal("Track options",onDismiss,if(confirmDelete)"Delete track" else "Save name",if(confirmDelete)count>1 else name.isNotBlank(),{if(confirmDelete)onDelete()else onRename(name.trim())}){
+    Modal("Track options",onDismiss,if(confirmDelete)"Delete track" else "Save name",if(confirmDelete)count>1 else name.isNotBlank(),{if(confirmDelete)onDelete()else onRename(name.trim())},dangerous=confirmDelete){
         if(confirmDelete)Text("Delete this track and its events? The edit can be undone. If imported notes cross track boundaries, delete those note pairs first.")
         else{
-            OutlinedTextField(name,{name=it.take(100)},label={Text("Track name")},singleLine=true,modifier=Modifier.fillMaxWidth())
+            DawTextField(name,{name=it.take(100)},"Track name",modifier=Modifier.fillMaxWidth())
             Row{
                 Control("Move up","Move track earlier",enabled=index>0,onClick={onMove(index-1)})
                 Control("Move down","Move track later",enabled=index<count-1,onClick={onMove(index+1)})
@@ -142,7 +138,7 @@ internal fun ProgramDialog(channel:Int,initial:Int,msb:Int,lsb:Int,playhead:Long
             NumberField(l,{l=it},"Bank LSB",Modifier.weight(1f),(bankL==null || bankL !in 0..127))
         }
         Text(program?.let{gmInstruments.getOrNull(it)}?:"Choose a valid program",fontSize=13.sp,color=Accent)
-        OutlinedTextField(search,{search=it},label={Text("Find GM instrument")},singleLine=true,modifier=Modifier.fillMaxWidth())
+        DawTextField(search,{search=it},"Find GM instrument",modifier=Modifier.fillMaxWidth(),leadingGlyph=DawGlyph.SEARCH)
         LazyColumn(Modifier.fillMaxWidth().height(134.dp)){
             items(filtered,key={it.index}){entry->
                 ChoiceRow("${entry.index.toString().padStart(3,'0')}  ${entry.value}",entry.index==program){p=entry.index.toString()}
@@ -160,7 +156,7 @@ internal fun ValueDialog(title:String,initial:Int,min:Int,max:Int,description:St
     Modal(title,onDismiss,"Apply",valid,{onSave(value!!)}){
         Text(description,fontSize=12.sp,color=TextMuted)
         NumberField(text,{text=it},"Value ($min–$max)",Modifier.fillMaxWidth(),!valid)
-        Slider(value=(value?:initial).coerceIn(min,max).toFloat(),onValueChange={text=it.roundToInt().toString()},valueRange=min.toFloat()..max.toFloat())
+        DawSlider(value=(value?:initial).coerceIn(min,max).toFloat(),onValueChange={text=it.roundToInt().toString()},valueRange=min.toFloat()..max.toFloat())
     }
 }
 @Composable
@@ -169,9 +165,9 @@ internal fun SnapDialog(initial:Int,length:Int,onDismiss:()->Unit,onSave:(Int,In
     Modal("Grid & new notes",onDismiss,"Apply",true,{onSave(div,noteLength,lengthTouched)}){
         Text("Snap grid",color=TextMuted,fontSize=12.sp)
         val opts=listOf(0 to "Free",1 to "¼",2 to "⅛",4 to "1/16",8 to "1/32",16 to "1/64",3 to "⅛ triplet",6 to "1/16 triplet")
-        Row(Modifier.horizontalScroll(rememberScrollState())){opts.forEach{(d,label)->Control(label,active=d==div,onClick={div=d})}}
+        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){opts.forEach{(d,label)->Control(label,active=d==div,pill=true,onClick={div=d})}}
         Text("Default note length",color=TextMuted,fontSize=12.sp)
-        Row(Modifier.horizontalScroll(rememberScrollState())){listOf(1 to "¼",2 to "⅛",4 to "1/16",8 to "1/32").forEach{(d,label)->Control(label,active=d==noteLength,onClick={noteLength=d;lengthTouched=true})}}
+        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)){listOf(1 to "¼",2 to "⅛",4 to "1/16",8 to "1/32").forEach{(d,label)->Control(label,active=d==noteLength,pill=true,onClick={noteLength=d;lengthTouched=true})}}
         Text("Live recording always keeps original timing. Snap selected notes explicitly after recording.",fontSize=12.sp,color=TextMuted)
     }
 }
@@ -183,7 +179,7 @@ internal fun RecordVelocityDialog(initialFixed:Boolean,initial:Int,onDismiss:()-
         ChoiceRow("Position-based (soft at rear, louder at front)",!fixed){fixed=false}
         ChoiceRow("Fixed touch velocity",fixed){fixed=true}
         NumberField(value,{value=it},"Default velocity (1–127)",Modifier.fillMaxWidth(),!valid)
-        Slider(value=(v?:initial).coerceIn(1,127).toFloat(),onValueChange={value=it.roundToInt().toString()},valueRange=1f..127f)
+        DawSlider(value=(v?:initial).coerceIn(1,127).toFloat(),onValueChange={value=it.roundToInt().toString()},valueRange=1f..127f)
     }
 }
 @Composable
@@ -215,7 +211,7 @@ internal fun NotesDialog(notes:List<MidiNote>,initial:MidiNote?,channel:Int,play
     }){
         Row(verticalAlignment=Alignment.CenterVertically){
             Text("${notes.size} notes",fontSize=12.sp,modifier=Modifier.weight(1f),color=TextMuted)
-            Control("New note",active=note==null,onClick={chosenId=null})
+            Control("New note",active=note==null,pill=true,onClick={chosenId=null})
             if(note!=null&&!partial)Control("Delete note",onClick={onDelete(note);chosenId=null})
         }
         if(timed!=null)Text("Project ticks ${timed.first}–${timed.last} · end exclusive",color=TextMuted,fontSize=12.sp)
@@ -257,7 +253,7 @@ internal fun CcDialog(points:List<CcPoint>,initial:CcPoint?,playhead:Long,channe
         if(tickRange!=null)Text("Clip ticks ${tickRange.first}–${tickRange.last}",fontSize=12.sp,color=TextMuted)
         Row(verticalAlignment=Alignment.CenterVertically){
             Text("${points.size} events",modifier=Modifier.weight(1f),fontSize=12.sp)
-            Control("New CC",active=p==null,onClick={chosenId=null})
+            Control("New CC",active=p==null,pill=true,onClick={chosenId=null})
             if(p!=null)Control("Delete CC",onClick={onDelete(p);chosenId=null})
         }
         if(points.isNotEmpty())LazyColumn(Modifier.fillMaxWidth().height(96.dp)){
@@ -267,7 +263,7 @@ internal fun CcDialog(points:List<CcPoint>,initial:CcPoint?,playhead:Long,channe
             NumberField(tick,{tick=it},"Tick",Modifier.weight(1f),t==null||t<0||(tickRange!=null&&t !in tickRange))
             NumberField(value,{value=it},"Value (0–127)",Modifier.weight(1f),(v==null || v !in 0..127))
         }
-        Slider(value=(v?:127).coerceIn(0,127).toFloat(),onValueChange={value=it.roundToInt().toString()},valueRange=0f..127f)
+        DawSlider(value=(v?:127).coerceIn(0,127).toFloat(),onValueChange={value=it.roundToInt().toString()},valueRange=0f..127f)
     }
 }
 
@@ -300,7 +296,7 @@ internal fun ChannelValueDialog(title:String,initial:Int,playhead:Long,onDismiss
     Modal(title,onDismiss,"Apply",valid,{onSave(v!!,if(atStart)0L else playhead)}) {
         Text("Applies to every track that shares this MIDI channel.",fontSize=12.sp,color=TextMuted)
         NumberField(value,{value=it},"Value (0–127)",Modifier.fillMaxWidth(),!valid)
-        Slider(value=(v?:initial).coerceIn(0,127).toFloat(),onValueChange={value=it.roundToInt().toString()},valueRange=0f..127f)
+        DawSlider(value=(v?:initial).coerceIn(0,127).toFloat(),onValueChange={value=it.roundToInt().toString()},valueRange=0f..127f)
         ChoiceRow("At project start",atStart){atStart=true}
         if(playhead>0)ChoiceRow("At playhead (tick $playhead)",!atStart){atStart=false}
     }
@@ -351,8 +347,11 @@ internal fun SelectNotesDialog(notes:List<NoteChoice>,initial:Set<Long>,onDismis
             items(notes,key={it.note.onEventId}){choice->
                 val n=choice.note
                 val selected=n.onEventId in ids
-                Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=!selecting,role=Role.Checkbox){ids=if(selected)ids-n.onEventId else ids+n.onEventId},verticalAlignment=Alignment.CenterVertically) {
-                    Checkbox(checked=selected,onCheckedChange=null,modifier=Modifier.padding(horizontal=8.dp))
+                Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clip(DawChrome.ActionShape)
+                    .background(if(selected)DawChrome.Selected else Color.Transparent)
+                    .toggleable(value=selected,enabled=!selecting,role=Role.Checkbox){checked->ids=if(checked)ids+n.onEventId else ids-n.onEventId}
+                    .padding(horizontal=8.dp,vertical=6.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                    DawSelectionIndicator(selected)
                     val first=choice.parts.first()
                     val rest=if(choice.parts.size>1)" · ${choice.parts.size} linked parts" else ""
                     Text("${midiKeyName(n.key)} • tick ${first.startTick} • ch ${n.channel+1} · ${choice.trackName}$rest",fontSize=13.sp)
@@ -443,10 +442,10 @@ internal data class RecordingTarget(val channel:Int,val instrument:String)
              else "Channel ${channel+1}",fontSize=12.sp,color=TextMuted)
     }
     val nameInput:@Composable ()->Unit={
-        OutlinedTextField(name,{name=it.take(100)},label={Text("Track name (optional)")},singleLine=true,modifier=Modifier.fillMaxWidth())
+        DawTextField(name,{name=it.take(100)},"Track name (optional)",modifier=Modifier.fillMaxWidth())
     }
     val searchInput:@Composable ()->Unit={
-        OutlinedTextField(search,{search=it},label={Text("Find instrument")},singleLine=true,modifier=Modifier.fillMaxWidth())
+        DawTextField(search,{search=it},"Find instrument",modifier=Modifier.fillMaxWidth(),leadingGlyph=DawGlyph.SEARCH)
     }
     val summary:@Composable ()->Unit={
         if(chosenVisible)Text("Selected instrument: ${gmInstruments[program]}",fontSize=12.sp,color=Color.White,
@@ -461,8 +460,10 @@ internal data class RecordingTarget(val channel:Int,val instrument:String)
     Dialog(onDismissRequest=onDismiss,properties=DialogProperties(usePlatformDefaultWidth=false)){
         BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal=12.dp,vertical=8.dp),contentAlignment=Alignment.Center){
             val wide=maxWidth>=480.dp
+            val short=maxHeight<350.dp
             Surface(Modifier.widthIn(max=720.dp).fillMaxWidth().heightIn(max=520.dp).fillMaxHeight(),
-                shape=RoundedCornerShape(20.dp),color=Panel,contentColor=Color.White){
+                shape=DawChrome.PanelShape,color=DawChrome.Panel,contentColor=DawChrome.Ink,
+                border=androidx.compose.foundation.BorderStroke(1.dp,DawChrome.Line)){
                 Column(Modifier.fillMaxSize().padding(horizontal=14.dp,vertical=10.dp),
                     verticalArrangement=Arrangement.spacedBy(6.dp)){
                     Text("Create MIDI channel",fontSize=18.sp,color=Color.White)
@@ -470,7 +471,9 @@ internal data class RecordingTarget(val channel:Int,val instrument:String)
                         Row(Modifier.fillMaxWidth().weight(1f),horizontalArrangement=Arrangement.spacedBy(14.dp)){
                             Column(Modifier.weight(.92f).fillMaxHeight().verticalScroll(rememberScrollState()),
                                 verticalArrangement=Arrangement.spacedBy(6.dp)){
-                                channelChoices(false)
+                                // A 4x4 grid hides the optional field on a short landscape
+                                // phone. Keep 48dp items, but scroll the channel choices horizontally.
+                                channelChoices(short)
                                 nameInput()
                             }
                             Column(Modifier.weight(1.08f).fillMaxHeight(),
@@ -510,16 +513,15 @@ internal data class RecordingTarget(val channel:Int,val instrument:String)
                             }
                         }
                     }
-                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End,verticalAlignment=Alignment.CenterVertically){
-                        TextButton(onClick=onDismiss,modifier=Modifier.heightIn(min=48.dp)){Text("Cancel")}
-                        TextButton(onClick={
+                    HorizontalDivider(color=DawChrome.Line)
+                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically){
+                        DawAction("Cancel",onDismiss,modifier=Modifier.weight(1f))
+                        DawAction("Create channel",onClick={
                             val selectedProgram=if(channel==9)0 else program
                             if(debug)android.util.Log.d("MiniDawGrip","create channel=$channel program=$selectedProgram")
                             focus.clearFocus(force=true)
                             onAdd(name.trim().ifBlank{if(channel==9)"Drums" else gmInstruments[selectedProgram]},channel,selectedProgram)
-                        },enabled=channel in available&&chosenVisible,modifier=Modifier.heightIn(min=48.dp)){
-                            Text("Create channel")
-                        }
+                        },enabled=channel in available&&chosenVisible,modifier=Modifier.weight(1f),kind=DawActionKind.PRIMARY)
                     }
                 }
             }
@@ -528,10 +530,12 @@ internal data class RecordingTarget(val channel:Int,val instrument:String)
 }
 
 @Composable private fun ChannelChoice(c:Int,channel:Int,enabled:Boolean,modifier:Modifier,onSelect:()->Unit){
-    Box(modifier.heightIn(min=48.dp)
-        .background(if(c==channel)Accent.copy(alpha=.2f)else SurfaceDark)
+    val chosen=c==channel&&enabled
+    Box(modifier.heightIn(min=48.dp).clip(DawChrome.ActionShape)
+        .background(if(chosen)DawChrome.Ink else DawChrome.Field)
+        .border(1.dp,if(chosen)DawChrome.Ink else DawChrome.Border,DawChrome.ActionShape)
         .selectable(selected=c==channel,enabled=enabled,role=Role.RadioButton,onClick=onSelect),
         contentAlignment=Alignment.Center){
-        Text((c+1).toString(),color=if(enabled)Color.White else TextMuted.copy(alpha=.4f),fontSize=13.sp)
+        Text((c+1).toString(),color=if(!enabled)DawChrome.Disabled else if(chosen)DawChrome.Background else DawChrome.Ink,fontSize=13.sp,fontWeight=if(chosen)androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Medium)
     }
 }
