@@ -1,4 +1,4 @@
-# Verify adaptive project transitions and themed in-app controls [minidaw-ci].
+# Verify short-window controls with an explicit physical slider tap [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:

@@ -1167,7 +1167,7 @@ class EditorProductionInteractionTest {
         assertTrue("Rendered slider must have real neutral active and inactive rails: $activeInk / $inactiveInk",activeInk>4&&inactiveInk>4)
         assertEquals("No purple/default Material track or thumb",0,tintedInk)
         val beforeValue=progress.current
-        slider.performTouchInput{click(Offset(width*.43f,height*.5f))}
+        slider.performTouchInput{click(Offset(width*.43f,center.y))}
         rule.waitUntil(5_000){slider.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ProgressBarRangeInfo].current!=beforeValue}
         val changedValue=slider.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ProgressBarRangeInfo].current
         volumeField.assertTextContains(changedValue.roundToInt().toString())
