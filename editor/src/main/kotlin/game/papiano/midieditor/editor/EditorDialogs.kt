@@ -24,6 +24,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
@@ -79,76 +81,66 @@ internal fun TempoDialog(initial:Double,playhead:Long,onDismiss:()->Unit,onSave:
     }
 }
 @Composable
-internal fun NewTrackDialog(initial:String,defaultChannel:Int,used:Set<Int>,onDismiss:()->Unit,onAdd:(String,Int)->Unit){
-    var name by remember{mutableStateOf(initial)};var ch by remember{mutableIntStateOf(defaultChannel)}
-    Modal("New MIDI track",onDismiss,"Create",name.isNotBlank(),{onAdd(name.trim(),ch)}){
+internal fun TrackDialog(initial:String,index:Int,count:Int,onDismiss:()->Unit,onRename:(String)->Unit,onMove:(Int)->Unit){
+    var name by remember{mutableStateOf(initial)}
+    Modal("Track options",onDismiss,"Save name",name.isNotBlank(),{onRename(name.trim())}){
         DawTextField(name,{name=it.take(100)},"Track name",modifier=Modifier.fillMaxWidth())
-        Text("Channel (1–16)",fontSize=13.sp)
-        ChannelGrid(ch){ch=it}
-        Text(if(ch in used)"Channel ${ch+1} is shared. Its current instrument, pedal and channel controls stay shared." else if(ch==9)"Channel 10 is the General MIDI percussion channel." else "Unused MIDI channel. Set its instrument in the channel panel.",fontSize=12.sp,color=TextMuted)
-    }
-}
-@Composable
-private fun ChannelGrid(selected:Int,onChoose:(Int)->Unit){
-    Column(Modifier.selectableGroup(),verticalArrangement=Arrangement.spacedBy(4.dp)){
-        for(row in 0..3)Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)){
-            for(c in row*4 until row*4+4)ChannelChoice(c,selected,true,Modifier.weight(1f)){onChoose(c)}
+        Row{
+            Control("Move up","Move track earlier",enabled=index>0,onClick={onMove(index-1)})
+            Control("Move down","Move track later",enabled=index<count-1,onClick={onMove(index+1)})
         }
     }
 }
+// Exact presets present in the included GM bank, not a synthetic 128-melodic-program drum list.
+internal val bundledKits=listOf(0 to "Standard",8 to "Room",16 to "Power",24 to "Electronic",
+    25 to "TR 808",32 to "Jazz",40 to "Brush",48 to "Orchestra")
+private val melodyPresets=gmInstruments.mapIndexed{i,n->i to n}
+internal fun presetName(channel:Int,program:Int,bank:Int=0):String =
+    if(bank!=0)"Imported preset" else if(channel==9)bundledKits.firstOrNull{it.first==program}?.second?:"Imported kit"
+    else gmInstruments.getOrNull(program)?:"Imported preset"
+
 @Composable
-internal fun ChannelDialog(current:Int,existing:List<Int>,onDismiss:()->Unit,onSave:(Int,Boolean)->Unit){
-    var ch by remember{mutableIntStateOf(current)};var remap by remember{mutableStateOf(false)}
-    Modal("MIDI channel",onDismiss,"Apply",true,{onSave(ch,remap)}){
-        Text(if(existing.isEmpty())"This track has no channel messages." else "Existing channels: "+existing.joinToString(", "){(it+1).toString()},fontSize=12.sp,color=TextMuted)
-        ChannelGrid(ch){ch=it}
-        ChoiceRow("Select channel for new notes and controls",!remap){remap=false}
-        ChoiceRow("Move this track's channel ${current+1} events to ${ch+1}",remap){remap=true}
-        Text("Tracks are separate containers; instruments, volume, pan and sustain apply to the MIDI channel.",fontSize=12.sp,color=TextMuted)
+internal fun InstrumentPicker(channel:Int,initial:Int,initialBank:Int,onDismiss:()->Unit,onPick:(Int)->Unit){
+    var search by remember(channel){mutableStateOf("")}
+    val filtered=remember(channel,search){
+        val q=search.trim()
+        (if(channel==9)bundledKits else melodyPresets).filter{(_,name)->name.contains(q,ignoreCase=true)}
     }
-}
-@Composable
-internal fun TrackDialog(initial:String,index:Int,count:Int,onDismiss:()->Unit,onRename:(String)->Unit,onMove:(Int)->Unit,onDelete:()->Unit){
-    var name by remember{mutableStateOf(initial)};var confirmDelete by remember{mutableStateOf(false)}
-    Modal("Track options",onDismiss,if(confirmDelete)"Delete track" else "Save name",if(confirmDelete)count>1 else name.isNotBlank(),{if(confirmDelete)onDelete()else onRename(name.trim())},dangerous=confirmDelete){
-        if(confirmDelete)Text("Delete this track and its events? The edit can be undone. If imported notes cross track boundaries, delete those note pairs first.")
-        else{
-            DawTextField(name,{name=it.take(100)},"Track name",modifier=Modifier.fillMaxWidth())
-            Row{
-                Control("Move up","Move track earlier",enabled=index>0,onClick={onMove(index-1)})
-                Control("Move down","Move track later",enabled=index<count-1,onClick={onMove(index+1)})
-                Control("Delete track",enabled=count>1,onClick={confirmDelete=true})
-            }
-            Text("Changing track order changes event order at identical MIDI ticks; track identity stays intact.",fontSize=12.sp,color=TextMuted)
-        }
-    }
-}
-@Composable
-internal fun ProgramDialog(channel:Int,initial:Int,msb:Int,lsb:Int,playhead:Long,onDismiss:()->Unit,onSave:(Int,Int,Int,Long)->Unit){
-    var p by remember{mutableStateOf(initial.toString())};var m by remember{mutableStateOf(msb.toString())};var l by remember{mutableStateOf(lsb.toString())}
-    var search by remember{mutableStateOf("")};var atStart by remember{mutableStateOf(true)}
-    val program=p.toIntOrNull();val bankM=m.toIntOrNull();val bankL=l.toIntOrNull()
-    val valid=(program!=null && program in 0..127) && (bankM!=null && bankM in 0..127) && (bankL!=null && bankL in 0..127)
-    val filtered=remember(search){gmInstruments.withIndex().filter{it.value.contains(search,ignoreCase=true)||it.index.toString()==search}}
-    Modal("Channel ${channel+1} instrument",onDismiss,"Apply",valid,{onSave(program!!,bankM!!,bankL!!,if(atStart)0L else playhead)}){
-        Text("All tracks on this channel share its instrument.",fontSize=12.sp,color=TextMuted)
-        Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
-            NumberField(p,{p=it},"Program",Modifier.weight(1f),(program==null || program !in 0..127))
-            NumberField(m,{m=it},"Bank MSB",Modifier.weight(1f),(bankM==null || bankM !in 0..127))
-            NumberField(l,{l=it},"Bank LSB",Modifier.weight(1f),(bankL==null || bankL !in 0..127))
-        }
-        Text(program?.let{gmInstruments.getOrNull(it)}?:"Choose a valid program",fontSize=13.sp,color=Accent)
-        DawTextField(search,{search=it},"Find GM instrument",modifier=Modifier.fillMaxWidth(),leadingGlyph=DawGlyph.SEARCH)
-        LazyColumn(Modifier.fillMaxWidth().height(134.dp)){
-            items(filtered,key={it.index}){entry->
-                ChoiceRow("${entry.index.toString().padStart(3,'0')}  ${entry.value}",entry.index==program){p=entry.index.toString()}
+    val list=rememberLazyListState()
+    LaunchedEffect(channel,search){list.scrollToItem(0)}
+    Dialog(onDismissRequest=onDismiss,properties=DialogProperties(usePlatformDefaultWidth=false)){
+        BoxWithConstraints(Modifier.widthIn(max=460.dp).fillMaxWidth(.94f).padding(vertical=8.dp)){
+            Surface(Modifier.fillMaxWidth().heightIn(max=maxHeight.coerceAtMost(520.dp)),shape=DawChrome.PanelShape,
+                color=DawChrome.Panel,contentColor=DawChrome.Ink,border=androidx.compose.foundation.BorderStroke(1.dp,DawChrome.Line)){
+                Column{
+                    Row(Modifier.fillMaxWidth().padding(start=12.dp),verticalAlignment=Alignment.CenterVertically){
+                        Text((if(channel==9)"Drum kit" else "Instrument")+" · CH "+(channel+1),
+                            Modifier.weight(1f).semantics{heading()},fontSize=16.sp,fontWeight=androidx.compose.ui.text.font.FontWeight.SemiBold)
+                        Box(Modifier.size(48.dp).semantics{contentDescription="Close instrument list"}.clickable(role=Role.Button,onClick=onDismiss),
+                            contentAlignment=Alignment.Center){DawIcon(DawGlyph.CLOSE,Modifier.size(18.dp),DawChrome.Ink)}
+                    }
+                    // Selection applies to the song's starting voice, not later imported automation.
+                    // Search stays in the same vertical list as the presets, so an IME, enlarged
+                    // text, or a short landscape display can never squeeze results off screen.
+                    LazyColumn(Modifier.fillMaxWidth().weight(1f,fill=false).selectableGroup(),
+                        state=list,contentPadding=PaddingValues(start=8.dp,end=8.dp,bottom=6.dp)){
+                        item(key="search"){
+                            Column{
+                                Text("At song start",Modifier.padding(start=8.dp,bottom=4.dp),color=TextMuted,fontSize=11.sp)
+                                DawTextField(search,{search=it},"Find instrument",Modifier.fillMaxWidth(),leadingGlyph=DawGlyph.SEARCH)
+                            }
+                        }
+                        if(filtered.isEmpty())item(key="none"){Text("No matching instrument",Modifier.padding(12.dp),color=TextMuted,fontSize=13.sp)}
+                        items(filtered,key={it.first}){(program,name)->
+                            ChoiceRow(name,initialBank==0&&initial==program){onPick(program)}
+                        }
+                    }
+                }
             }
         }
-        ChoiceRow("Set at the beginning (recommended)",atStart){atStart=true}
-        if(playhead>0)ChoiceRow("Change instrument at tick $playhead",!atStart){atStart=false}
-        Text("Playback uses the included GM bank. MIDI retains bank and program values.",fontSize=12.sp,color=TextMuted)
     }
 }
+
 @Composable
 internal fun ValueDialog(title:String,initial:Int,min:Int,max:Int,description:String,onDismiss:()->Unit,onSave:(Int)->Unit){
     var text by remember{mutableStateOf(initial.toString())}

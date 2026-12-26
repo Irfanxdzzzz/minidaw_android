@@ -293,7 +293,7 @@ class EditorScreenSmoke {
             rule.onNodeWithContentDescription("Track 1: Piano").performClick()
             rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("More").fetchSemanticsNodes().isNotEmpty()}
             rule.onNodeWithContentDescription("More").performClick()
-            rule.onNodeWithText("MIDI channel").assertExists()
+            rule.onNodeWithText("MIDI channel").assertDoesNotExist()
             rule.onNodeWithText("Instrument").assertExists()
             rule.onNodeWithContentDescription("Close menu").performClick()
             openRollFromContext()

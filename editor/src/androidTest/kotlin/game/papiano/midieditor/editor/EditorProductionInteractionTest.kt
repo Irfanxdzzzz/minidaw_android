@@ -887,11 +887,12 @@ class EditorProductionInteractionTest {
 
     @Test fun sameChannelSiblingAndOneDedicatedSustainRowEditRealCc64() {
         enter(arrangementFixture = true)
-        fun tools(label: String) {
-            desc("Editing tools").performClick()
-            rule.onNode(hasText(label) and hasAnyAncestor(isDialog())).performScrollTo().performClick()
+        fun tools(label:String)=menuTool(label)
+        fun railAction(label:String){
+            rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasContentDescription(label))
+            desc(label).assertIsDisplayed().assertHasClickAction().performTouchInput{click(center)}
         }
-        tools("Add track to channel 1")
+        railAction("Add track to channel 1")
         rule.onNode(hasSetTextAction()).performTextClearance()
         rule.onNode(hasSetTextAction()).performTextInput("Left Hand")
         rule.onNodeWithText("Create").performClick()
@@ -961,13 +962,16 @@ class EditorProductionInteractionTest {
             val title=hasText("Arrangement tools") and hasAnyAncestor(isDialog())
             rule.waitUntil(10_000){rule.onAllNodes(title).fetchSemanticsNodes().size==1}
             rule.onNode(title).assertIsDisplayed()
-            mark("wait for exact Sustain Pedal option")
-            val item=hasText("Sustain Pedal") and hasAnyAncestor(isDialog())
-            rule.waitUntil(10_000){rule.onAllNodes(item).fetchSemanticsNodes().size==1}
-            val pedal=rule.onNode(item).performScrollTo().assertIsDisplayed().assertIsEnabled()
+            mark("check direct channel actions are not duplicated in Arrangement tools")
+            for(label in listOf("Add channel","Add track to channel 1","Sustain Pedal")){
+                rule.onNode(hasText(label) and hasAnyAncestor(isDialog())).assertDoesNotExist()
+            }
             dialogEvidence("shared-pedal-arrangement-tools")
-            mark("select Sustain Pedal")
-            pedal.performClick()
+            desc("Close menu").performClick()
+            rule.waitUntil(10_000){rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
+                rule.runOnIdle{rule.activity.window.decorView.hasWindowFocus()}}
+            mark("activate the dedicated rail Add pedal once")
+            railAction("Sustain Pedal for channel 1")
         }catch(e:Throwable){
             android.util.Log.e("MiniDawFrame","Shared pedal failure at $stage (+${android.os.SystemClock.elapsedRealtime()-started}ms)",e)
             runCatching{dialogEvidence("shared-pedal-tools-failure")}
@@ -999,7 +1003,10 @@ class EditorProductionInteractionTest {
         val plus="Add clip to Sustain Pedal"
         awaitDesc(plus)
         graph.assertDoesNotExist()
+        // This channel now has a dedicated pedal row; a second Add pedal command would be ambiguous.
+        desc("Sustain Pedal for channel 1").assertDoesNotExist()
         desc(plus).performClick()
+        rule.onNode(hasScrollToIndexAction()).performScrollToIndex(0)
         val pedalTrack=checkNotNull(changed.get().sustainTrackForChannel(0))
         rule.waitUntil(10_000){changed.get().clipsForTrack(pedalTrack).size==1}
         assertEquals(3, changed.get().tracks.size)
@@ -1266,12 +1273,12 @@ class EditorProductionInteractionTest {
         val inspectorBounds=panel.fetchSemanticsNode().boundsInRoot
         assertTrue("Inspector must not consume excessive workspace: $inspectorBounds / $originalBounds",
             inspectorBounds.width<=originalBounds.width*.40f && drawerRoll.right<=inspectorBounds.left+1)
-        val required=listOf("Instrument","MIDI channel","Volume","Pan","Sustain Pedal","MIDI input","Grid & snap","Project settings")
+        val required=listOf("Instrument","Volume","Pan","Sustain Pedal","MIDI input","Grid & snap","Project settings")
         fun inspectorRow(label:String)=rule.onNode(hasText(label) and hasClickAction() and
             hasAnyAncestor(hasContentDescription("Channel settings panel")))
         fun value(label:String)=inspectorRow(label).fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
         assertEquals("Acoustic Grand Piano",value("Instrument"))
-        assertEquals("1",value("MIDI channel"))
+        inspectorRow("MIDI channel").assertDoesNotExist()
         assertEquals("100",value("Volume"))
         assertEquals("64",value("Pan"))
         rule.onNodeWithText("SoundFont",substring=true).assertDoesNotExist()
@@ -1413,6 +1420,207 @@ class EditorProductionInteractionTest {
         assertEquals(1 to 1,rawNoteCounts(MidiCodec.write(changed.get())))
     }
 
+
+    @Test fun importedChannelFocusAndNamedMelodicOrDrumChoiceNeverRerouteNotes(){
+        assertTrue(engine.loadDefaultSoundFont());assertTrue(engine.start())
+        // A single imported Type 1 MTrk really can contain several channels.
+        val e=MidiEditor(MidiProject.blank("Imported channel instruments"))
+        val id=e.project.tracks.first().id
+        e.setProgram(id,0,0,5);e.setProgram(id,1,0,10,2,5)
+        e.setProgram(id,1,960,12,1,2);e.setProgram(id,9,0,0)
+        e.insertNote(id,0,60,120,360,80);e.insertNote(id,1,65,240,480,97);e.insertNote(id,9,38,720,780,65)
+        val initial=MidiCodec.read(MidiCodec.write(e.project))
+        enter(initialFixture=initial)
+        val baseline=MidiCodec.write(initial);val melody=initial.notes()
+        desc("Open settings drawer").performTouchInput{click(center)}
+        awaitDesc("Channel settings panel")
+        val inPanel=hasAnyAncestor(hasContentDescription("Channel settings panel"))
+        fun focus(label:String)=rule.onNode(hasContentDescription(label) and inPanel and hasClickAction())
+        fun edit(){rule.onNode(hasText("Instrument") and inPanel and hasClickAction()).performScrollTo().performClick()
+            awaitDesc("Close instrument list")
+            for(old in listOf("Program","Bank MSB","Bank LSB","Apply","MIDI channel")){
+                rule.onNode(hasText(old) and hasAnyAncestor(isDialog())).assertDoesNotExist()
+            }
+        }
+        fun named(label:String):SemanticsNodeInteraction{
+            val selectable=hasText(label) and SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Selected)
+            rule.onNode(hasScrollToIndexAction() and hasAnyAncestor(isDialog())).performScrollToNode(selectable)
+            return rule.onNode(selectable and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        }
+        fun awaitDismiss(){rule.waitUntil(10_000){rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty()}}
+        focus("Channel 2").performClick()
+        focus("Channel 2").assertIsSelected()
+        assertArrayEquals(baseline,MidiCodec.write(changed.get()))
+        edit()
+        // Program 10 in imported bank 2:5 is NOT the bank-zero GM preset.
+        named("Music Box").assertIsNotSelected()
+        dialogEvidence("named-instrument-chooser-import-preserved")
+        desc("Close instrument list").performClick();awaitDismiss()
+        assertArrayEquals(baseline,MidiCodec.write(changed.get()))
+        edit();named("Viola").performTouchInput{click(center)};awaitDismiss()
+        rule.waitUntil(10_000){changed.get().channelStateAt(1,0).program==41}
+        fun snapshots()=MidiCodec.read(MidiCodec.write(changed.get()))
+        var p=snapshots()
+        val ch=p.channelStateAt(1,0);assertEquals(41,ch.program)
+        // Bank select controls are latched by Program Change. The sounding bank
+        // is zero after Viola, even if the old pending bank is restored for a
+        // later program event. Verify both instead of dropping those bytes.
+        assertEquals(0,p.controlIndex.soundingBankAt(1,0L))
+        assertEquals(2,ch.bankMsb);assertEquals(5,ch.bankLsb)
+        assertEquals(initial.channelStateAt(1,960),p.channelStateAt(1,960))
+        assertEquals(initial.channelStateAt(0,0),p.channelStateAt(0,0))
+        assertEquals(initial.channelStateAt(9,0),p.channelStateAt(9,0))
+        fun setup(p:MidiProject,c:Int)=p.timeline().mapNotNull{re->
+            val m=re.event.message as? MidiMessage.Channel
+            if(re.event.tick!=0L || m==null || m.channel!=c || !(m.command==0xc0||m.command==0xb0 && m.data1 in listOf(0,32)))null
+            else Triple(m.status,m.data1,m.data2)
+        }
+        assertEquals(listOf(Triple(0xb1,0,0),Triple(0xb1,32,0),Triple(0xc1,41,0),Triple(0xb1,0,2),Triple(0xb1,32,5)),setup(p,1))
+        edit();named("Viola").assertIsSelected();desc("Close instrument list").performClick();awaitDismiss()
+        focus("Channel 10").performClick();focus("Channel 10").assertIsSelected()
+        edit()
+        // These are names from the shipped SF2 bank 128; 128 is not a legal MIDI data byte.
+        named("Standard").assertIsSelected();dialogEvidence("named-drum-kit-chooser");named("Brush").performTouchInput{click(center)};awaitDismiss()
+        rule.waitUntil(10_000){changed.get().channelStateAt(9,0).program==40}
+        p=snapshots()
+        assertEquals(listOf(Triple(0xb9,0,0),Triple(0xb9,32,0),Triple(0xc9,40,0)),setup(p,9))
+        assertEquals(41,p.channelStateAt(1,0).program)
+        assertEquals(initial.channelStateAt(0,0),p.channelStateAt(0,0))
+        fun placements(notes:List<game.papiano.midieditor.midi.MidiNote>)=notes.map{listOf(it.channel.toLong(),it.key.toLong(),it.startTick,it.endTick,it.velocity.toLong())}
+        assertEquals(placements(melody),placements(p.notes()))
+        // Instrument focus is also the recording target default, without changing
+        // routing/notes. All earlier live recording tests still verify fresh takes.
+        desc("Close settings drawer").performClick()
+        val beforeRecord=MidiCodec.write(changed.get())
+        desc("Live record MIDI").performClick()
+        rule.onNodeWithText("Record MIDI").assertIsDisplayed()
+        rule.onNode(hasText("Channel 10 · Brush") and hasAnyAncestor(isDialog())).assertIsSelected()
+        rule.onNodeWithText("Cancel").performClick()
+        rule.waitUntil(10_000){rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty()}
+        assertArrayEquals(beforeRecord,MidiCodec.write(changed.get()))
+    }
+
+    @Test fun distinctDeleteScopesRequireConfirmationPreserveOtherChannelAndUndoExactlyOnce(){
+        val seed=MidiEditor(MidiProject.blank("Two channels, three track owners"))
+        val first=seed.project.tracks.first().id
+        val sibling=seed.addChannelTrack("Right hand",0);val other=seed.addTrack("Viola",1,41)
+        seed.setTempo(first,0L,93.0)
+        seed.setProgram(first,0,0L,4,3,1);seed.setChannelControl(first,0,0L,7,87)
+        seed.setChannelControl(first,0,120L,64,93);seed.setChannelControl(first,0,480L,64,0)
+        seed.insertNote(first,0,53,0L,120L,82);seed.insertNote(sibling,0,65,240L,420L,88)
+        seed.insertNote(other,1,71,60L,200L,97)
+        val initial=seed.project;enter(initialFixture=initial)
+        val firstRail=hasAnyAncestor(hasContentDescription("Track 1: Piano"))
+        val chLabel=rule.onNode(hasText("CH 1") and firstRail,useUnmergedTree=true).fetchSemanticsNode().boundsInRoot
+        val trackLabel=rule.onNode(hasText("Piano") and firstRail,useUnmergedTree=true).fetchSemanticsNode().boundsInRoot
+        assertTrue("Channel label must be above its track without overlapping",chLabel.bottom<=trackLabel.top+1f && chLabel.center.y<trackLabel.center.y)
+        fun serialized()=MidiCodec.read(MidiCodec.write(changed.get()))
+        val original=MidiCodec.write(initial);val originalTempo=serialized().tempoEvents().map{it.tick to it.microsecondsPerQuarter}
+        val otherState=serialized().channelStateAt(1,500L)
+        val initialState=serialized().channelStateAt(0,240L)
+        fun more(){
+            val rail=desc("Track 1: Piano")
+            rail.assertIsEnabled().performTouchInput{click(center)}
+            awaitDesc("More");desc("More").performScrollTo().assertIsDisplayed().performClick()
+            rule.waitUntil(10_000){rule.onAllNodes(hasText("Delete track") and hasAnyAncestor(isDialog())).fetchSemanticsNodes().size==1}
+            for(label in listOf("Add track to channel 1","Sustain Pedal"))rule.onNode(hasText(label) and hasAnyAncestor(isDialog())).assertDoesNotExist()
+        }
+        fun choose(label:String){
+            more()
+            rule.onNode(hasText(label) and hasAnyAncestor(isDialog())).performScrollTo().performClick()
+            rule.waitUntil(10_000){rule.onAllNodes(hasText("Cancel") and hasAnyAncestor(isDialog())).fetchSemanticsNodes().size==1}
+            rule.onNode(hasText("$label?") and hasAnyAncestor(isDialog())).assertIsDisplayed()
+            val scope=if(label=="Delete track")"“Piano” · Remove this track’s notes and clips. Other tracks keep their shared instrument and pedal settings." else "Remove channel 1 from 2 tracks"
+            rule.onNode(hasText(scope,substring=true) and hasAnyAncestor(isDialog())).performScrollTo().assertIsDisplayed()
+            dialogEvidence(if(label=="Delete track")"confirm-scoped-delete-track" else "confirm-scoped-delete-channel")
+            assertEquals(initial,changed.get())
+        }
+        fun button(label:String)=rule.onNode(hasText(label) and hasClickAction() and hasAnyAncestor(isDialog()))
+        fun confirm(label:String){button(label).assertIsDisplayed().assertIsEnabled().performTouchInput{click(center)}}
+        fun cancel(){confirm("Cancel");rule.waitUntil(10_000){rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty()};assertArrayEquals(original,MidiCodec.write(changed.get()))}
+        fun undo(){
+            desc("Project menu").performClick();rule.onNodeWithText("Undo").performScrollTo().performClick()
+            rule.waitUntil(10_000){changed.get().notes()==initial.notes() && changed.get().tracks.map{it.id}==initial.tracks.map{it.id}}
+            assertArrayEquals(original,MidiCodec.write(changed.get()))
+        }
+        choose("Delete track");cancel()
+        choose("Delete track");confirm("Delete track")
+        rule.waitUntil(10_000){changed.get().tracks.none{it.id==first}}
+        val afterTrack=serialized()
+        assertEquals(listOf(sibling,other),changed.get().tracks.map{it.id}.filter{it==sibling||it==other})
+        assertEquals(listOf(71,65),afterTrack.notes().sortedBy{it.startTick}.map{it.key})
+        assertEquals(initialState,afterTrack.channelStateAt(0,240L))
+        assertEquals(0,afterTrack.channelStateAt(0,480L).sustain)
+        assertEquals(otherState,afterTrack.channelStateAt(1,500L));assertEquals(originalTempo,afterTrack.tempoEvents().map{it.tick to it.microsecondsPerQuarter})
+        undo()
+        choose("Delete channel 1");cancel()
+        choose("Delete channel 1");confirm("Delete channel")
+        rule.waitUntil(10_000){changed.get().notes().size==1}
+        val afterChannel=serialized()
+        assertTrue(changed.get().tracks.any{it.id==other})
+        assertEquals(1,afterChannel.notes().single().channel);assertEquals(71,afterChannel.notes().single().key)
+        assertEquals(97,afterChannel.notes().single().velocity);assertEquals(60L,afterChannel.notes().single().startTick);assertEquals(200L,afterChannel.notes().single().endTick)
+        assertFalse(afterChannel.timeline().any{(it.event.message as? MidiMessage.Channel)?.channel==0})
+        assertEquals(otherState,afterChannel.channelStateAt(1,500L))
+        assertEquals(originalTempo,afterChannel.tempoEvents().map{it.tick to it.microsecondsPerQuarter})
+        undo()
+    }
+
+    @Test fun deletingLastMusicalChannelLeavesNeutralProjectNotPhantomChannel(){
+        assertTrue(engine.loadDefaultSoundFont());assertTrue(engine.start())
+        val e=MidiEditor(MidiProject.blank("Conductor only"))
+        val track=e.project.tracks.first().id
+        e.setTempo(track,0L,90.0);e.insertNote(track,0,60,120L,240L,86)
+        enter(initialFixture=e.project);val before=MidiCodec.write(changed.get())
+        desc("Track 1: Piano").performTouchInput{click(center)};awaitDesc("More")
+        desc("More").performScrollTo().performClick()
+        rule.onNode(hasText("Delete channel 1") and hasAnyAncestor(isDialog())).performScrollTo().performClick()
+        rule.onNodeWithText("Delete channel 1?").assertIsDisplayed()
+        rule.onNode(hasText("Delete channel") and hasClickAction() and hasAnyAncestor(isDialog())).performClick()
+        rule.waitUntil(10_000){changed.get().tracks.all{it.channelNumbers.isEmpty()} && changed.get().notes().isEmpty()}
+        val projected=MidiCodec.read(MidiCodec.write(changed.get()))
+        assertTrue(projected.timeline().none{it.event.message is MidiMessage.Channel})
+        assertEquals(90.0,projected.bpmAt(0L),.01)
+        awaitDesc("Track 1: Conductor")
+        val neutral=MidiCodec.write(changed.get())
+        val row=desc("Track 1: Conductor").assertIsDisplayed()
+        val actions=row.fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        assertFalse("A metadata-only row must not advertise a MIDI note clip shortcut",actions.any{it.label=="Add clip at playhead"})
+        desc("Add clip to Conductor").assertDoesNotExist()
+        desc("Add track to channel 1").assertDoesNotExist()
+        desc("Sustain Pedal for channel 1").assertDoesNotExist()
+        desc("Add channel").assertHasClickAction().assertIsEnabled()
+        desc("Live record MIDI").assertIsNotEnabled()
+        val timeline=desc("MIDI arrangement.")
+        val y=row.fetchSemanticsNode().boundsInRoot.center.y-timeline.fetchSemanticsNode().boundsInRoot.top
+        timeline.performTouchInput{doubleClick(Offset(width*.16f,y))}
+        rule.waitForIdle()
+        roll.assertDoesNotExist()
+        desc("+ New clip").assertDoesNotExist()
+        assertArrayEquals(neutral,MidiCodec.write(changed.get()))
+        row.performTouchInput{click(center)};awaitDesc("More")
+        desc("More").performScrollTo().performClick()
+        for(label in listOf("New clip","Instrument","Volume","Pan","Sustain Pedal","Delete channel 1")){
+            rule.onNode(hasText(label) and hasAnyAncestor(isDialog())).assertDoesNotExist()
+        }
+        desc("Close menu").performClick()
+        rule.waitUntil(10_000){rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
+            rule.runOnIdle{rule.activity.window.decorView.hasWindowFocus()}}
+        desc("Open settings drawer").performClick()
+        val inspector=hasAnyAncestor(hasContentDescription("Channel settings panel"))
+        for(label in listOf("Instrument","MIDI channel","Volume","Pan","Sustain Pedal")){
+            rule.onNode(hasText(label) and inspector).assertDoesNotExist()
+        }
+        desc("Close settings drawer").performClick()
+        desc("Add channel").performClick()
+        rule.onNode(hasText("Create MIDI channel") and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        rule.onNodeWithText("Cancel").performClick()
+        rule.waitUntil(10_000){rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty()}
+        assertArrayEquals(neutral,MidiCodec.write(changed.get()))
+        desc("Project menu").performClick();rule.onNodeWithText("Undo").performScrollTo().performClick()
+        rule.waitUntil(10_000){changed.get().notes().size==1}
+        assertArrayEquals(before,MidiCodec.write(changed.get()))
+    }
 
     @Test fun noBareRollFromEmptyTrackAndUndoCreatingActiveClipReturnsToArrangement() {
         enter(emptyFixture=true)
@@ -1862,7 +2070,7 @@ class EditorProductionInteractionTest {
         desc("Resize clip").performScrollTo().performClick()
         exactField("End tick").performScrollTo().performTextClearance()
         exactField("End tick").performTextInput("3360")
-        rule.onNodeWithText("Apply").performScrollTo().performClick()
+        rule.onNodeWithText("Apply").assertIsDisplayed().assertIsEnabled().performClick()
         rule.waitUntil(10_000){changed.get().clipsForTrack(id).single().endTick==3360L}
         assertEquals(listOf(960L,2880L),audible());assertEquals(audible(),exported())
         assertEquals(2 to 2,rawNoteCounts(MidiCodec.write(changed.get())))

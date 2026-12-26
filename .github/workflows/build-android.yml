@@ -1,4 +1,4 @@
-# Verify direct clipboard placement, clip-owned hidden notes, and interoperable SMF export [minidaw-ci].
+# Verify direct instrument selection, safe channel and track deletion, and full MIDI regression [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:
@@ -170,7 +170,7 @@ jobs:
           done
           # Independently decode the actual public document produced by the app's
           # clean-emulator import/export flow. A missing artifact must fail the gate.
-          if timeout -k 2 12 "$adb" pull /sdcard/Download/minidaw-ui-evidence/interop-export.mid "$out/interop-export.mid" &&
+          if timeout -k 2 12 "$adb" pull /sdcard/Download/minidaw-ui-evidence/interop-export.bin "$out/interop-export.mid" &&
               java .github/scripts/VerifyInteroperableMidi.java "$out/interop-export.mid" > "$out/interop-jdk.txt" 2>&1; then
             cat "$out/interop-jdk.txt"
           else

@@ -35,6 +35,13 @@ internal fun MidiProject.requireEditableNoteRange(trackId:Long,start:Long,end:Lo
  * source edits are allocated by pointer movement. Full pairing is verified at confirmation. */
 class MidiPastePlan internal constructor(internal val snapshot:MidiProject,
     val targetTrackId:Long,val targetTick:Long,val targetKey:Int,internal val notes:List<Note>) {
+    /** Exact physical rows touched by this plan, including cross-row releases but not
+     * empty gaps in the selection frame. Allows a UI to enforce its row-role policy. */
+    val destinationTrackIds:Set<Long> by lazy {
+        buildSet {
+            for(note in notes){ add(note.onTrack); add(note.offTrack) }
+        }
+    }
     internal data class Note(val onTrack:Long,val offTrack:Long,val pitch:Int,val start:Long,
         val end:Long,val entry:MidiClipboard.Entry,val owner:MidiClip?=null)
 }

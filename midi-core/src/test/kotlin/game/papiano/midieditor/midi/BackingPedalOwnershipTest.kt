@@ -59,13 +59,17 @@ class BackingPedalOwnershipTest {
         assertThrows(IllegalArgumentException::class.java){e.insertSustainSpan(t,0,210,300)}
         assertSame(a,e.project);assertArrayEquals(bytes,MidiCodec.write(e.project))
     }
-    @Test fun missingBackingAndAmbiguousDuplicateRejectWithoutChangingOriginal(){
+    @Test fun deletingOnlyBackingCreatesIndependentPedalLaneAndAmbiguousDuplicatesStillReject(){
         val e=mixed();val t=noteTake(e)
+        val previous=e.project;val expected=wire(previous).map{it.second to it.third}
         e.deleteTrack(backing);val solo=e.project
-        assertNull(solo.backingPedalTrackId(t,0))
-        assertThrows(IllegalArgumentException::class.java){e.insertSustainSpan(t,0,540,620)}
-        assertThrows(IllegalArgumentException::class.java){e.setBackingPedalPoint(t,0,540,105)}
-        assertSame(solo,e.project)
+        val lane=solo.backingPedalTrackId(t,0)
+        assertNotNull(lane);assertNotEquals(t,lane);assertFalse(solo.isRecordedTake(lane!!))
+        assertNull(solo.tracks.firstOrNull{it.id==backing})
+        assertEquals(expected,wire(solo).map{it.second to it.third})
+        e.setBackingPedalPoint(t,0,540,105);assertFalse(e.project.hasRecordedPedal(0))
+        assertTrue(e.undo());assertSame(solo,e.project)
+        assertTrue(e.undo());assertSame(previous,e.project)
         val duplicate=MidiEditor(MidiProject("Raw",480,listOf(MidiTrack(4,"Raw",listOf(
             MidiEvent(32,11,MidiMessage.Channel(0xb0,64,49)),MidiEvent(32,12,MidiMessage.Channel(0xb0,64,88)))))))
         val raw=duplicate.project;assertThrows(IllegalArgumentException::class.java){duplicate.setBackingPedalPoint(4,0,32,23)}

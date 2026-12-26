@@ -888,6 +888,13 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
             { it.command == 0xb0 && it.data1 == controller },
             listOf(channelEvent(tick, 0xb0, channel, controller, value)))
     }
+    /** Direct bundled-preset selection, not a rewrite of imported later instrument automation. */
+    fun setInitialGmInstrument(trackId:Long,channel:Int,program:Int){
+        track(trackId);require(channel in 0..15 && program in 0..127)
+        val plan=project.planInitialGmInstrument(trackId,channel,program)?:return
+        val extra=plan.events.map{p->p.copy(event=p.event.copy(id=eventId()))}
+        transact{it.applyGmPlan(plan,extra)}
+    }
     /** Explicitly edit the shared instrument for all tracks on this channel at this tick. */
     fun setChannelProgram(trackId: Long, channel: Int, tick: Long, program: Int,
         bankMsb: Int = 0, bankLsb: Int = 0) {
@@ -1005,16 +1012,9 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         else events.add(0, MidiEvent(0, eventId(), m))
         replaceTrack(t.copy(name = name, events = events))
     }
-    fun deleteTrack(trackId: Long) {
-        track(trackId)
-        require(project.tracks.size > 1) { "Keep at least one track" }
-        val crossing = project.notes().any {
-            (it.trackId == trackId && it.offTrackId != trackId) ||
-                (it.trackId != trackId && it.offTrackId == trackId)
-        }
-        require(!crossing) { "Track contains cross-track note endpoints; delete those note pairs first" }
-        transact { p -> p.copy(tracks = p.tracks.filterNot { it.id == trackId },clipLayout=p.clipLayout.filterNot{it.trackId==trackId},ownedNotes=p.ownedNotes.filterNot{it.note.trackId==trackId}) }
-    }
+    /** Destructive instrument and row edits have distinct scopes and one undo snapshot. */
+    fun deleteTrack(trackId:Long)=transact{it.withoutTrack(trackId,::trackId,::eventId)}
+    fun deleteChannel(channel:Int)=transact{it.withoutChannel(channel,::eventId)}
     fun moveTrack(trackId: Long, newIndex: Int) {
         val t = track(trackId)
         require(newIndex in project.tracks.indices)

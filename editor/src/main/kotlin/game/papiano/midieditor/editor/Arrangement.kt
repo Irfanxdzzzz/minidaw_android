@@ -758,10 +758,10 @@ internal fun ArrangementScreen(
                                     contentDescription="Track ${index+1}: $trackTitle"
                                     this.selected=isChosen
                                     stateDescription=listOfNotNull(if(isChosen)"Selected" else "Not selected",ch?.let{"Channel ${it+1}"}).joinToString(", ")
-                                    customActions=listOf(
-                                        CustomAccessibilityAction("Add clip at playhead") {
+                                    customActions=listOfNotNull(
+                                        if(track.channelNumbers.isNotEmpty())CustomAccessibilityAction("Add clip at playhead") {
                                             if(!isLocked){fixedFrame=null;choose(track.id);if(alias==null)createClip(track.id,lineAt(currentPlayhead()))else model.sustainChannelForTrack(alias)?.let(openPedal)};true
-                                        },
+                                        }else null,
                                         CustomAccessibilityAction("Select all track notes") {
                                             val generation=++ticket[0]
                                             selectScope.launch {
@@ -786,14 +786,13 @@ internal fun ArrangementScreen(
                             Row(Modifier.fillMaxSize().padding(start=leadingInset+11.dp,end=8.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                                 DawIcon(if(model.sustainChannelForTrack(track.id)!=null)DawGlyph.AUDIO_LINES else DawGlyph.PIANO,Modifier.size(18.dp),rowColor)
                                 Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(1.dp)){
-                                    // Do not inherit Material's larger body line height. Keep a
-                                    // channel's second line inside even the compact 60dp row
-                                    // at enlarged text scale. The parent announces the complete title.
+                                    // Channel is the instrument/routing parent; the authored track
+                                    // name remains beneath it and SMF row order never changes.
+                                    if(ch!=null)Text("CH ${ch+1}",fontSize=10.sp,lineHeight=12.sp,color=TextMuted,
+                                        maxLines=1,overflow=TextOverflow.Ellipsis)
                                     Text(trackTitle,color=if(isChosen)Color.White else Color(0xFFD3D3D5),
                                         fontSize=12.sp,lineHeight=14.sp,fontWeight=if(isChosen)FontWeight.SemiBold else FontWeight.Normal,
                                         maxLines=if(ch!=null)1 else 2,overflow=TextOverflow.Ellipsis)
-                                    if(ch!=null)Text("CH ${ch+1}",fontSize=10.sp,lineHeight=12.sp,color=TextMuted,
-                                        maxLines=1,overflow=TextOverflow.Ellipsis)
                                 }
                             }
                         }
@@ -805,8 +804,11 @@ internal fun ArrangementScreen(
                             Text("CH "+(chosenChannel+1),color=TextMuted,fontSize=10.sp)
                             Box(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=!interactionLocked && recordingChannel==null,role=Role.Button){addSibling(chosenChannel)}
                                 .semantics{contentDescription="Add track to channel "+(chosenChannel+1)},contentAlignment=Alignment.CenterStart){Text("+ Track",color=Color.White,fontSize=12.sp)}
-                            Box(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=!interactionLocked && recordingChannel==null,role=Role.Button){openPedal(chosenChannel)}
-                                .semantics{contentDescription="Sustain Pedal for channel "+(chosenChannel+1)},contentAlignment=Alignment.CenterStart){Text(if(model.sustainTrackForChannel(chosenChannel)!=null)"Pedal track" else if(model.controlIndex.hasController(chosenChannel,64))"Sustain CC64" else "Add pedal",color=Color.White,fontSize=12.sp)}
+                            // A dedicated row or the visible imported-CC64 strip already opens the pedal.
+                            if(model.sustainTrackForChannel(chosenChannel)==null&&!model.controlIndex.hasController(chosenChannel,64)){
+                                Box(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=!interactionLocked&&recordingChannel==null,role=Role.Button){openPedal(chosenChannel)}
+                                    .semantics{contentDescription="Sustain Pedal for channel "+(chosenChannel+1)},contentAlignment=Alignment.CenterStart){Text("+ Pedal",color=Color.White,fontSize=12.sp)}
+                            }
                         }
                     }
                     item(key="add-track"){
@@ -1247,7 +1249,7 @@ internal fun ArrangementScreen(
                         val t=model.tracks[i]
                         val row=prepared.value?.rows?.get(t.id) ?: continue
                         val addClipLabel="Add clip to "+t.name.ifBlank{"Track "+(i+1)}
-                        if(row.empty && model.clipsForTrack(t.id).isEmpty() && (model.pedalLaneForTrack(t.id)?.let{it==t.id}!=false) && recordingChannel==null){
+                        if(t.channelNumbers.isNotEmpty() && row.empty && model.clipsForTrack(t.id).isEmpty() && (model.pedalLaneForTrack(t.id)?.let{it==t.id}!=false) && recordingChannel==null){
                             val y=with(density){(i*rowPx-scrollPx()).toDp()}
                             Box(Modifier.offset(x=6.dp,y=y).height(rowHeight).width(48.dp),contentAlignment=Alignment.Center){
                                 // The plus stays visible, but becomes disabled while an edit commits.

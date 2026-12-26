@@ -172,8 +172,12 @@ class ImportContractTest {
         if (InstrumentationRegistry.getArguments().getString("minidawEvidence") == "true") {
             // A copy FROM the document written by the app, not from the input/model/test writer.
             val evidence = checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, "interop-export.mid")
-                put(MediaStore.MediaColumns.MIME_TYPE, "audio/midi")
+                // This is opaque test evidence, not the user-facing SAF file.
+                // API 35 MediaProvider maps audio/midi to .rtx and appends that
+                // extension to an explicit .mid name. Avoid that provider
+                // remapping without touching the app's actual export contract.
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "interop-export.bin")
+                put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
                 put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/minidaw-ui-evidence/")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }))
@@ -182,6 +186,10 @@ class ImportContractTest {
                     checkNotNull(resolver.openOutputStream(evidence)).use { inputStream.copyTo(it) }
                 }
                 check(resolver.update(evidence, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) == 1)
+                assertArrayEquals(
+                    checkNotNull(resolver.openInputStream(output)).use { it.readBytes() },
+                    checkNotNull(resolver.openInputStream(evidence)).use { it.readBytes() }
+                )
             } catch (failure: Throwable) {
                 resolver.delete(evidence, null, null)
                 throw failure
