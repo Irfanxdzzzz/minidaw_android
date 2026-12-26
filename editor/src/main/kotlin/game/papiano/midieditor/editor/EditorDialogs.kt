@@ -131,7 +131,7 @@ internal fun ProgramDialog(channel:Int,initial:Int,msb:Int,lsb:Int,playhead:Long
     val valid=(program!=null && program in 0..127) && (bankM!=null && bankM in 0..127) && (bankL!=null && bankL in 0..127)
     val filtered=remember(search){gmInstruments.withIndex().filter{it.value.contains(search,ignoreCase=true)||it.index.toString()==search}}
     Modal("Channel ${channel+1} instrument",onDismiss,"Apply",valid,{onSave(program!!,bankM!!,bankL!!,if(atStart)0L else playhead)}){
-        Text("General MIDI program (0–127). All tracks on this channel use the same program at each tick.",fontSize=12.sp,color=TextMuted)
+        Text("All tracks on this channel share its instrument.",fontSize=12.sp,color=TextMuted)
         Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
             NumberField(p,{p=it},"Program",Modifier.weight(1f),(program==null || program !in 0..127))
             NumberField(m,{m=it},"Bank MSB",Modifier.weight(1f),(bankM==null || bankM !in 0..127))
@@ -146,7 +146,7 @@ internal fun ProgramDialog(channel:Int,initial:Int,msb:Int,lsb:Int,playhead:Long
         }
         ChoiceRow("Set at the beginning (recommended)",atStart){atStart=true}
         if(playhead>0)ChoiceRow("Change instrument at tick $playhead",!atStart){atStart=false}
-        Text("Custom bank/program availability depends on the loaded SoundFont. MIDI retains the bank and program numbers.",fontSize=12.sp,color=TextMuted)
+        Text("Playback uses the included GM bank. MIDI retains bank and program values.",fontSize=12.sp,color=TextMuted)
     }
 }
 @Composable

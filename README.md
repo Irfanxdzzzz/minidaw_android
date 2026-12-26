@@ -4,7 +4,7 @@ Standalone local-first MIDI editor prototype for Android. Separate application I
 
 ## Workspace navigation
 
-- Portrait projects: create or reopen a local project, use the persistent **Import MIDI** row to choose a file from the Android system picker, or open the top menu to choose a SoundFont. Rename and delete are in each project’s menu.
+- Portrait projects: create or reopen a local project, use the persistent **Import MIDI** row to choose a file from the Android system picker. Rename and delete are in each project’s menu.
 - Opening a project requests a fullscreen landscape arrangement. Tap track/clip for contextual actions; double-tap to open that track’s piano roll. Back returns to the arrangement before leaving the project.
 - Hold and drag over the arrangement or piano roll to mark an area. Tap a clip or note to select it. Drag its left or right bracket to change that edge, or drag the body to move it. When snap is enabled, a drag snaps its **distance** on release, so imported off-grid notes do not jump backward at the start of a drag. Explicit **Snap** quantizes the selected notes.
 - **Copy** captures the selected notes; **Copy clip** captures the visible note material and the full clip length, including silence. **Paste** opens a movable preview. Drag it or use **Position** for an exact project tick, then **Place** to commit one undoable edit. **Cancel** leaves the project untouched. A clip copy owns its notes independently. Automation-only clips, takes with their own recorded pedal, and clips with releases on a different track cannot be duplicated as ordinary note clips. A note selection can preserve cross-track releases; it does not copy channel automation.
@@ -16,12 +16,12 @@ Standalone local-first MIDI editor prototype for Android. Separate application I
 
 ## Design and modules
 
-- `app`: project home (portrait on phones), app-private storage, atomic save, Android SAF import/export and SoundFont selection; opens an immersive landscape arrangement.
+- `app`: project home (portrait on phones), app-private storage, atomic save, Android SAF MIDI import/export and built-in audio initialization; opens an immersive landscape arrangement.
 - `editor`: reusable Kotlin/Compose piano-roll and interaction layer.
 - `midi-core`: Kotlin/JVM MIDI model, SMF codec and editing logic, independent of Android UI.
 - `audio`: Kotlin/JNI and native C++ realtime sample playback. MIDI files carry program, bank and control events—not audio samples. External MIDI playback needs a compatible instrument bank.
 
-The app saves its own private project files and exports only Standard MIDI File Type 1 (.mid). **Project menu → Export MIDI** snapshots the current edit before opening Android’s save picker. If Android restarts the app while that picker is open, finishing Save still writes that same snapshot; cancelling leaves the project untouched. Original files are never overwritten by editing. Distinct tracks may share one channel; channel volume, program, and sustain are channel-wide. Imported files retain their original track/channel data instead of guessing left or right hand. SF2 playback is local only; no SF3/SFZ or audio export claim.
+The app saves its own private project files and exports only Standard MIDI File Type 1 (.mid). **Project menu → Export MIDI** snapshots the current edit before opening Android’s save picker. If Android restarts the app while that picker is open, finishing Save still writes that same snapshot; cancelling leaves the project untouched. Original files are never overwritten by editing. Distinct tracks may share one channel; channel volume, program, and sustain are channel-wide. Imported files retain their original track/channel data instead of guessing left or right hand. Playback uses the bundled TimGM General MIDI SF2 bank only, with per-channel instrument selection. Custom bank import is not supported. Previous private bank copies and all project files remain untouched; upgrades select the bundled bank. MIDI bank and program events remain in exported files. No SF3/SFZ or audio export.
 
 ## Arrangement editor
 
@@ -48,7 +48,7 @@ Download `MiniDAW-performance-<run number>` or `MiniDAW-debug-<run number>` from
 
 ## Release-like performance comparison (0.1.2)
 
-[Performance verification](PERFORMANCE.md) documents the measured algorithmic bottlenecks, before/after host results, and the phone comparison procedure.
+[Performance verification](PERFORMANCE.md) documents the measured algorithmic bottlenecks, before/after host results, and the phone comparison procedure. Historical matched runs involving a custom bank swap are tied to their older tested source revisions; the current app uses only the bundled bank.
 
 The manual Actions workflow also builds a separate, **non-debuggable, R8-optimized, debug-signed test APK** (`MiniDAW-performance-<run number>`). It installs as **MiniDAW Performance** with application ID `game.papiano.midieditor.perf`, alongside the normal MiniDAW package; no need to uninstall the existing app or lose its projects. Android keeps the two apps' files separate. To test a large real project, export its MIDI from the original app and import that file into the performance test app. No project files are deleted or migrated automatically.
 

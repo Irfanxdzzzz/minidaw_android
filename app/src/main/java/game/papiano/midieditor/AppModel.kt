@@ -15,7 +15,6 @@ import game.papiano.midieditor.midi.MidiCodec
 import game.papiano.midieditor.midi.MidiProject
 import game.papiano.midieditor.midi.PendingChannelTake
 import java.io.File
-import java.io.FileOutputStream
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -25,20 +24,16 @@ data class ProjectSession(val id: String)
 class AppModel(application: Application, private val exportState: SavedStateHandle) : AndroidViewModel(application) {
     private val resolver = application.contentResolver
     private val store by lazy { ProjectStore(File(application.filesDir, "projects")) }
-    private val audioDirectory = File(application.filesDir, "soundfont")
     private val bankPrefs = application.getSharedPreferences("minidaw-soundfont", 0)
-    // Immutable selected files + one atomic preference commit keep bytes and display name
-    // together across crashes. Existing installations have custom.sf2 but no bank preference.
-    private fun selectedBank():Pair<File,String>? {
-        val key=bankPrefs.getString("file",null)
-        if(key=="builtin")return null
-        if(key!=null && !Regex("bank-[a-zA-Z0-9-]+[.]sf2").matches(key))return null
-        val f=File(audioDirectory,key?:"custom.sf2")
-        return if(f.isFile)f to (bankPrefs.getString("name",null)?:"Custom SoundFont") else null
-    }
-    private fun installSavedBank():Boolean {
-        val selected=selectedBank()
-        return selected?.let{engine.loadSoundFont(it.first.absolutePath,it.second)}==true || engine.loadDefaultSoundFont()
+    // The built-in bank is the only supported playback bank. Retire the old
+    // selection without opening or deleting any private bank copy, SAF document,
+    // or project data; even a failed preference write cannot select a custom bank.
+    private fun installBundledBank():Boolean {
+        runCatching {
+            if(bankPrefs.all["file"]!="builtin"||bankPrefs.contains("name"))
+                bankPrefs.edit().putString("file","builtin").remove("name").commit()
+        }
+        return engine.loadDefaultSoundFont()
     }
     private fun bankStatus()=engine.soundFontName ?: "SoundFont unavailable"
     val engine = SoundFontEngine(application)
@@ -115,8 +110,6 @@ class AppModel(application: Application, private val exportState: SavedStateHand
     internal var preparedExport by mutableStateOf<ExportRequest?>(null)
         private set
     private val pickerTokenKey = "minidaw-create-document-token"
-    private val initialBankReady = CompletableDeferred<Unit>()
-    private var fontResultQueued = false
 
     init {
         viewModelScope.launch {
@@ -129,13 +122,12 @@ class AppModel(application: Application, private val exportState: SavedStateHand
         viewModelScope.launch {
             val loaded = withContext(Dispatchers.IO) {
                 audioLock.withLock {
-                    runCatching { installSavedBank() && (!foreground || !editorActive || engine.start()) }.getOrDefault(false)
+                    runCatching { installBundledBank() && (!foreground || !editorActive || engine.start()) }.getOrDefault(false)
                 }
             }
-            soundFontLoading = fontResultQueued
-            soundFontStatus = if (fontResultQueued) "Loading SoundFont" else bankStatus()
-            initialBankReady.complete(Unit)
-            if (!loaded && !fontResultQueued) show("SoundFont could not start. MIDI editing and export are still available.")
+            soundFontLoading = false
+            soundFontStatus = bankStatus()
+            if (!loaded) show("Audio unavailable. You can still edit and export MIDI.")
             else ensureOutputForEditor()
         }
     }
@@ -335,85 +327,6 @@ class AppModel(application: Application, private val exportState: SavedStateHand
                 withContext(NonCancellable + Dispatchers.IO) { exportFiles.discard(token) }
                 writingExport = false
             }
-        }
-    }
-
-    fun pickSoundFont(uri: Uri) {
-        if (fontResultQueued || (soundFontLoading && initialBankReady.isCompleted))
-            return show("Another SoundFont is loading. Select the file again when it finishes.")
-        // A returned chooser result can arrive before bundled-bank initialization after
-        // process recreation. Retain the legitimate selection and serialize it, don't drop it.
-        fontResultQueued = true
-        soundFontLoading = true
-        soundFontStatus = "Loading SoundFont"
-        viewModelScope.launch {
-            initialBankReady.await()
-            try {
-                val displayName = withContext(Dispatchers.IO) { documentName(uri) }
-                require(displayName?.endsWith(".sf2", ignoreCase = true) == true) { "Select a SoundFont (.sf2) file" }
-                val name=displayName.orEmpty().filterNot { it.isISOControl() }.take(160).ifBlank { "Custom SoundFont" }
-                withContext(Dispatchers.IO) { audioLock.withLock {
-                    check(audioDirectory.isDirectory || audioDirectory.mkdirs()) { "Cannot open SoundFont storage" }
-                    val previous=selectedBank();val old=previous?.first;val oldName=previous?.second?:"Custom SoundFont"
-                    val next=File(audioDirectory,"bank-${java.util.UUID.randomUUID()}.sf2")
-                    var installed=false
-                    try {
-                        resolver.openInputStream(uri)?.use { input ->
-                            FileOutputStream(next).use { output ->
-                                val buffer=ByteArray(65536); var copied=0L
-                                while(true){
-                                    val count=input.read(buffer)
-                                    if(count<0)break
-                                    copied+=count
-                                    require(copied<=128L*1024*1024){"SoundFont exceeds 128 MiB"}
-                                    output.write(buffer,0,count)
-                                }
-                                output.fd.sync()
-                            }
-                        } ?: error("Cannot open SoundFont")
-                        require(engine.loadSoundFont(next.absolutePath,name)) { engine.lastError ?: "Invalid or unsupported SoundFont" }
-                        if(!bankPrefs.edit().putString("file",next.name).putString("name",name).commit()){
-                            if(old!=null && old.isFile)engine.loadSoundFont(old.absolutePath,oldName)
-                            else engine.loadDefaultSoundFont()
-                            error("Cannot save the selected SoundFont")
-                        }
-                        installed=true
-                        old?.delete()
-                    } finally { if(!installed)next.delete() }
-                } }
-                soundFontStatus=bankStatus()
-                show("SoundFont loaded")
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                soundFontStatus = bankStatus()
-                show(e.message ?: "SoundFont loading failed")
-            } finally {
-                fontResultQueued = false
-                soundFontLoading = false
-                ensureOutputForEditor()
-            }
-        }
-    }
-
-    /** Reset only the app's private selection. The user's original SAF file is untouched. */
-    fun restoreDefaultSoundFont() {
-        if(soundFontLoading)return
-        soundFontLoading=true
-        viewModelScope.launch{
-            try {
-                withContext(Dispatchers.IO){audioLock.withLock{
-                    val old=selectedBank()
-                    require(engine.loadDefaultSoundFont()){engine.lastError?:"Cannot load General MIDI"}
-                    if(!bankPrefs.edit().putString("file","builtin").remove("name").commit()){
-                        old?.let{engine.loadSoundFont(it.first.absolutePath,it.second)}
-                        error("Cannot save the default SoundFont selection")
-                    }
-                    old?.first?.delete()
-                }}
-                show("General MIDI restored")
-            }catch(e:CancellationException){throw e}
-            catch(e:Exception){show(e.message?:"Could not restore General MIDI")}
-            finally{soundFontStatus=bankStatus();soundFontLoading=false;ensureOutputForEditor()}
         }
     }
 

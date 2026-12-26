@@ -112,19 +112,18 @@ class ProjectFlowTest {
         val original=compose.runOnIdle{model.projects.associateBy{it.id}}
         val new=compose.onNodeWithContentDescription("New project")
         val title=compose.onNodeWithText("Projects",useUnmergedTree=true)
-        val overflow=compose.onNodeWithContentDescription("Project actions")
         val importAction=compose.onNodeWithText("Import MIDI")
         compose.onAllNodesWithContentDescription("New project").assertCountEquals(1)
         new.assertIsDisplayed().assertHasClickAction().assertIsEnabled()
         title.assertIsDisplayed()
-        overflow.assertIsDisplayed().assertHasClickAction()
+        compose.onNodeWithContentDescription("Project actions").assertDoesNotExist()
+        compose.onNodeWithText("SoundFont",substring=true).assertDoesNotExist()
         importAction.assertIsDisplayed().assertHasClickAction()
         val hit=new.fetchSemanticsNode().boundsInRoot
         val px48=with(compose.density){48.dp.toPx()}
         assertTrue("New target must be at least 48dp: $hit",hit.width>=px48-1 && hit.height>=px48-1)
-        assertTrue("New collides with title or overflow: $hit",
-            title.fetchSemanticsNode().boundsInRoot.right<=hit.left+1 &&
-                hit.right<=overflow.fetchSemanticsNode().boundsInRoot.left+1)
+        assertTrue("New collides with title: $hit",
+            title.fetchSemanticsNode().boundsInRoot.right<=hit.left+1)
         assertTrue("New must not obstruct the Import action",
             hit.bottom<=importAction.fetchSemanticsNode().boundsInRoot.top)
         val pm=new.captureToImage().toPixelMap()
@@ -151,14 +150,10 @@ class ProjectFlowTest {
             assertEquals(null,model.current)
         }
         assertEquals("Cancel must not write a project file",diskBefore,inventory())
-        // The overflow is still a distinct touch target next to New.
-        overflow.performTouchInput{click(center)}
-        compose.onNodeWithText("Use included SoundFont").assertIsDisplayed()
-        android.os.ParcelFileDescriptor.AutoCloseInputStream(
-            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().uiAutomation
-                .executeShellCommand("input keyevent KEYCODE_BACK")
-        ).use { it.readBytes() }
-        compose.waitUntil(5_000){compose.onAllNodesWithText("Use included SoundFont").fetchSemanticsNodes().isEmpty()}
+        // No empty header overflow or unsupported custom bank action survives.
+        compose.onNodeWithContentDescription("Project actions").assertDoesNotExist()
+        compose.onNodeWithText("Use included SoundFont").assertDoesNotExist()
+        importAction.assertIsDisplayed().assertHasClickAction()
         new.assertIsEnabled()
     }
 
@@ -170,6 +165,11 @@ class ProjectFlowTest {
         compose.onNode(hasSetTextAction()).performTextClearance()
         compose.onNode(hasSetTextAction()).performTextInput(first)
         compose.onNodeWithText("Create").performClick()
+        awaitWorkspace()
+        compose.onNodeWithContentDescription("Project menu").performClick()
+        compose.onNodeWithText("SoundFont",substring=true).assertDoesNotExist()
+        compose.onNodeWithText("Export MIDI").performScrollTo().assertIsDisplayed().assertHasClickAction()
+        compose.onNodeWithContentDescription("Close menu").performClick()
         awaitWorkspace()
         // The first project screen is arrangement, not the note editor.
         fun timeline() = compose.onNodeWithContentDescription("MIDI arrangement.", substring = true)

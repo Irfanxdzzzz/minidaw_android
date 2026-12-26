@@ -107,9 +107,6 @@ fun EditorScreen(
     onHome:()->Unit,
     onExport:()->Unit,
     engine:SoundFontEngine,
-    onPickSoundFont:()->Unit,
-    onRestoreSoundFont:(()->Unit)?=null,
-    soundFontStatus:String?=null,
     onTakeCheckpoint:(PendingChannelTake?)->Unit={},
     recoveredTake:PendingChannelTake?=null
 ) {
@@ -359,7 +356,7 @@ fun EditorScreen(
         engine.controlChange(ch,64,if(ch==channel)livePedalOverride?:state.sustain else state.sustain)
     }
     fun noteDownChannel(key:Int,vel:Int,ch:Int,source:InputSource=InputSource.TOUCH,eventNs:Long?=null) {
-        if(!ready||transportPending){if(!ready)message="Load a SoundFont to hear notes.";return}
+        if(!ready||transportPending){if(!ready)message="Audio is unavailable.";return}
         val targetChannel=if(recording)recordChannel?:ch else ch
         val voice=VoiceKey(targetChannel,key)
         val current=held[voice]
@@ -686,7 +683,7 @@ fun EditorScreen(
     }
     fun startRecord(){
         cancelPaste()
-        if(!ready){message="Load a SoundFont before recording.";return}
+        if(!ready){message="Audio is unavailable.";return}
         if(takeFailure){dialog=EditorDialog.TAKE_RECOVERY;return}
         if(transportPending||editBusy||takeCommitPending){message="Finishing edits…";return}
         dialog=EditorDialog.RECORD_TARGET
@@ -724,7 +721,7 @@ fun EditorScreen(
         }
     }
     fun preview(key:Int,vel:Int=defaultVelocity,ch:Int=channel) {
-        if(!ready){message="Load a SoundFont to hear notes.";return}
+        if(!ready){message="Audio is unavailable.";return}
         val actualChannel=if(recording)recordChannel?:ch else ch
         val voice=VoiceKey(actualChannel,key)
         // Retrigger an audition-only voice. A physical key still held by touch or hardware
@@ -1263,11 +1260,13 @@ fun EditorScreen(
             }
             }
             if(drawerExpanded){
-                val drawerWidth=minOf((workspaceWidth*.43f).coerceIn(120.dp,280.dp),(workspaceWidth-144.dp).coerceAtLeast(48.dp))
+                val preferred=if(density.fontScale>1.3f)(workspaceWidth*.34f).coerceIn(168.dp,224.dp)
+                    else (workspaceWidth*.30f).coerceIn(152.dp,208.dp)
+                val drawerWidth=minOf(preferred,(workspaceWidth-144.dp).coerceAtLeast(48.dp))
                 ChannelSettingsDrawer(Modifier.width(drawerWidth).fillMaxHeight().windowInsetsPadding(controlInsets.only(WindowInsetsSides.End)),
-                    controlIndex,channel,slowTick,ready,soundFontStatus?:engine.soundFontName?:"Choose SF2",recording||transportPending||takeCommitPending||takeFailure,
+                    controlIndex,channel,slowTick,recording||transportPending||takeCommitPending||takeFailure,
                     onProgram={dialog=EditorDialog.PROGRAM},onVolume={dialog=EditorDialog.VOLUME},onPan={dialog=EditorDialog.PAN},
-                    onSoundFont={stop();onPickSoundFont()},onRestoreSoundFont=onRestoreSoundFont?.let{restore->{stop();restore()}},onChannel={dialog=EditorDialog.CHANNEL},
+                    onChannel={dialog=EditorDialog.CHANNEL},
                     onSustain={drawerExpanded=false;openSustainChannel()},onInput={dialog=EditorDialog.MIDI_INPUT},
                     onGrid={dialog=EditorDialog.SNAP},onProject={dialog=EditorDialog.PROJECT_MENU})
             }
@@ -1341,8 +1340,7 @@ fun EditorScreen(
             MenuAction("Export MIDI","Save a .mid file"){dialog=null;resolveTakeThen(onExport)},
             MenuAction("Rename project",enabled=!recording){dialog=EditorDialog.RENAME},
             MenuAction("Tempo","BPM and tempo changes",enabled=!recording){dialog=EditorDialog.TEMPO},
-            MenuAction(if(metronome)"Metronome on" else "Metronome off"){metronome=!metronome;transport.setMetronome(metronome);dialog=null},
-            MenuAction("SoundFont",if(ready)engine.soundFontName else "Choose an SF2 sound",enabled=!recording){stop();dialog=null;onPickSoundFont()}
+            MenuAction(if(metronome)"Metronome on" else "Metronome off"){metronome=!metronome;transport.setMetronome(metronome);dialog=null}
         ),{dialog=null})
         EditorDialog.TOOLS_MENU -> ActionMenu(if(songView)"Arrangement tools" else if(automationView)"Sustain Pedal" else "Piano roll tools",buildList{
             if(automationView){
@@ -1485,8 +1483,8 @@ fun EditorScreen(
             if(playing)stop()
             val ch=channel;val id=model.tracks.firstOrNull{model.pedalLaneForTrack(it.id)==null&&ch in it.channelNumbers}?.id?:track.id
             update(after={ok->if(ok){
-                if(!engine.setInstrument(ch,msb*128+lsb,program))message="Instrument saved; check SoundFont availability."
-                else if(ready&&ch!=9&&!engine.hasPreset(msb*128+lsb,program))message="This SoundFont may not contain that preset."
+                if(!engine.setInstrument(ch,msb*128+lsb,program))message="Instrument saved; audio unavailable."
+                else if(ready&&ch!=9&&!engine.hasPreset(msb*128+lsb,program))message="This preset is not in the included bank."
             }}){editor.setChannelProgram(id,ch,tick,program,msb,lsb)}
             dialog=null
         }
@@ -1884,30 +1882,54 @@ private fun TempoChip(model:MidiProject,slowTick:LongState,enabled:Boolean,onCli
 }
 
 @Composable private fun ChannelSettingsDrawer(modifier:Modifier,index:MidiControlIndex,channel:Int,cursor:LongState,
-    ready:Boolean,font:String,locked:Boolean,onProgram:()->Unit,onVolume:()->Unit,onPan:()->Unit,
-    onSoundFont:()->Unit,onRestoreSoundFont:(()->Unit)?=null,onChannel:()->Unit,onSustain:()->Unit,onInput:()->Unit,onGrid:()->Unit,onProject:()->Unit){
+    locked:Boolean,onProgram:()->Unit,onVolume:()->Unit,onPan:()->Unit,
+    onChannel:()->Unit,onSustain:()->Unit,onInput:()->Unit,onGrid:()->Unit,onProject:()->Unit){
     val state=index.stateAt(channel,cursor.longValue)
-    Column(modifier.background(Panel).verticalScroll(rememberScrollState())){
-        Text("Channel ${channel+1}",Modifier.padding(12.dp).semantics{heading()},fontSize=14.sp,fontWeight=FontWeight.Medium)
-        val actions=listOf(
-            MenuAction("Instrument",if(channel==9)"Percussion" else gmInstruments[state.program],enabled=!locked,action=onProgram),
-            MenuAction("Volume","CC7 · ${state.volume}",enabled=!locked,action=onVolume),
-            MenuAction("Pan","CC10 · ${state.pan}",enabled=!locked,action=onPan),
-            MenuAction("SoundFont",if(ready)font else "Choose SF2",enabled=!locked,action=onSoundFont),
-            onRestoreSoundFont?.let{MenuAction("Use included SoundFont",enabled=!locked,action=it)},
-            MenuAction("MIDI channel","Channel ${channel+1}",enabled=!locked,action=onChannel),
-            MenuAction("Sustain Pedal","CC64",enabled=!locked,action=onSustain),
-            MenuAction("MIDI input",enabled=!locked,action=onInput),
-            MenuAction("Grid & snap",enabled=!locked,action=onGrid),
-            MenuAction("Project settings",enabled=!locked,action=onProject)
-        ).filterNotNull()
-        actions.forEach{item->
-            Column(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=item.enabled,role=Role.Button,onClick=item.action)
-                .padding(horizontal=12.dp,vertical=8.dp)){
-                Text(item.label,fontSize=13.sp,color=if(item.enabled)Color.White else TextMuted)
-                item.detail?.let{Text(it,fontSize=11.sp,color=TextMuted,maxLines=2,overflow=TextOverflow.Ellipsis)}
+    BoxWithConstraints(modifier.background(Panel).semantics{contentDescription="Channel settings panel"}){
+        val compactPair=maxWidth>=180.dp&&LocalDensity.current.fontScale<=1.3f
+        val enabled=!locked
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())){
+            // Instrument is the one detail worth an extra line (actual sounding program).
+            InspectorRow("Instrument",if(channel==9)"Percussion" else gmInstruments[state.program],
+                enabled=enabled,stacked=true,onClick=onProgram)
+            HorizontalDivider(color=Line)
+            InspectorRow("MIDI channel",(channel+1).toString(),enabled=enabled,onClick=onChannel)
+            HorizontalDivider(color=Line)
+            if(compactPair){
+                Row(Modifier.fillMaxWidth()){
+                    InspectorRow("Volume",state.volume.toString(),Modifier.weight(1f),enabled,stacked=true,onClick=onVolume)
+                    InspectorRow("Pan",state.pan.toString(),Modifier.weight(1f),enabled,stacked=true,onClick=onPan)
+                }
+            }else{
+                InspectorRow("Volume",state.volume.toString(),enabled=enabled,onClick=onVolume)
+                HorizontalDivider(color=Line)
+                InspectorRow("Pan",state.pan.toString(),enabled=enabled,onClick=onPan)
             }
             HorizontalDivider(color=Line)
+            InspectorRow("Sustain Pedal",enabled=enabled,onClick=onSustain)
+            HorizontalDivider(color=Line)
+            InspectorRow("MIDI input",enabled=enabled,onClick=onInput)
+            HorizontalDivider(color=Line)
+            InspectorRow("Grid & snap",enabled=enabled,onClick=onGrid)
+            HorizontalDivider(color=Line)
+            InspectorRow("Project settings",enabled=enabled,onClick=onProject)
         }
+    }
+}
+
+@Composable private fun InspectorRow(label:String,value:String?=null,modifier:Modifier=Modifier,
+    enabled:Boolean,stacked:Boolean=false,onClick:()->Unit){
+    val ink=if(enabled)DawChrome.Ink else DawChrome.Disabled
+    val detail=if(enabled)DawChrome.Muted else DawChrome.Disabled
+    Row(modifier.fillMaxWidth().heightIn(min=48.dp).semantics{if(value!=null)stateDescription=value}
+        .clickable(enabled=enabled,role=Role.Button,onClick=onClick)
+        .padding(horizontal=8.dp,vertical=4.dp),verticalAlignment=Alignment.CenterVertically,
+        horizontalArrangement=Arrangement.spacedBy(6.dp)){
+        Column(Modifier.weight(1f)){
+            Text(label,fontSize=12.sp,fontWeight=FontWeight.Medium,color=ink)
+            if(stacked&&value!=null)Text(value,fontSize=11.sp,color=detail,maxLines=2,overflow=TextOverflow.Ellipsis)
+        }
+        if(!stacked&&value!=null)Text(value,fontSize=12.sp,color=ink,maxLines=1)
+        else if(value==null)DawIcon(DawGlyph.CHEVRON_RIGHT,Modifier.size(14.dp),detail)
     }
 }

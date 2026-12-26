@@ -193,9 +193,6 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMult
             }
         }
     }
-    val pickFont = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let(model::pickSoundFont)
-    }
     val snack = remember { SnackbarHostState() }
     var editorNotice by remember { mutableStateOf<String?>(null) }
     DisposableEffect(inEditor) { presentEditor(inEditor); onDispose { } }
@@ -228,17 +225,11 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMult
             ProjectHome(
                 projects = model.projects,
                 busy = model.busy,
-                soundFontStatus = model.soundFontStatus,
                 onCreate = model::create,
                 onOpen = model::open,
                 onRename = model::rename,
                 onDelete = model::delete,
-                onRestoreSoundFont={if(model.soundFontLoading)model.show("SoundFont is loading")else model.restoreDefaultSoundFont()},
-                onImport = { importMidi.launch(arrayOf("audio/midi", "audio/x-midi", "audio/mid", "audio/sp-midi", "application/x-midi", "application/octet-stream")) },
-                onPickSoundFont = {
-                    if (model.soundFontLoading) model.show("SoundFont is loading")
-                    else pickFont.launch(arrayOf("*/*"))
-                }
+                onImport = { importMidi.launch(arrayOf("audio/midi", "audio/x-midi", "audio/mid", "audio/sp-midi", "application/x-midi", "application/octet-stream")) }
             )
         } else {
             key(current.id) {
@@ -249,16 +240,10 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMult
                     project = initialProject,
                     onProjectChange = model::update,
                     onTakeCheckpoint=model::checkpointTake,
-                    soundFontStatus=model.soundFontStatus,
-                    onRestoreSoundFont={if(model.soundFontLoading)model.show("SoundFont is loading")else model.restoreDefaultSoundFont()},
                     recoveredTake=model.recoveredTake(),
                     onHome = model::home,
                     onExport = model::prepareExport,
-                    engine = model.engine,
-                    onPickSoundFont = {
-                        if (model.soundFontLoading) model.show("SoundFont is loading")
-                        else pickFont.launch(arrayOf("*/*"))
-                    }
+                    engine = model.engine
                 )
             }
         }
@@ -296,28 +281,24 @@ private sealed interface HomeDialog {
 private fun ProjectHome(
     projects: List<ProjectInfo>,
     busy: Boolean,
-    soundFontStatus: String,
     onCreate: (String) -> Unit,
     onImport: () -> Unit,
     onOpen: (String) -> Unit,
     onRename: (String, String) -> Unit,
-    onDelete: (String) -> Unit,
-    onPickSoundFont: () -> Unit,
-    onRestoreSoundFont: () -> Unit
+    onDelete: (String) -> Unit
 ) {
     var dialog by remember { mutableStateOf<HomeDialog?>(null) }
-    var homeMenu by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().background(SurfaceBlack)) {
-        BoxWithConstraints(Modifier.fillMaxWidth().padding(start=18.dp,end=6.dp)){
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal=18.dp)){
             val density=LocalDensity.current
             val measurer=rememberTextMeasurer()
             // Measure rendered text rather than guessing a phone width or font scale.
-            // Title and overflow retain room before the optional action label.
+            // The title retains room before the optional action label.
             val titleWidth=measurer.measure(AnnotatedString("Projects"),style=TextStyle(fontSize=24.sp,fontWeight=FontWeight.SemiBold),maxLines=1).size.width
             val newWidth=measurer.measure(AnnotatedString("New"),style=TextStyle(fontSize=14.sp,fontWeight=FontWeight.SemiBold),maxLines=1).size.width
             val showNewLabel=with(density){
-                maxWidth.toPx() >= titleWidth + 8.dp.toPx() + 48.dp.toPx() +
+                maxWidth.toPx() >= titleWidth + 8.dp.toPx() +
                     maxOf(48.dp.toPx(),18.dp.toPx()+6.dp.toPx()+20.dp.toPx()+newWidth)
             }
             Row(
@@ -328,28 +309,6 @@ private fun ProjectHome(
                     modifier = Modifier.weight(1f).padding(end=8.dp).semantics { heading() },
                     maxLines=1,overflow=TextOverflow.Ellipsis)
                 NewProjectAction(showNewLabel,enabled=!busy,onClick={dialog=HomeDialog.New})
-                Box {
-                    IconButton(
-                        onClick = { homeMenu = true },
-                        enabled = !busy,
-                        modifier = Modifier.size(48.dp).semantics { contentDescription = "Project actions" }
-                    ) { MenuDots() }
-                    DropdownMenu(expanded=homeMenu,onDismissRequest={homeMenu=false},
-                        shape=DawChrome.ActionShape,containerColor=SurfacePanel,
-                        tonalElevation=0.dp,border=BorderStroke(1.dp,SurfaceLine)) {
-                        DropdownMenuItem(text = {
-                            Column {
-                                Text("SoundFont")
-                                Text(soundFontStatus, style = MaterialTheme.typography.bodySmall,
-                                    color = TextMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            }
-                        },leadingIcon={DawIcon(DawGlyph.PIANO)},onClick={
-                            homeMenu=false
-                            onPickSoundFont()
-                        })
-                        DropdownMenuItem(text={Text("Use included SoundFont")},leadingIcon={DawIcon(DawGlyph.DOWNLOAD)},onClick={homeMenu=false;onRestoreSoundFont()})
-                    }
-                }
             }
         }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = White,

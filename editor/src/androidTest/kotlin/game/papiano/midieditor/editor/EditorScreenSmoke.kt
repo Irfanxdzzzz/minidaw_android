@@ -83,7 +83,7 @@ class EditorScreenSmoke {
         try {
             rule.setContent{
                 MaterialTheme(colorScheme=palette){
-                    EditorScreen(state,{state=it},{},{exported=true},engine,{})
+                    EditorScreen(state,{state=it},{},{exported=true},engine)
                 }
             }
             rule.onNodeWithContentDescription("MIDI arrangement.",substring=true).assertExists()
@@ -124,7 +124,7 @@ class EditorScreenSmoke {
                 val safe=WindowInsets.displayCutout.union(WindowInsets.safeGestures)
                 SideEffect {safeLeft=safe.getLeft(den,dir).toFloat();safeTop=safe.getTop(den).toFloat()}
                 MaterialTheme(colorScheme=palette) {
-                    EditorScreen(state,{state=it},{},{},engine,{})
+                    EditorScreen(state,{state=it},{},{},engine)
                 }
             }
             // Double tap opens the dedicated editor without exposing track settings.
@@ -224,7 +224,7 @@ class EditorScreenSmoke {
         try {
             rule.setContent {
                 MaterialTheme(colorScheme=palette) {
-                    EditorScreen(state,{state=it},{},{},engine,{})
+                    EditorScreen(state,{state=it},{},{},engine)
                 }
             }
             rule.onNodeWithContentDescription("Track 1: Piano").performClick()
@@ -359,7 +359,7 @@ class EditorScreenSmoke {
     @Test fun independentDrawerSwipesAndTopClose(){
         val engine=SoundFontEngine(InstrumentationRegistry.getInstrumentation().targetContext)
         try{
-            rule.setContent{MaterialTheme(colorScheme=palette){EditorScreen(MidiProject.blank("Gestures"),{},{},{},engine,{})}}
+            rule.setContent{MaterialTheme(colorScheme=palette){EditorScreen(MidiProject.blank("Gestures"),{},{},{},engine)}}
             openRollFromContext()
             rule.onNodeWithContentDescription("Swipe up to show velocity lane").performTouchInput{
                 down(center);moveTo(center+Offset(0f,-80f));up()

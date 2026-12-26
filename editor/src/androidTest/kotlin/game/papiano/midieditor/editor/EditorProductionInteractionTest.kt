@@ -75,7 +75,7 @@ class EditorProductionInteractionTest {
                     CompositionLocalProvider(LocalDensity provides Density(density, fontScale)) {
                         Box(Modifier.size(640.dp, height.intValue.dp).testTag("evidence-stage")) {
                             MaterialTheme(colorScheme = darkColorScheme(primary = Color.White)) {
-                                EditorScreen(initial, changed::set, {}, {}, engine, {})
+                                EditorScreen(initial, changed::set, {}, {}, engine)
                             }
                         }
                     }
@@ -1257,10 +1257,37 @@ class EditorProductionInteractionTest {
         desc("Close settings drawer").assertIsDisplayed().assertHasClickAction()
         val drawerRoll=roll.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         assertTrue("drawer should not cover/replace the editor",drawerRoll.width < originalBounds.width)
-        // Existing controls are contextual; opening/closing must not mutate notes or instrument.
+        // The compact panel must leave most of the roll visible even at 1.5x
+        // font scale, while retaining full scrollable 48dp interaction targets.
+        val panel=desc("Channel settings panel").assertIsDisplayed()
+        val inspectorBounds=panel.fetchSemanticsNode().boundsInRoot
+        assertTrue("Inspector must not consume excessive workspace: $inspectorBounds / $originalBounds",
+            inspectorBounds.width<=originalBounds.width*.40f && drawerRoll.right<=inspectorBounds.left+1)
+        val required=listOf("Instrument","MIDI channel","Volume","Pan","Sustain Pedal","MIDI input","Grid & snap","Project settings")
+        fun inspectorRow(label:String)=rule.onNode(hasText(label) and hasClickAction() and
+            hasAnyAncestor(hasContentDescription("Channel settings panel")))
+        fun value(label:String)=inspectorRow(label).fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]
+        assertEquals("Acoustic Grand Piano",value("Instrument"))
+        assertEquals("1",value("MIDI channel"))
+        assertEquals("100",value("Volume"))
+        assertEquals("64",value("Pan"))
+        rule.onNodeWithText("SoundFont",substring=true).assertDoesNotExist()
+        rule.onNodeWithText("Choose SF2",substring=true).assertDoesNotExist()
+        rule.onNodeWithText("CC7 ·",substring=true).assertDoesNotExist()
+        rule.onNodeWithText("CC10 ·",substring=true).assertDoesNotExist()
+        for(label in required){
+            val target=inspectorRow(label).performScrollTo().assertIsDisplayed().assertIsEnabled()
+            val hit=target.fetchSemanticsNode().boundsInRoot
+            assertTrue("Inspector action must retain a 48dp touch target after scrolling: $label $hit",
+                hit.height>=48f*pxPerDp-1f && hit.width>=48f*pxPerDp-1f)
+            assertTrue("Inspector action must stay in the panel: $label $hit",hit.left>=inspectorBounds.left-1f&&hit.right<=inspectorBounds.right+1f)
+        }
+        // Existing controls are contextual; opening/closing and scrolling must
+        // not mutate notes or instrument. Return to the instrument visually first.
         assertEquals(original,changed.get())
-        rule.onNodeWithText("Instrument").assertIsDisplayed()
-        rule.onNodeWithText("Volume").performScrollTo().performClick()
+        inspectorRow("Instrument").performScrollTo().assertIsDisplayed()
+        visualEvidence("compact-inspector-large-text")
+        inspectorRow("Volume").performScrollTo().performClick()
         val volumeField=rule.onNode(hasSetTextAction() and hasText("Value (0–127)"))
         val slider=rule.onNode(SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.ProgressBarRangeInfo) and hasAnyAncestor(isDialog()))
         slider.performScrollTo().assertIsDisplayed()
