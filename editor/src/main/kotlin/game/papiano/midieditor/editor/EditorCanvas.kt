@@ -247,7 +247,7 @@ internal fun PianoRollCanvas(
     val bodyPaint=remember{Paint()}
     // The reusable grid/body paint must retain Android's hairline stroke. Mutating
     // its width for note selection changes every subsequent pitch and beat line.
-    val selectedOutlinePaint=remember{Paint().apply{color=android.graphics.Color.WHITE;style=Paint.Style.STROKE;strokeWidth=1.5f}}
+    val selectedOutlinePaint=remember{Paint().apply{this.color=android.graphics.Color.WHITE;this.style=Paint.Style.STROKE;this.strokeWidth=1.5f}}
     val budget=remember{mutableIntStateOf(480)}
     val ghostBudget=remember{derivedStateOf{(budget.intValue/3).coerceAtLeast(80)}}
     val ghostBudgetState=remember{mutableIntStateOf(160)}

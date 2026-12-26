@@ -1,4 +1,4 @@
-# Verify inherited clip hit targets and independent selection ink [minidaw-ci].
+# Verify explicit Android Paint receiver and the full physical gesture gate [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:
