@@ -3,6 +3,7 @@ package game.papiano.midieditor
 import android.content.pm.ActivityInfo
 import android.os.Build
 import android.view.WindowManager
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
@@ -70,7 +71,20 @@ class ProjectFlowTest {
         }
     }
 
+    /** Semantics still existed when the foreground was black on black. Sample only
+     * the actual Text node, not its clickable parent with a bright icon/date. */
+    private fun assertReadableTitle(text:String){
+        val pixels=compose.onNodeWithText(text,useUnmergedTree=true).assertIsDisplayed().captureToImage().toPixelMap()
+        var bright=0
+        for(y in 0 until pixels.height)for(x in 0 until pixels.width){
+            val c=pixels[x,y]
+            if(c.red>.68f&&c.green>.68f&&c.blue>.68f)bright++
+        }
+        assertTrue("No visible ink for '$text' ($bright pixels)",bright>=8)
+    }
+
     @Test fun createReopenRenameDeleteFromHome() {
+        assertReadableTitle("Projects")
         val first = "Smoke ${System.currentTimeMillis()}"
         val renamed = "$first renamed"
         compose.onNodeWithContentDescription("New project").performClick()
@@ -97,6 +111,7 @@ class ProjectFlowTest {
         awaitWorkspace()
         compose.onNodeWithContentDescription("Back to projects").performClick()
         awaitHome()
+        assertReadableTitle(first)
         compose.onNodeWithText(first).performClick()
         awaitWorkspace()
         // A genuinely empty clip must still exist after close/reopen. Select its body,

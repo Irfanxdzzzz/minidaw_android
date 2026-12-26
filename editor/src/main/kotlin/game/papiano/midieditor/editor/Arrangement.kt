@@ -98,7 +98,7 @@ internal class TrackProjection(model:MidiProject,trackId:Long) {
         val band=(high-low+1).coerceAtLeast(12)
         (low-(band-(high-low+1))/2) to band
     }
-    fun allIds():Set<Long> = notes.mapTo(linkedSetOf()){it.onEventId}
+    fun allIds():Set<Long> = blocks.flatMapTo(linkedSetOf()){it.noteIds}
     private fun firstAtOrAfter(tick:Long):Int {
         var low=0;var high=blocks.size
         while(low<high){val mid=(low+high) ushr 1;if(blocks[mid].end<=tick)low=mid+1 else high=mid}
@@ -238,6 +238,19 @@ internal fun buildMeters(model:MidiProject):List<Meter> {
     }
     return meters
 }
+/** Inclusive display of occupied bars and beats; clip end itself is exclusive. */
+internal fun clipMusicalRange(meters:List<Meter>,start:Long,end:Long):String {
+    if(meters.isEmpty())return "$start–$end ticks"
+    fun position(tick:Long):Pair<Long,Long>{
+        val i=meters.binarySearchBy(tick){it.start}
+        val m=meters[if(i>=0)i else (-i-2).coerceAtLeast(0)]
+        val beat=m.beatAtTick(tick)
+        return m.firstBar+beat/m.beatsPerBar to beat%m.beatsPerBar+1
+    }
+    val (a,b)=position(start);val (c,d)=position(maxOf(start,end-1L))
+    return if(a==c&&b==d)"Bar $a · Beat $b" else "Bars $a:$b–$c:$d"
+}
+
 /** A bounded fallback for a first gesture when a large meter projection is not ready.
  * The raw signature list is sorted and warmed by the host; inspect the last valid signature
  * at the current tick without rebuilding the meter/bar-label map on the UI thread. */
@@ -660,7 +673,7 @@ internal fun ArrangementScreen(
                                             val generation=++ticket[0]
                                             selectScope.launch {
                                                 val ids=withContext(Dispatchers.Default){projection.row(track.id).allIds()}
-                                                if(input.projection===projection && ticket[0]==generation) {
+                                                if(!isLocked&&input.projection===projection && ticket[0]==generation) {
                                                     fixedFrame=null;choose(track.id);select(ids)
                                                     val y=(rulerPx+index*rowPx-scrollPx()+rowPx*.5f)/fullHeight
                                                     context(ArrangementContext(track.id,viewport.value.left,ids,railAnchor.coerceIn(0f,1f),y.coerceIn(0f,1f)))

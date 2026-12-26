@@ -237,7 +237,20 @@ data class MidiProject(
     fun playbackView(): MidiProject = if (clipLayout.isEmpty()) this else audible
     val playbackDurationTicks: Long get() = playbackView().durationTicks
     fun sourceTickForTimeline(trackId: Long, tick: Long): Long = arrangement.toSource(trackId,tick)
-    internal fun visibleParts(n:MidiNote):List<MidiNote> = arrangement.visibleParts(n)
+    /** Audible timeline slices. These retain raw event IDs for selection; not new mutable events. */
+    fun visibleParts(n:MidiNote):List<MidiNote> = arrangement.visibleParts(n)
+    /** Whole-source destructive edits from arrangement must never remove a hidden slice. */
+    fun requireWholeTimelineNotes(ids:Set<Long>) {
+        for(id in ids) wholeTimelineClip(requireNotNull(noteIndex.byId(id)){"Note no longer exists"})
+    }
+    /** Return the one visible clip containing both untrimmed source endpoints, or null for an
+     * unarranged track. Materialized splits may be edited only with explicit source intent. */
+    internal fun wholeTimelineClip(note:MidiNote):MidiClip? {
+        if(note.trackId !in authoredRows)return null
+        val clip=arrangement.wholeClip(note)
+        require(clip!=null){"This note is hidden, trimmed or crosses clips. Inspect the source note before changing it."}
+        return clip
+    }
     fun timelineTickForSource(trackId: Long, tick: Long): Long = arrangement.toTimeline(trackId,tick)
     private val tracksById by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { tracks.associateBy { it.id } }
     internal fun eventById(trackId: Long, eventId: Long): MidiEvent? = tracksById[trackId]?.eventById(eventId)
@@ -393,7 +406,11 @@ data class MidiProject(
      */
     fun seekMessages(tick: Long): List<MidiMessage.Channel> {
         require(tick >= 0)
-        data class Voice(val onset: MidiMessage.Channel, var held: Boolean = true)
+        data class Voice(val onset: MidiMessage.Channel, val patch:Int, var held: Boolean = true)
+        // A bank select is pending until a Program Change. Existing voices keep the
+        // preset with which they started even when later keys change instrument.
+        val pendingBank=IntArray(16)
+        val sounding=IntArray(16) // packed (latched bank << 7) | program
         val active = Array(16) { mutableListOf<Voice>() }
         val pedal = IntArray(16)
         val setup = mutableListOf<MidiMessage.Channel>()
@@ -402,7 +419,7 @@ data class MidiProject(
             val m = e.event.message as? MidiMessage.Channel ?: continue
             val voices = active[m.channel]
             if (m.isNoteOn) {
-                voices.add(Voice(m))
+                voices.add(Voice(m,sounding[m.channel]))
             } else if (m.isNoteOff) {
                 val i = voices.indexOfFirst { it.held && it.onset.data1 == m.data1 }
                 if (i >= 0) {
@@ -410,8 +427,11 @@ data class MidiProject(
                 }
             } else {
                 setup.add(m)
+                if(m.command==0xc0)sounding[m.channel]=(pendingBank[m.channel] shl 7) or m.data1
                 if (m.command == 0xb0) {
                     when (m.data1) {
+                        0 -> pendingBank[m.channel]=(m.data2 shl 7) or (pendingBank[m.channel] and 127)
+                        32 -> pendingBank[m.channel]=(pendingBank[m.channel] and (127 shl 7)) or m.data2
                         64 -> {
                             pedal[m.channel] = m.data2
                             if (m.data2 < 64) voices.removeAll { !it.held }
@@ -427,12 +447,29 @@ data class MidiProject(
         }
         val restored = compactChannelSetup(setup).toMutableList()
         for ((channel, voices) in active.withIndex()) {
-            // Released pedal voices before held keys reduces interference for repeated pitches.
-            for (v in voices.filterNot { it.held }) {
-                restored.add(v.onset)
-                restored.add(MidiMessage.Channel(0x80 or channel, v.onset.data1, 0))
+            if(voices.isEmpty())continue
+            var bank=pendingBank[channel]
+            var patch=sounding[channel]
+            fun bankTo(value:Int){
+                if((bank ushr 7)!=(value ushr 7))restored.add(MidiMessage.Channel(0xb0 or channel,0,value ushr 7))
+                if((bank and 127)!=(value and 127))restored.add(MidiMessage.Channel(0xb0 or channel,32,value and 127))
+                bank=value
             }
-            voices.filter { it.held }.forEach { restored.add(it.onset) }
+            fun patchTo(value:Int){
+                if(patch==value)return
+                bankTo(value ushr 7)
+                restored.add(MidiMessage.Channel(0xc0 or channel,value and 127))
+                patch=value
+            }
+            // Pedal-held releases first, before retriggering still-held keys of the same pitch.
+            for(v in voices)if(!v.held){
+                patchTo(v.patch)
+                restored.add(v.onset)
+                restored.add(MidiMessage.Channel(0x80 or channel,v.onset.data1,0))
+            }
+            for(v in voices)if(v.held){patchTo(v.patch);restored.add(v.onset)}
+            patchTo(sounding[channel])
+            bankTo(pendingBank[channel])
         }
         return restored
     }

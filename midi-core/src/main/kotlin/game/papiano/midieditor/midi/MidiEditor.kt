@@ -102,7 +102,12 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         // Use the exact rational beat, rounding its absolute boundary only once.
         val beatIndex=((elapsed+1)*denominator-1)/quarter4
         val start=origin+if(step>0)elapsed/step*step else beatIndex*quarter4/denominator
-        val end=start+(quarter4*(meter?.numerator?:4))/denominator
+        val phase=start-origin
+        val atBeat=((phase+1)*denominator-1)/quarter4
+        // Preserve the phase of an exact rational beat boundary (e.g. 481 PPQ, 7/8).
+        // An off-beat manual subdivision keeps its tick offset from that boundary.
+        val beats=(meter?.numerator?:4).toLong()
+        val end=start+((atBeat+beats)*quarter4/denominator-atBeat*quarter4/denominator)
         val row=project.clipsForTrack(trackId)
         require(row.none{start in it.startTick until it.endTick}){"A clip already occupies this grid line"}
         val limit=row.filter{it.startTick>start}.minOfOrNull{it.startTick}?:0x0fffffffL
@@ -448,18 +453,27 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
     }
 
     /** Quantize selected note onsets only; durations, channels, release encoding and CC stay intact. */
-    fun snapFrame(selectedIds: Set<Long>, grid: Long): List<MidiNote> {
+    fun snapFrame(selectedIds: Set<Long>, grid: Long, timeline:Boolean=false): List<MidiNote> {
         require(grid > 0) { "Enable a positive snap grid" }
         val notes = selectedNotes(selectedIds)
         editNotesInternal(notes, verifyPairs = true) { old ->
-            val start = MidiFrame.snapTick(old.startTick, grid)
-            old.copy(startTick = start, endTick = checkedAdd(start, old.endTick - old.startTick))
+            val c=if(timeline)project.wholeTimelineClip(old)else null
+            val time=MidiFrame.snapTick(c?.timelineAt(old.startTick)?:old.startTick,grid)
+            val duration=old.endTick-old.startTick
+            if(c!=null)require(time>=c.startTick && time<c.endTick && duration<=c.endTick-time){
+                "Snapping would cross this clip boundary"
+            }
+            val start=c?.sourceAt(time)?:time
+            old.copy(startTick=start,endTick=checkedAdd(start,duration))
         }
         return selectedNotes(selectedIds)
     }
 
     /** Delete complete note pairs in one transaction, including genuine cross-track endpoints. */
-    fun deleteFrame(selectedIds: Set<Long>) = deleteNotes(selectedNotes(selectedIds))
+    fun deleteFrame(selectedIds: Set<Long>,timeline:Boolean=false) {
+        if(timeline)project.requireWholeTimelineNotes(selectedIds)
+        deleteNotes(selectedNotes(selectedIds))
+    }
 
     private fun verifyNotePairs(candidate: MidiProject, expected: List<MidiNote>) {
         val actual = candidate.notes().associateBy { it.onEventId }

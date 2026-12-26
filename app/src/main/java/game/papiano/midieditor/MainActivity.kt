@@ -82,7 +82,11 @@ class MainActivity : ComponentActivity() {
         applyBars(false)
         setContent {
             MaterialTheme(colorScheme = AppColors) {
-                MiniDawApp(model, ::presentEditor)
+                // The fullscreen root paints its own background, so it must also provide the
+                // matching foreground for project titles and other unstyled Material text.
+                CompositionLocalProvider(LocalContentColor provides AppColors.onBackground) {
+                    MiniDawApp(model, ::presentEditor)
+                }
             }
         }
     }

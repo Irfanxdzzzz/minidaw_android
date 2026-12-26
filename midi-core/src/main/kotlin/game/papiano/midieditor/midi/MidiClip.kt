@@ -73,6 +73,14 @@ internal class ClipArrangement(private val project:MidiProject) {
     }
 
     private val sourceRows by lazy { explicit.mapValues{(_,row)->row.filter{it.sourceEnd>it.sourceStart}.sortedBy{it.sourceStart}} }
+    fun wholeClip(n:MidiNote):MidiClip? {
+        val row=sourceRows[n.trackId]?:return null
+        var lo=0;var hi=row.size
+        while(lo<hi){val m=(lo+hi) ushr 1;if(row[m].sourceEnd<=n.startTick)lo=m+1 else hi=m}
+        val c=row.getOrNull(lo)?:return null
+        val a=maxOf(c.sourceStart,c.sourceAt(c.startTick));val b=minOf(c.sourceEnd,c.sourceAt(c.endTick))
+        return c.takeIf{n.startTick>=a && n.startTick<b && n.endTick<=b}
+    }
     /** One timing oracle for both SMF rendering and arrangement copy. The raw note IDs are
      * retained as provenance for every visible slice, including cross-row release encoding. */
     fun visibleParts(n:MidiNote):List<MidiNote>{

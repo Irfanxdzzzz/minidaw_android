@@ -28,6 +28,9 @@ internal data class RollGeometry(
 }
 internal fun snapTo(tick: Long, grid: Long): Long =
     if (grid <= 0L) tick.coerceAtLeast(0L) else ((tick.coerceAtLeast(0L).toDouble()/grid).roundToLong()*grid)
+/** Translate the project grid into the hidden clip source domain, not the other way around. */
+internal fun projectGridSource(source:Long,step:Long,offset:Long):Long =
+    if(step<=0)source else (snapTo((source+offset).coerceAtLeast(0),step)-offset).coerceAtLeast(0)
 private val keyNames=Array(128){key->arrayOf("C","C♯","D","D♯","E","F","F♯","G","G♯","A","A♯","B")[key%12]+(key/12-1)}
 internal fun midiKeyName(key:Int)=keyNames[key.coerceIn(0,127)]
 internal fun isBlack(key:Int)=when(key.mod(12)){1,3,6,8,10->true;else->false}

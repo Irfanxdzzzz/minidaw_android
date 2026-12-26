@@ -27,9 +27,9 @@ internal class PlaybackSchedule(val project:MidiProject) {
         add(Meter(0,4,4))
         for(e in project.timeSignatureEvents()){
             val denominator=e.denominator?:continue
-            if(denominator !in 1L..32L || e.numerator<=0)continue
+            if(denominator<=0L || e.numerator<=0)continue
             if(last().tick==e.tick)removeAt(lastIndex)
-            add(Meter(e.tick,e.numerator,denominator))
+            add(Meter(e.tick,e.numerator,denominator.coerceAtMost(project.ppq*4L)))
         }
     }
     fun firstAtOrAfter(tick:Long):Int {
@@ -41,10 +41,15 @@ internal class PlaybackSchedule(val project:MidiProject) {
         var low=0;var high=meters.lastIndex
         while(low<high){val mid=(low+high+1) ushr 1;if(meters[mid].tick<=fromTick)low=mid else high=mid-1}
         val meter=meters[low]
-        val length=(project.ppq.toLong()*4/meter.denominator).coerceAtLeast(1L)
+        val q=project.ppq*4L;val d=meter.denominator
         val delta=fromTick-meter.tick
-        val beat=delta/length+(if(delta%length==0L)0 else 1)
-        val result=if(beat>(Long.MAX_VALUE-meter.tick)/length)Long.MAX_VALUE else meter.tick+beat*length
+        // Next absolute beat = ceil(delta*d/q). Use quotient/remainder so
+        // odd PPQ never accumulates roundoff and large seek positions cannot overflow.
+        val beat=(delta/q)*d+((delta%q)*d+q-1)/q
+        val whole=beat/d
+        val rest=(beat%d)*q/d
+        val max=Long.MAX_VALUE-meter.tick
+        val result=if(rest>max || whole>(max-rest)/q)Long.MAX_VALUE else meter.tick+whole*q+rest
         if(low<meters.lastIndex && meters[low+1].tick<=result)return meters[low+1].tick to true
         return result to (beat%meter.numerator.toLong()==0L)
     }

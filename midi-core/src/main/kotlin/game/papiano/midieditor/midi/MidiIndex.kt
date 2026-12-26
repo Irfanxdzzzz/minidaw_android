@@ -314,7 +314,20 @@ class MidiControlIndex internal constructor(timeline: List<TrackEvent>) {
         return cc.message.data2
     }
 
-    /** Channel-wide effective state. Reset All Controllers semantics match the original model. */
+    /** Actual sounding 14-bit bank, not CC0/CC32 values pending for the next Program Change.
+     * Source order is decisive where a bank select follows a program at the same tick. */
+    fun soundingBankAt(channel:Int,tick:Long):Int {
+        require(channel in 0..15 && tick>=0L)
+        val program=latest(programs[channel],tick)?:return 0
+        fun before(cc:Int):Int {
+            val events=list(channel,cc)
+            var lo=0;var hi=events.size
+            while(lo<hi){val m=(lo+hi) ushr 1;if(events[m].order<program.order)lo=m+1 else hi=m}
+            return events.getOrNull(lo-1)?.message?.data2?:0
+        }
+        return (before(0) shl 7) or before(32)
+    }
+    /** Channel-wide controller state, including current pending bank-select values. */
     fun stateAt(channel: Int, tick: Long): ChannelState {
         require(channel in 0..15 && tick >= 0)
         val reset = latest(list(channel, 121), tick)

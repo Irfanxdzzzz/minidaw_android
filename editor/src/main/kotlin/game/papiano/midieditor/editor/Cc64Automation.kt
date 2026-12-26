@@ -94,10 +94,10 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
             }
         }
     }
-    fun snap(t:Long)=snapTo(t,grid).let{v->timeBounds?.let{v.coerceIn(it.first,it.last-1)}?:v}
+    fun snap(t:Long)=projectGridSource(t,grid,timelineOffset).let{v->timeBounds?.let{v.coerceIn(it.first,it.last-1)}?:v}
     Box(modifier.background(SurfaceDark).semantics{
         contentDescription="Sustain Pedal CC64 automation. Tap to add or select a point. Drag a point in time and value. Two fingers zoom; use Editing tools for exact values."
-    }.pointerInput(channel,ppq,grid,gutter,ruler,inset,timeBounds){
+    }.pointerInput(channel,ppq,grid,gutter,ruler,inset,timeBounds,timelineOffset){
         awaitEachGesture{
             val down=awaitFirstDown();val origin=down.position
             val initial=viewport.value

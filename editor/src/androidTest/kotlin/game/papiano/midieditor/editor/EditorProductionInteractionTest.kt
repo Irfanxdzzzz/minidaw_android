@@ -196,6 +196,10 @@ class EditorProductionInteractionTest {
         val expanded = desc("Velocity lane.").fetchSemanticsNode().boundsInRoot.height
         val measuredStage=rule.onNodeWithTag("evidence-stage").fetchSemanticsNode().boundsInRoot.height
         visualEvidence("velocity-expanded")
+        val tab=desc("Swipe up to restore transport").assertHasClickAction().captureToImage().toPixelMap()
+        val cx=tab.width/2
+        assertTrue("Collapsed restore grip has visible center ink",tab[cx,tab.height/2].red>.45f)
+        assertTrue("Large text must not bleed into the bottom of the strip",(0 until tab.width).none{x->tab[x,tab.height-1].red>.45f})
         val usable=expanded+roll.fetchSemanticsNode().boundsInRoot.height
         val diagnostic="expanded px=$expanded; measured stage px=$measuredStage; configured 350dp px=${350f*pxPerDp}; roll+velocity px=$usable; usableRatio=${expanded/usable}; density=$pxPerDp"
         android.util.Log.i("MiniDawFrame", "velocity-large-text $diagnostic")
@@ -991,7 +995,7 @@ class EditorProductionInteractionTest {
         timeline.assertIsDisplayed();roll.assertDoesNotExist()
         timeline.performTouchInput{doubleClick(Offset(width*.5625f,35f*pxPerDp))}
         awaitDesc("Piano roll.")
-        assertEquals("Clip source ticks 7680 to 9600",
+        assertEquals("Project ticks 7680 to 9600, end exclusive",
             roll.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription])
         assertTrue(changed.get().notes().isEmpty())
         desc("Project menu").performClick()
@@ -1042,7 +1046,7 @@ class EditorProductionInteractionTest {
         desc("Edit").performClick()
         awaitDesc("Piano roll.")
         val c=original.clipsForTrack(id).last()
-        assertEquals("Clip source ticks ${c.sourceAt(c.startTick)} to ${c.sourceAt(c.endTick)}",
+        assertEquals("Project ticks ${c.startTick} to ${c.endTick}, end exclusive",
             roll.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription])
         desc("Back to arrangement").performClick()
         timeline.performTouchInput { doubleClick(Offset(width*.52f,35f*pxPerDp)) }
@@ -1144,6 +1148,123 @@ class EditorProductionInteractionTest {
             if(m?.command==0xb0 && m.channel==0 && m.data1==64)it.event.tick to m.data2 else null
         }
         assertTrue("Valid global tick must translate to pedal source only once: $values",2400L to 127 in values)
+    }
+
+    private fun menuTool(label:String){
+        desc("Editing tools").performClick()
+        rule.onNode(hasText(label) and hasAnyAncestor(isDialog())).performScrollTo().performClick()
+    }
+    private fun awaitFirstRow(label:String){
+        rule.waitUntil(10_000){rule.onAllNodesWithText(label,substring=true).fetchSemanticsNodes().isNotEmpty()}
+    }
+    private fun exactField(label:String)=rule.onNode(hasSetTextAction() and hasText(label))
+    private fun openTimelineClip(tick:Long,row:Int=1,title:String="Piano"){
+        val timeline=desc("MIDI arrangement.")
+        val y=desc("Track $row: $title").fetchSemanticsNode().boundsInRoot.center.y-timeline.fetchSemanticsNode().boundsInRoot.top
+        timeline.performTouchInput{doubleClick(Offset(width*tick/15360f,y))}
+        awaitDesc("Piano roll.")
+    }
+    @Test fun arrangementAccessibleSelectionAndRollInspectorUseAudibleProjectTime(){
+        val seed=MidiEditor(MidiProject.blank("Projected editing"))
+        val id=seed.project.tracks.first().id;val clip=seed.createClip(id,0,1920)
+        seed.insertNote(id,0,60,91,128,90);seed.insertNote(id,0,65,1200,1290,80)
+        seed.splitClip(id,clip,960)
+        seed.deleteClip(id,seed.project.clipsForTrack(id).last().id)
+        seed.moveClip(id,clip,37)
+        enter(initialFixture=seed.project)
+        menuTool("Select notes")
+        awaitFirstRow("C4 • tick 128")
+        rule.onNodeWithText("C4 • tick 128",substring=true).performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("F4 •",substring=true).assertDoesNotExist()
+        desc("Select all").performClick()
+        rule.onNodeWithText("Select 1").performClick()
+        menuTool("Snap selection")
+        rule.waitUntil(10_000){changed.get().notes().first().startTick==83L}
+        val out=MidiCodec.read(MidiCodec.write(changed.get())).notes().single()
+        assertEquals(120L,out.startTick);assertEquals(157L,out.endTick)
+        assertEquals("Hidden sources must survive projected selection",1200L,changed.get().notes().last().startTick)
+        // Screen reader's track-row shortcut must agree with the dialog, including tombstones.
+        val a=desc("Track 1: Piano").fetchSemanticsNode().config[SemanticsActions.CustomActions]
+            .single{it.label=="Select all track notes"}
+        rule.runOnIdle{assertTrue(a.action())}
+        awaitDesc("Copy")
+        desc("Editing tools").performClick()
+        rule.onNode(hasText("Copy 1 notes") and hasAnyAncestor(isDialog())).performScrollTo().performClick()
+        rule.waitUntil(10_000){rule.onAllNodesWithText("1 notes copied.",substring=true).fetchSemanticsNodes().isNotEmpty()}
+        openTimelineClip(480)
+        menuTool("Edit notes")
+        awaitFirstRow("C4 • tick 120")
+        rule.onNodeWithText("C4 • tick 120",substring=true).performScrollTo().performClick()
+        exactField("Start tick").assertTextContains("120")
+        exactField("End tick").assertTextContains("157")
+        exactField("End tick").performScrollTo().performTextClearance();exactField("End tick").performTextInput("180")
+        rule.onNodeWithText("Save note").performClick()
+        rule.waitUntil(10_000){changed.get().notes().first().endTick==143L}
+        assertEquals(180L,MidiCodec.read(MidiCodec.write(changed.get())).notes().single().endTick)
+        val r=roll.fetchSemanticsNode().boundsInRoot
+        val gutter=desc("Swipe up to show velocity lane").fetchSemanticsNode().boundsInRoot.right-r.left
+        // Visible clip is project 37..997. Touch on project tick 311 must snap to
+        // 360, not the nearest source grid (277). The old test never exercised a real tap.
+        roll.performTouchInput{click(Offset(gutter+(width-gutter)*(311f-37f)/960f,height*.36f))}
+        rule.waitUntil(10_000){changed.get().notes().size==3}
+        val starts=MidiCodec.read(MidiCodec.write(changed.get())).notes().map{it.startTick}
+        assertEquals(listOf(120L,360L),starts)
+    }
+
+    @Test fun explicitWholeNoteEditChangesPitchAcrossSplitWithoutAlteringHiddenTiming(){
+        val seed=MidiEditor(MidiProject.blank("Shared note"))
+        val id=seed.project.tracks.first().id;val clip=seed.createClip(id,0,1920)
+        seed.insertNote(id,0,60,240,1200,84)
+        seed.splitClip(id,clip,960);val rhs=seed.project.clipsForTrack(id).last()
+        seed.moveClip(id,rhs.id,1920)
+        enter(initialFixture=seed.project)
+        openTimelineClip(2100)
+        menuTool("Edit notes")
+        awaitFirstRow("C4 • tick 1920")
+        rule.onNodeWithText("C4 • tick 1920",substring=true).performScrollTo().performClick()
+        rule.onNodeWithText("Save note").assertIsNotEnabled()
+        desc("Delete note").assertDoesNotExist()
+        desc("Edit whole note").performScrollTo().performClick()
+        exactField("Start tick").assertDoesNotExist()
+        exactField("MIDI key").performScrollTo().performTextClearance();exactField("MIDI key").performTextInput("62")
+        rule.onNodeWithText("Save whole note").performClick()
+        rule.waitUntil(10_000){changed.get().notes().single().key==62}
+        val raw=changed.get().notes().single()
+        assertEquals(240L to 1200L,raw.startTick to raw.endTick)
+        val parts=MidiCodec.read(MidiCodec.write(changed.get())).notes()
+        assertEquals(listOf(240L to 960L,1920L to 2160L),parts.map{it.startTick to it.endTick})
+        assertTrue(parts.all{it.key==62&&it.velocity==84})
+    }
+
+    @Test fun inlinePedalShowsMovedTakeAndNeverEditsItsSyntheticPlaybackEvents(){
+        val seed=MidiEditor(MidiProject.blank("Pedal playback preview"));val id=seed.project.tracks.first().id
+        seed.createClip(id,0,3840);seed.insertNote(id,0,60,600,840,77)
+        val take=checkNotNull(seed.commitChannelTake(0,0,960,
+            listOf(game.papiano.midieditor.midi.NewMidiNote(id,0,62,400,620,80)),
+            listOf(game.papiano.midieditor.midi.RecordedControl(id,0,240,64,110),game.papiano.midieditor.midi.RecordedControl(id,0,720,64,0))))
+        seed.moveClip(take,seed.project.clipsForTrack(take).single().id,1920)
+        val initial=seed.project;enter(initialFixture=initial)
+        openTimelineClip(1000);menuTool("Sustain")
+        val lane=desc("Sustain track.")
+        awaitDesc("Sustain track.")
+        fun pixel(t:Long):Color{
+            val bounds=lane.fetchSemanticsNode().boundsInRoot
+            val gutter=desc("Sustain options").fetchSemanticsNode().boundsInRoot.right-bounds.left
+            val p=lane.captureToImage().toPixelMap()
+            val x=(gutter+(bounds.width-gutter)*t/3840f).toInt().coerceIn(0,p.width-1)
+            return p[x,p.height/2]
+        }
+        rule.waitUntil(10_000){isNote(pixel(2400))}
+        assertFalse("Raw take was moved and its old position must be blank",isNote(pixel(480)))
+        lane.performTouchInput{click(Offset(width*.65f,height*.5f))}
+        rule.onNodeWithText("Sustain · playback view").assertIsDisplayed()
+        assertSame(initial,changed.get())
+        rule.onNodeWithText("Edit channel pedal").performScrollTo().performClick()
+        awaitDesc("MIDI arrangement.")
+        rule.waitUntil(10_000){changed.get().sustainTrackForChannel(0)!=null}
+        val wire=MidiCodec.read(MidiCodec.write(changed.get()))
+        assertEquals(0,wire.controlIndex.valueAt(0,64,480))
+        assertEquals(110,wire.controlIndex.valueAt(0,64,2400))
     }
 
 }

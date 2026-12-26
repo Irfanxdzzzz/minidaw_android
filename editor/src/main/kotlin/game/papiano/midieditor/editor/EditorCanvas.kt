@@ -3,6 +3,8 @@ package game.papiano.midieditor.editor
 import android.graphics.Paint
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
@@ -237,8 +239,10 @@ internal fun PianoRollCanvas(
     LaunchedEffect(selected){if(marked.value?.ids!=selected)marked.value=null}
     Box(modifier.background(SurfaceDark).onSizeChanged{budget.intValue=limitPreview((it.width-gutter).coerceAtLeast(1f),(it.height-ruler).coerceAtLeast(1f))}.semantics{
         contentDescription="Piano roll. Hold and drag to select an area; Editing tools has accessible controls."
-        if(timeBounds!=null)stateDescription="Clip source ticks ${timeBounds.first} to ${timeBounds.last}"
-    }.pointerInput(index,trackId,grid,gutter,ruler,ppq,duration,timeBounds){
+        if(timeBounds!=null)stateDescription="Project ticks ${timeBounds.first+timelineOffset} to ${timeBounds.last+timelineOffset}, end exclusive"
+    }.pointerInput(index,trackId,grid,gutter,ruler,ppq,duration,timeBounds,timelineOffset){
+        fun onGrid(t:Long,step:Long):Long=projectGridSource(t,step,timelineOffset)
+        fun onClipGrid(t:Long):Long=onGrid(t,grid).let{n->timeBounds?.let{n.coerceIn(it.first,it.last-1)}?:n}
         fun bounded(v:RollViewport):RollViewport{
             val bounds=timeBounds?:return v
             val span=v.span.coerceAtMost((bounds.last-bounds.first).toDouble().coerceAtLeast(1.0))
@@ -286,10 +290,10 @@ internal fun PianoRollCanvas(
                 if(existing==null)marked.value=null
                 when{
                     origin.x in safeLeft..gutter && origin.y>=ruler->audition(base.keyAt(origin.y))
-                    origin.x>=gutter && origin.y<ruler->seek(snapped(base.tickAt(origin.x),grid))
-                    existing!=null->{select(existing.ids);showContext(base,snapped(base.tickAt(origin.x),grid),base.keyAt(origin.y),origin)}
-                    initialNote!=null->{select(setOf(initialNote.onEventId));showContext(base,snapped(base.tickAt(origin.x),grid),initialNote.key,origin)}
-                    inGrid&&!selectMode&&writable->add(base.keyAt(origin.y),snapped(base.tickAt(origin.x),grid))
+                    origin.x>=gutter && origin.y<ruler->seek(onClipGrid(base.tickAt(origin.x)))
+                    existing!=null->{select(existing.ids);showContext(base,onClipGrid(base.tickAt(origin.x)),base.keyAt(origin.y),origin)}
+                    initialNote!=null->{select(setOf(initialNote.onEventId));showContext(base,onClipGrid(base.tickAt(origin.x)),initialNote.key,origin)}
+                    inGrid&&!selectMode&&writable->add(base.keyAt(origin.y),onClipGrid(base.tickAt(origin.x)))
                     else->select(emptySet())
                 }
                 return@awaitEachGesture
@@ -317,7 +321,7 @@ internal fun PianoRollCanvas(
             fun moveTo(p:Offset){
                 val groupNow=group?:return
                 val raw=base.tickAt(p.x)-base.tickAt(origin.x)
-                val delta=if(raw==0L)0L else snapped((groupNow.anchor+raw).coerceAtLeast(0),grid)-groupNow.anchor
+                val delta=if(raw==0L)0L else onGrid((groupNow.anchor+raw).coerceAtLeast(0),grid)-groupNow.anchor
                 val pitch=if(groupNow.resize)0 else (-((p.y-origin.y)/base.row).roundToInt()).coerceIn(-groupNow.minPitch,127-groupNow.maxPitch)
                 val bounds=timeBounds
                 if(bounds!=null&&(groupNow.minTick<bounds.first||groupNow.maxTick>bounds.last))return
@@ -337,7 +341,7 @@ internal fun PianoRollCanvas(
             try{
                 // A first motion beyond touch slop must be reflected immediately, not only at UP.
                 if(moved&&pair==null&&group!=null){begin();moveTo(end)}
-                if(moved&&seeking){begin();draftSeek.value=snapped(base.tickAt(end.x),grid)}
+                if(moved&&seeking){begin();draftSeek.value=onClipGrid(base.tickAt(end.x))}
                 if(moved&&pair==null&&!rectangle&&group==null&&!seeking){
                     val g=metrics()
                     viewport.value=bounded(g.view.transform(g.fx(origin.x),g.fy(origin.y),g.fx(end.x),g.fy(end.y),1.0,1.0,ppq,duration))
@@ -378,7 +382,7 @@ internal fun PianoRollCanvas(
                     when{
                         rectangle->liveFrame.value=Rect(min(origin.x,end.x),min(origin.y,end.y),max(origin.x,end.x),max(origin.y,end.y))
                         group!=null&&moved->{begin();moveTo(end)}
-                        seeking&&moved->{begin();draftSeek.value=snapped(base.tickAt(end.x),grid)}
+                        seeking&&moved->{begin();draftSeek.value=onClipGrid(base.tickAt(end.x))}
                         moved->{
                             val g=metrics()
                             viewport.value=bounded(g.view.transform(g.fx(previous.x),g.fy(previous.y),g.fx(end.x),g.fy(end.y),1.0,1.0,ppq,duration))
@@ -405,14 +409,14 @@ internal fun PianoRollCanvas(
                                 }
                                 if(request==frameGeneration[0]&&currentIndex===index&&currentTrack==trackId){
                                     marked.value=picked.takeIf{it.ids.isNotEmpty()};select(picked.ids)
-                                    showContext(base,snapped(min(a,b),grid),max(k1,k2),r.topLeft)
+                                    showContext(base,onClipGrid(min(a,b)),max(k1,k2),r.topLeft)
                                 }
                             }
                         }
                         held&&inGrid&&!moved&&writable->{
                             if(existingFrame==null)marked.value=null
                             select(existingFrame?.ids?:if(initialNote!=null)setOf(initialNote.onEventId)else emptySet())
-                            showContext(base,snapped(base.tickAt(origin.x),grid),base.keyAt(origin.y),origin)
+                            showContext(base,onClipGrid(base.tickAt(origin.x)),base.keyAt(origin.y),origin)
                         }
                         group!=null&&moved->moveNote.value?.let{d->
                             if(d.dt!=0L||d.dk!=0){
@@ -428,7 +432,7 @@ internal fun PianoRollCanvas(
                                 }
                             }
                         }
-                        seeking->seek(draftSeek.value?:snapped(base.tickAt(end.x),grid))
+                        seeking->seek(draftSeek.value?:onClipGrid(base.tickAt(end.x)))
                     }
                 }
             } finally{liveFrame.value=null;moveNote.value=null;draftSeek.value=null}
@@ -449,14 +453,30 @@ internal fun PianoRollCanvas(
                 native.drawRect(0f,max(y,ruler),gutter,min(bottom-.6f,size.height),bodyPaint)
                 bodyPaint.color=0xFF262626.toInt()
                 native.drawLine(gutter,y,size.width,y,bodyPaint)
-                if(key%12==0 && g.row>=labelSize*.95 && y>=ruler){
-                    labelPaint.color=android.graphics.Color.DKGRAY
-                    native.drawText(midiKeyName(key),safeLeft+4f,y+g.row.toFloat()*.78f,labelPaint)
+            }
+            // Draw octave references after rows: large fonts may span several tiny key
+            // rows. Keep the right side of each key and the bottom velocity grip unobstructed.
+            val pad=with(den){2.dp.toPx()};val xLabel=safeLeft+pad
+            val ascent=labelPaint.ascent();val descent=labelPaint.descent()
+            val limitY=size.height-if(!velocityVisible)with(den){23.dp.toPx()} else 0f
+            var lastBottom=ruler
+            for(key in first downTo last){
+                if(key%12!=0)continue
+                val center=g.y(key)+g.row.toFloat()/2
+                val baseline=center-(ascent+descent)/2
+                val top=baseline+ascent-pad;val bottom=baseline+descent+pad
+                val label=midiKeyName(key);val right=xLabel+labelPaint.measureText(label)+pad
+                if(top<lastBottom||bottom>limitY||right>gutter-pad)continue
+                if(g.row<bottom-top){
+                    bodyPaint.color=0xFFE4E4E4.toInt()
+                    native.drawRoundRect(xLabel-pad,top,right,bottom,pad,pad,bodyPaint)
                 }
+                labelPaint.color=0xFF333333.toInt();native.drawText(label,xLabel,baseline,labelPaint)
+                lastBottom=bottom+pad
             }
             bodyPaint.color=0xFF101010.toInt();native.drawRect(0f,0f,size.width,ruler,bodyPaint)
             val step=adaptiveGridStep(ppq,grid,v.span,g.gridWidth,with(den){11.dp.toPx()})
-            var tick=tickGridStart(v.startTick,step)
+            var tick=tickGridStart((v.startTick+timelineOffset).coerceAtLeast(0),step)-timelineOffset
             while(tick<=v.endTick){
                 val x=g.x(tick)
                 if(x>=gutter&&x<=size.width){
@@ -556,7 +576,7 @@ internal fun PianoRollCanvas(
 @Composable
 internal fun VelocityCanvas(
     modifier:Modifier,index:MidiNoteIndex,trackId:Long,selected:Set<Long>,color:Color,
-    viewport:State<RollViewport>,ppq:Int,playheadProvider:()->Long,interaction:RollInteraction,editable:Boolean,onEdit:(Set<Long>,Int,(Boolean)->Unit)->Unit,onSelect:(Set<Long>)->Unit
+    viewport:State<RollViewport>,ppq:Int,playheadProvider:()->Long,interaction:RollInteraction,editable:Boolean,onEdit:(Set<Long>,Int,(Boolean)->Unit)->Unit,onSelect:(Set<Long>)->Unit,timelineOffset:Long=0L
 ){
     val den=LocalDensity.current
     val safeLeft=WindowInsets.displayCutout.union(WindowInsets.safeGestures).getLeft(den,LocalLayoutDirection.current).toFloat()
@@ -615,7 +635,7 @@ internal fun VelocityCanvas(
             drawRect(Panel,Offset.Zero,Size(gutter,size.height))
             drawLine(Line,Offset(gutter,size.height*.5f),Offset(size.width,size.height*.5f))
             val step=adaptiveGridStep(ppq,ppq.toLong(),v.span,g.gridWidth,with(den){15.dp.toPx()})
-            var tick=tickGridStart(v.startTick,step)
+            var tick=tickGridStart((v.startTick+timelineOffset).coerceAtLeast(0),step)-timelineOffset
             while(tick<=v.endTick){val x=g.x(tick);if(x>=gutter)drawLine(Line,Offset(x,0f),Offset(x,size.height));if(tick>Long.MAX_VALUE-step)break;tick+=step}
             // The resize thumb occupies the middle of the gutter; do not overlap it when
             // the lane is shallow or text is enlarged. Edit notes always has exact values.
@@ -660,7 +680,8 @@ internal fun VelocityCanvas(
 internal fun SustainCanvas(
     modifier:Modifier,index:MidiControlIndex,channel:Int,color:Color,viewport:State<RollViewport>,
     ppq:Int,grid:Long,playheadProvider:()->Long,selected:SustainHold?,editable:Boolean,
-    onAdd:(Long,Long,(Boolean)->Unit)->Unit,onSelect:(SustainHold?)->Unit,onEdit:(SustainHold,Long,Long,(Boolean)->Unit)->Unit
+    onAdd:(Long,Long,(Boolean)->Unit)->Unit,onSelect:(SustainHold?)->Unit,onEdit:(SustainHold,Long,Long,(Boolean)->Unit)->Unit,
+    projectedReadOnly:Boolean=false,onInspect:()->Unit={}
 ){
     val den=LocalDensity.current
     val safeLeft=WindowInsets.displayCutout.union(WindowInsets.safeGestures).getLeft(den,LocalLayoutDirection.current).toFloat()
@@ -678,7 +699,8 @@ internal fun SustainCanvas(
     LaunchedEffect(index,channel){if(prev!==index){val old=pending.value;snapshotFlow{heldSample.value!=null}.first{it}
         if(old===pending.value)pending.value=null;prev=index}}
     val laneLabel=remember(den){Paint(Paint.ANTI_ALIAS_FLAG).apply{textSize=with(den){9.sp.toPx()};this.color=0xFFB0B0B0.toInt()}}
-    Box(modifier.background(SurfaceDark).onSizeChanged{budget.intValue=(it.width/4).coerceIn(32,600)}.semantics{contentDescription="Sustain track. Tap a gap to add a pedal hold. Drag a hold or its ends to move or resize."}
+    Box(modifier.background(SurfaceDark).onSizeChanged{budget.intValue=(it.width/4).coerceIn(32,600)}
+        .then(if(projectedReadOnly)Modifier.clickable(role=Role.Button,onClickLabel="Sustain options",onClick=onInspect)else Modifier).semantics{contentDescription=if(projectedReadOnly)"Sustain track. Playback view. Open Sustain options to edit the channel pedal." else "Sustain track. Tap a gap to add a pedal hold. Drag a hold or its ends to move or resize."}
         .pointerInput(index,channel,grid,gutter,ppq){
             awaitEachGesture{
                 val down=awaitFirstDown(requireUnconsumed=false)

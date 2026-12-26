@@ -84,4 +84,17 @@ class ArrangementRulerTest {
         check(projection.initialMeters()===warmed)
     }
 
+    @Test fun clipCaptionAndGestureSnapShareTheProjectTimeline() {
+        val common=buildMeters(MidiProject.blank("One clip"))
+        check(clipMusicalRange(common,0,7680)=="Bars 1:1–4:4")
+        check(clipMusicalRange(common,480,600)=="Bar 1 · Beat 2")
+        val odd=buildMeters(MidiProject("Odd",481,listOf(MidiTrack(0,"",
+            listOf(MidiEvent(0,0,MidiMessage.Meta(0x58,listOf(7,3,24,8))))))))
+        check(clipMusicalRange(odd,1683,3367)=="Bars 2:1–2:7")
+        check(clipMusicalRange(emptyList(),0,7680)=="0–7680 ticks")
+        check(projectGridSource(91,120,37)==83L) // heard 128 -> project 120
+        check(projectGridSource(191,120,-37)==157L) // heard 154 -> project 120
+        check(projectGridSource(91,0,37)==91L)
+    }
+
 }

@@ -188,40 +188,59 @@ internal fun RecordVelocityDialog(initialFixed:Boolean,initial:Int,onDismiss:()-
 }
 @Composable
 internal fun NotesDialog(notes:List<MidiNote>,initial:MidiNote?,channel:Int,playhead:Long,defaultVelocity:Int,ppq:Int,onDismiss:()->Unit,
-                         onSelect:(MidiNote)->Unit,onSave:(MidiNote?,Int,Long,Long,Int,Int)->Unit,onDelete:(MidiNote)->Unit,onPreview:(Int,Int,Int)->Unit,bounds:LongRange?=null){
+                         onSelect:(MidiNote)->Unit,onSave:(MidiNote?,Int,Long,Long,Int,Int,Boolean)->Unit,onDelete:(MidiNote)->Unit,
+                         onPreview:(Int,Int,Int)->Unit,bounds:LongRange?=null,offset:Long=0L) {
     var chosenId by remember{mutableStateOf(initial?.onEventId)}
     val note=remember(notes,chosenId){chosenId?.let{id->notes.firstOrNull{it.onEventId==id}}}
+    val partial=note!=null&&bounds!=null&&(note.startTick<bounds.first||note.endTick>bounds.last)
+    var whole by remember(chosenId,partial){mutableStateOf(false)}
+    // The normal inspector speaks in project ticks, the same coordinate system as the ruler
+    // and exported MIDI. Source ticks stay internal, especially for clips moved earlier.
+    val timed=bounds?.let{(it.first+offset)..(it.last+offset)}
     var key by remember(note){mutableStateOf((note?.key?:60).toString())}
-    var tick by remember(note){mutableStateOf((note?.startTick?:playhead).toString())}
-    var end by remember(note){mutableStateOf((note?.endTick?:bounds?.let{(playhead+ppq/2).coerceAtMost(it.last)}?:playhead+ppq/2).toString())}
+    var tick by remember(note){mutableStateOf(((note?.startTick?:playhead)+offset).toString())}
+    var end by remember(note){mutableStateOf(((note?.endTick?:bounds?.let{(playhead+ppq/2).coerceAtMost(it.last)}?:playhead+ppq/2)+offset).toString())}
     var vel by remember(note){mutableStateOf((note?.velocity?:defaultVelocity).toString())}
     var ch by remember(note){mutableStateOf(((note?.channel?:channel)+1).toString())}
-    val k=key.toIntOrNull();val start=tick.toLongOrNull();val finish=end.toLongOrNull();val v=vel.toIntOrNull();val c=ch.toIntOrNull()
-    val bounded=bounds==null || (start!=null&&finish!=null&&start>=bounds.first&&finish<=bounds.last&&
-        (note==null||note.startTick>=bounds.first&&note.endTick<=bounds.last))
-    val valid=bounded&&(k!=null && k in 0..127) && (v!=null && v in 1..127) && (c!=null && c in 1..16) && start!=null && finish!=null && start>=0 && (finish>start || note!=null&&finish==start)
-    Modal("Notes • exact values",onDismiss,if(note==null)"Add note" else "Save note",valid,{onSave(note,k!!,start!!,finish!!,v!!,c!!-1);onDismiss()}){
+    val k=key.toIntOrNull();val v=vel.toIntOrNull();val c=ch.toIntOrNull()
+    val start=tick.toLongOrNull();val finish=end.toLongOrNull()
+    val valuesOk=k!=null&&k in 0..127&&v!=null&&v in 1..127
+    val boundOk=timed==null||(start!=null&&finish!=null&&start in timed&&finish in timed)
+    val valid=valuesOk&&if(partial)whole else boundOk&&c!=null&&c in 1..16&&start!=null&&finish!=null&&start>=0&&(finish>start||note!=null&&finish==start)
+    Modal("Notes • exact values",onDismiss,if(note==null)"Add note" else if(whole)"Save whole note" else "Save note",valid,{
+        if(partial&&whole&&note!=null)onSave(note,k!!,note.startTick,note.endTick,v!!,note.channel,true)
+        else onSave(note,k!!,start!!-offset,finish!!-offset,v!!,c!!-1,false)
+        onDismiss()
+    }){
         Row(verticalAlignment=Alignment.CenterVertically){
             Text("${notes.size} notes",fontSize=12.sp,modifier=Modifier.weight(1f),color=TextMuted)
             Control("New note",active=note==null,onClick={chosenId=null})
-            if(note!=null)Control("Delete note",enabled=bounds==null||note.startTick>=bounds.first&&note.endTick<=bounds.last,onClick={onDelete(note);chosenId=null})
+            if(note!=null&&!partial)Control("Delete note",onClick={onDelete(note);chosenId=null})
         }
-        if(!bounded)Text("The note must stay within this clip's source range.",color=MaterialTheme.colorScheme.error,fontSize=12.sp)
+        if(timed!=null)Text("Project ticks ${timed.first}–${timed.last} · end exclusive",color=TextMuted,fontSize=12.sp)
+        if(!partial&&!boundOk)Text("The note must stay within this clip.",color=MaterialTheme.colorScheme.error,fontSize=12.sp)
         if(notes.isNotEmpty())LazyColumn(Modifier.fillMaxWidth().height(95.dp)){
             items(notes,key={it.onEventId}){n->
-                ChoiceRow("${midiKeyName(n.key)} • tick ${n.startTick} • vel ${n.velocity} • ch ${n.channel+1}",chosenId==n.onEventId){chosenId=n.onEventId;onSelect(n)}
+                val visibleStart=maxOf(n.startTick,bounds?.first?:0L)+offset
+                ChoiceRow("${midiKeyName(n.key)} • tick $visibleStart • vel ${n.velocity} • ch ${n.channel+1}",chosenId==n.onEventId){chosenId=n.onEventId;onSelect(n)}
             }
         }
-        Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
-            NumberField(key,{key=it},"MIDI key",Modifier.weight(1f),(k==null || k !in 0..127))
-            NumberField(vel,{vel=it},"Velocity",Modifier.weight(1f),(v==null || v !in 1..127))
-            NumberField(ch,{ch=it},"Channel",Modifier.weight(1f),(c==null || c !in 1..16))
+        if(partial){
+            Text("This note crosses a clip edge. Changing its pitch or velocity affects every part of the original note. Timing and other notes stay unchanged.",color=TextMuted,fontSize=12.sp)
+            if(!whole)Control("Edit whole note",onClick={whole=true})
         }
-        Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
-            NumberField(tick,{tick=it},"Start tick",Modifier.weight(1f),start==null)
-            NumberField(end,{end=it},"End tick",Modifier.weight(1f),finish==null||start==null||(finish<start||note==null&&finish==start))
+        if(!partial||whole){
+            Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                NumberField(key,{key=it},"MIDI key",Modifier.weight(1f),(k==null || k !in 0..127))
+                NumberField(vel,{vel=it},"Velocity",Modifier.weight(1f),(v==null || v !in 1..127))
+                if(!partial)NumberField(ch,{ch=it},"Channel",Modifier.weight(1f),(c==null || c !in 1..16))
+            }
+            if(!partial)Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                NumberField(tick,{tick=it},"Start tick",Modifier.weight(1f),start==null)
+                NumberField(end,{end=it},"End tick",Modifier.weight(1f),finish==null||start==null||(finish<start||note==null&&finish==start))
+            }
         }
-        Control("Audition ${k?.takeIf{it in 0..127}?.let(::midiKeyName)?:""}","Audition note",enabled=(k!=null && k in 0..127) && (v!=null && v in 1..127) && (c!=null && c in 1..16),onClick={onPreview(k!!,v!!,c!!-1)})
+        Control("Audition ${k?.takeIf{it in 0..127}?.let(::midiKeyName)?:""}","Audition note",enabled=valuesOk&&c!=null&&c in 1..16,onClick={onPreview(k!!,v!!,c!!-1)})
     }
 }
 @Composable
@@ -293,8 +312,10 @@ internal fun SeekDialog(initial:Long,onDismiss:()->Unit,onSeek:(Long)->Unit) {
         NumberField(value,{value=it},"Tick",Modifier.fillMaxWidth(),!valid)
     }
 }
+/** One selectable source voice can have several sounding ranges on the arrangement. */
+internal data class NoteChoice(val note:MidiNote,val trackName:String,val parts:List<MidiNote>)
 @Composable
-internal fun SelectNotesDialog(notes:List<MidiNote>,initial:Set<Long>,onDismiss:()->Unit,onApply:(Set<Long>)->Unit) {
+internal fun SelectNotesDialog(notes:List<NoteChoice>,initial:Set<Long>,onDismiss:()->Unit,onApply:(Set<Long>)->Unit) {
     var ids by remember{mutableStateOf(initial,referentialEqualityPolicy())}
     val scope=rememberCoroutineScope();var selecting by remember{mutableStateOf(false)}
     val generation=remember{longArrayOf(0L)}
@@ -303,7 +324,7 @@ internal fun SelectNotesDialog(notes:List<MidiNote>,initial:Set<Long>,onDismiss:
             Control("Select all",enabled=!selecting,onClick={
                 val token=++generation[0];selecting=true
                 scope.launch{
-                    val result=withContext(Dispatchers.Default){notes.mapTo(linkedSetOf()){it.onEventId}}
+                    val result=withContext(Dispatchers.Default){notes.mapTo(linkedSetOf()){it.note.onEventId}}
                     if(token==generation[0]){ids=result;selecting=false}
                 }
             })
@@ -311,11 +332,14 @@ internal fun SelectNotesDialog(notes:List<MidiNote>,initial:Set<Long>,onDismiss:
         }
         if(notes.isEmpty())Text("This track has no notes.")
         else LazyColumn(Modifier.fillMaxWidth().height(140.dp)) {
-            items(notes,key={it.onEventId}){n->
+            items(notes,key={it.note.onEventId}){choice->
+                val n=choice.note
                 val selected=n.onEventId in ids
                 Row(Modifier.fillMaxWidth().heightIn(min=48.dp).clickable(enabled=!selecting,role=Role.Checkbox){ids=if(selected)ids-n.onEventId else ids+n.onEventId},verticalAlignment=Alignment.CenterVertically) {
                     Checkbox(checked=selected,onCheckedChange=null,modifier=Modifier.padding(horizontal=8.dp))
-                    Text("${midiKeyName(n.key)} • tick ${n.startTick} • ch ${n.channel+1}",fontSize=13.sp)
+                    val first=choice.parts.first()
+                    val rest=if(choice.parts.size>1)" · ${choice.parts.size} linked parts" else ""
+                    Text("${midiKeyName(n.key)} • tick ${first.startTick} • ch ${n.channel+1} · ${choice.trackName}$rest",fontSize=13.sp)
                 }
             }
         }
