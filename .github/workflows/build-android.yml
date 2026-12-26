@@ -1,4 +1,4 @@
-# 12:00 performance audit: verify physical controls outside the IME in matched runs [minidaw-ci].
+# 12:00 performance audit: verify picker and arrangement controls outside the IME [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:

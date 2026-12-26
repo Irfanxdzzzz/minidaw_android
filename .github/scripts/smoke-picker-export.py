@@ -16,6 +16,9 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
     assert old_pid.isdecimal(), 'No MiniDAW PID before picker test'
 
     def tree():
+        # uiautomator may return without writing a new hierarchy when it cannot idle.
+        # Remove only this synthetic CI scratch file so a stale tree cannot drive input.
+        command('shell','rm','-f',device_xml)
         command('shell','uiautomator','dump',device_xml,timeout=10)
         return list(ET.fromstring(command('shell','cat',device_xml)).iter('node'))
 
@@ -67,6 +70,54 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
         except (subprocess.CalledProcessError,subprocess.TimeoutExpired,ET.ParseError):
             pass
 
+    def ime_shown(label):
+        raw=command('shell','dumpsys','input_method')
+        (out/f'export-picker-{label}-ime.txt').write_text(raw)
+        flags=set(re.findall(r'\bmInputShown\s*=\s*(true|false)\b',raw))
+        if flags=={'true'}:return True
+        if flags=={'false'}:return False
+        return None
+
+    def await_hidden_ime(label):
+        deadline=time.monotonic()+12
+        hidden=0
+        while time.monotonic()<deadline:
+            hidden=hidden+1 if ime_shown(label) is False else 0
+            if hidden>=2:return
+            time.sleep(.25)
+        raise AssertionError('DocumentsUI IME not verified hidden')
+
+    def verify_destination(name):
+        os_control(lambda n:name_field(n) and n.get('text')==name,'exact export name retained')
+        os_control(lambda n:n.get('text')=='Downloads' and
+                   n.get('resource-id','').endswith(':id/breadcrumb_text'), 'Downloads breadcrumb retained')
+
+    def dismiss_filename_ime(name,label):
+        # #27: landscape Gboard fullscreen extracted editor completely covered Save
+        # although uiautomator exposed its old location. Never tap through the keyboard.
+        # Extract-mode Gboard may obscure *all* DocumentsUI semantics, not just Save.
+        # Do not require the underlying filename or breadcrumb until the IME is hidden.
+        shown=ime_shown(label+'-before-dismiss')
+        capture_state('export-picker-'+label+'-before-ime-dismiss')
+        assert shown is not None,'Current IME visibility unknown; refusing to press Back'
+        # Screenshot/tree capture can take time. Use the actual state immediately before Back.
+        shown=ime_shown(label+'-at-dismiss')
+        assert shown is not None,'Current IME visibility unknown before Back'
+        if shown:
+            command('shell','input','keyevent','4')
+        await_hidden_ime(label+'-after-dismiss')
+        # BACK must dismiss the IME only, not cancel or rename the real document.
+        verify_destination(name)
+        capture_state('export-picker-'+label+'-after-ime-dismiss')
+
+    def foreground_picker(label):
+        activity_dump=command('shell','dumpsys','activity','activities')
+        resumed=[line.strip() for line in activity_dump.splitlines()
+                 if 'topResumedActivity=' in line or 'mResumedActivity:' in line]
+        (out/f'export-picker-{label}-foreground.txt').write_text('\n'.join(resumed)+'\n')
+        assert any('.documentsui/' in line for line in resumed), 'Expected foreground system document picker: '+str(resumed)
+        return resumed
+
     def matching_download_names(stem):
         # Diagnostics only: the test must never accept a renamed .rtx or wrong file.
         # Read names from the disposable emulator, retain only fixture-owned matches.
@@ -114,31 +165,43 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
         click(field)
         command('shell','input','keycombination','KEYCODE_CTRL_LEFT','KEYCODE_A')
         command('shell','input','text',name)
-        os_control(lambda n:name_field(n) and n.get('text')==name,'verified export name')
         save_button=lambda n:(n.get('text','').strip().upper()=='SAVE' or
                               n.get('content-desc','').strip().upper()=='SAVE' or
                               n.get('resource-id','').endswith(':id/button_save'))
-        os_control(save_button,'Save button')
+        dismiss_filename_ime(name,label)
+        os_control(save_button,'unobscured Save button')
+        resumed=foreground_picker(label+'-before-save')
+        assert pid()==old_pid, 'Baseline process unexpectedly changed before Save'
         if kill_process:
             # PID must actually disappear with DocumentsUI still the foreground surface.
             # am kill (not force-stop) keeps the task, ActivityResult and destination permission.
-            assert pid()==old_pid, 'Baseline process unexpectedly changed before intervention'
             evidence('export-picker-before-process-death')
-            activity_dump=command('shell','dumpsys','activity','activities')
-            resumed=[line.strip() for line in activity_dump.splitlines() if 'topResumedActivity=' in line or 'mResumedActivity:' in line]
             (out/'export-picker-foreground.txt').write_text('\n'.join(resumed)+'\n')
-            assert any('.documentsui/' in line for line in resumed), 'Expected foreground system document picker: '+str(resumed)
             command('shell','am','kill','--user','current',package)
             await_pid(lambda p:not p, 'Background app process did not die')
-            os_control(lambda n:name_field(n) and n.get('text')==name,'picker still alive after background process death')
+            verify_destination(name)
+            await_hidden_ime(label+'-after-death')
+            foreground_picker(label+'-after-death')
         capture_state(f'export-picker-{label}-destination')
-        click(os_control(save_button,'Save after intervention'))
+        verify_destination(name)
+        save=os_control(save_button,'fresh Save after intervention')
+        assert ime_shown(label+'-immediately-before-save') is False,'Keyboard returned before Save'
+        if kill_process:
+            assert not pid(),'App process restarted before actual system Save'
+        click(save)
         # Wait for the launcher result surface, then the complete written SMF.
         # A still-visible OS picker or unexpected process replacement is not success.
-        new_pid=await_pid(lambda p:p.isdecimal() and
-                          ((p!=old_pid) if kill_process else (p==old_pid)),
-                          'Result did not launch expected process')
-        node('New project' if kill_process else 'Back to projects')
+        try:
+            new_pid=await_pid(lambda p:p.isdecimal() and
+                              ((p!=old_pid) if kill_process else (p==old_pid)),
+                              'Result did not launch expected process')
+            node('New project' if kill_process else 'Back to projects')
+        except AssertionError:
+            capture_state(f'export-picker-{label}-result-failure')
+            media_metadata(stem,label)
+            (out/f'picker-{label}-filenames.json').write_text(json.dumps({
+                'required': name,'observed':matching_download_names(stem)},indent=2)+'\n')
+            raise
         capture_state(f'export-picker-{label}-returned')
         path=f'/sdcard/Download/{name}'
         end=time.monotonic()+35
