@@ -1,4 +1,4 @@
-# Verify placed route frames, exact clip ownership and real dialog dimensions [minidaw-ci].
+# Verify the native dialog/IME handoff and shared-channel pedal tools touch [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:

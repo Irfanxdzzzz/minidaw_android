@@ -894,7 +894,102 @@ class EditorProductionInteractionTest {
         rule.waitUntil(10_000) { changed.get().tracks.size == 2 }
         assertEquals(2, changed.get().tracks.size)
         assertTrue(changed.get().tracks.all { it.channelNumbers.toList() == listOf(0) })
-        tools("Sustain Pedal")
+        // A committed model is not proof that the previous native Dialog/IME
+        // has finished returning focus to the arrangement. Verify that handoff,
+        // then test ONE genuine Editing tools touch. Never retry the action.
+        val automation=InstrumentationRegistry.getInstrumentation().uiAutomation
+        val started=android.os.SystemClock.elapsedRealtime()
+        var stage="sibling committed"
+        fun mark(value:String){
+            stage=value
+            android.util.Log.i("MiniDawFrame","Shared pedal +${android.os.SystemClock.elapsedRealtime()-started}ms: $stage")
+        }
+        fun shell(command:String)=android.os.ParcelFileDescriptor.AutoCloseInputStream(
+            automation.executeShellCommand(command)).bufferedReader().use{it.readText()}
+        fun imeFlags()=Regex("""\bmInputShown\s*=\s*(true|false)\b""")
+            .findAll(shell("dumpsys input_method")).map{it.groupValues[1]}.toSet()
+        try{
+            mark("wait for selected rendered sibling and previous dialog to close")
+            val sibling=desc("Track 2: Left Hand")
+            val rowState=androidx.compose.ui.semantics.SemanticsProperties.StateDescription
+            rule.waitUntil(10_000){
+                rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
+                    rule.onAllNodesWithContentDescription("Track 2: Left Hand").fetchSemanticsNodes().singleOrNull()
+                        ?.config?.let{it.contains(rowState)&&it[rowState]=="Selected, Channel 1"}==true
+            }
+            sibling.assertIsDisplayed().assertIsSelected()
+            mark("wait for actual activity focus and IME hidden")
+            var readySamples=0
+            rule.waitUntil(10_000){
+                val focusedAndHidden=rule.runOnIdle{
+                    val decor=rule.activity.window.decorView
+                    decor.hasWindowFocus() &&
+                        androidx.core.view.ViewCompat.getRootWindowInsets(decor)
+                            ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime())==false
+                }
+                readySamples=if(focusedAndHidden&&imeFlags()==setOf("false"))readySamples+1 else 0
+                readySamples>=2
+            }
+            val button=desc("Editing tools").assertIsDisplayed().assertIsEnabled()
+            val bounds=button.fetchSemanticsNode().boundsInWindow
+            val shift=rule.runOnIdle{
+                val decor=rule.activity.window.decorView
+                check(decor.hasWindowFocus()){"Activity lost focus before the tools touch"}
+                val screen=IntArray(2);val window=IntArray(2)
+                decor.getLocationOnScreen(screen);decor.getLocationInWindow(window)
+                Offset((screen[0]-window[0]).toFloat(),(screen[1]-window[1]).toFloat())
+            }
+            check(bounds.width>0f&&bounds.height>0f){"Editing tools has empty bounds: $bounds"}
+            val point=bounds.center+shift
+            dialogEvidence("shared-pedal-before-tools-touch")
+            mark("single physical Editing tools tap at $point")
+            val down=android.os.SystemClock.uptimeMillis()
+            fun touch(action:Int,time:Long){
+                val event=android.view.MotionEvent.obtain(down,time,action,point.x,point.y,0)
+                event.source=android.view.InputDevice.SOURCE_TOUCHSCREEN
+                try{assertTrue("Android rejected Editing tools touch action=$action",automation.injectInputEvent(event,true))}
+                finally{event.recycle()}
+            }
+            touch(android.view.MotionEvent.ACTION_DOWN,down)
+            android.os.SystemClock.sleep(70)
+            touch(android.view.MotionEvent.ACTION_UP,android.os.SystemClock.uptimeMillis())
+            mark("wait for Arrangement tools modal")
+            val title=hasText("Arrangement tools") and hasAnyAncestor(isDialog())
+            rule.waitUntil(10_000){rule.onAllNodes(title).fetchSemanticsNodes().size==1}
+            rule.onNode(title).assertIsDisplayed()
+            mark("wait for exact Sustain Pedal option")
+            val item=hasText("Sustain Pedal") and hasAnyAncestor(isDialog())
+            rule.waitUntil(10_000){rule.onAllNodes(item).fetchSemanticsNodes().size==1}
+            val pedal=rule.onNode(item).performScrollTo().assertIsDisplayed().assertIsEnabled()
+            dialogEvidence("shared-pedal-arrangement-tools")
+            mark("select Sustain Pedal")
+            pedal.performClick()
+        }catch(e:Throwable){
+            android.util.Log.e("MiniDawFrame","Shared pedal failure at $stage (+${android.os.SystemClock.elapsedRealtime()-started}ms)",e)
+            runCatching{dialogEvidence("shared-pedal-tools-failure")}
+            runCatching{
+                val windows=rule.runOnIdle{android.view.inspector.WindowInspector.getGlobalWindowViews().map{
+                    "${it.javaClass.simpleName} focused=${it.hasWindowFocus()} shown=${it.isShown} ime="+
+                        androidx.core.view.ViewCompat.getRootWindowInsets(it)?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime())
+                }}
+                android.util.Log.i("MiniDawFrame","Shared pedal windows=$windows; inputShown=${imeFlags()}")
+            }
+            runCatching{
+                val roots=rule.onAllNodes(isRoot())
+                for(i in 0 until roots.fetchSemanticsNodes().size)
+                    roots[i].printToString().chunked(2400).forEach{android.util.Log.i("MiniDawFrame","Shared pedal Compose root $i: $it")}
+            }
+            runCatching{
+                fun native(node:android.view.accessibility.AccessibilityNodeInfo?,depth:Int){
+                    if(node==null)return
+                    val r=android.graphics.Rect();node.getBoundsInScreen(r)
+                    android.util.Log.i("MiniDawFrame","Shared pedal native depth=$depth class=${node.className} text=${node.text} desc=${node.contentDescription} bounds=$r")
+                    for(i in 0 until node.childCount)native(node.getChild(i),depth+1)
+                }
+                native(automation.rootInActiveWindow,0)
+            }
+            throw e
+        }
         val graph = desc("Sustain Pedal CC64 automation.")
         val arrangement=desc("MIDI arrangement.")
         val plus="Add clip to Sustain Pedal"
