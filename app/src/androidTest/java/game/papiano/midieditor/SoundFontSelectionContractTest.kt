@@ -10,6 +10,11 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import android.app.Application
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -57,6 +62,31 @@ class SoundFontSelectionContractTest {
     private fun restore() {
         rule.onNodeWithContentDescription("Project actions").performClick()
         rule.onNodeWithText("Use included SoundFont").assertHasClickAction().performClick()
+    }
+    @Test fun returnedSelectionDuringColdBankInitializationIsLoadedAndNotSilentlyDropped() {
+        val owner=object:ViewModelStoreOwner{override val viewModelStore=ViewModelStore()}
+        val valid=fixture("ColdStart-${System.nanoTime()}.sf2",true)
+        val expected=name(valid)
+        try {
+            val model=rule.runOnIdle {
+                val factory=object:ViewModelProvider.Factory{
+                    @Suppress("UNCHECKED_CAST")
+                    override fun <T:ViewModel> create(modelClass:Class<T>):T =
+                        AppModel(inst.targetContext.applicationContext as Application,SavedStateHandle()) as T
+                }
+                ViewModelProvider(owner,factory)[AppModel::class.java].also {
+                    assertTrue("Cold native initialization not finished",it.soundFontLoading)
+                    it.pickSoundFont(valid)
+                }
+            }
+            rule.waitUntil(30_000){rule.runOnIdle{!model.soundFontLoading && model.engine.soundFontName==expected}}
+            val prefs=inst.targetContext.getSharedPreferences("minidaw-soundfont",0)
+            assertEquals(expected,prefs.getString("name",null))
+            assertEquals(5969788L,File(File(inst.targetContext.filesDir,"soundfont"),
+                checkNotNull(prefs.getString("file",null))).length())
+            rule.runOnIdle{assertTrue(model.engine.presetCount>0);model.restoreDefaultSoundFont()}
+            rule.waitUntil(30_000){rule.runOnIdle{!model.soundFontLoading && model.engine.soundFontName=="General MIDI"}}
+        } finally {rule.runOnIdle{owner.viewModelStore.clear()};resolver.delete(valid,null,null)}
     }
     @Test fun selectedSoundFontUsesRealNameInvalidFileKeepsPreviousAndIncludedBankIsRestorable() {
         val model=rule.runOnIdle{ViewModelProvider(rule.activity)[AppModel::class.java]}

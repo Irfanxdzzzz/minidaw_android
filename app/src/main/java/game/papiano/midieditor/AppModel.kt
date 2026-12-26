@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import game.papiano.midieditor.audio.SoundFontEngine
@@ -21,7 +22,7 @@ import kotlinx.coroutines.sync.withLock
 
 data class ProjectSession(val id: String)
 
-class AppModel(application: Application) : AndroidViewModel(application) {
+class AppModel(application: Application, private val exportState: SavedStateHandle) : AndroidViewModel(application) {
     private val resolver = application.contentResolver
     private val store by lazy { ProjectStore(File(application.filesDir, "projects")) }
     private val audioDirectory = File(application.filesDir, "soundfont")
@@ -92,8 +93,9 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         saved = true
         ensureOutputForEditor()
     }
-    var busy by mutableStateOf(false)
-        private set
+    private var operationBusy by mutableStateOf(false)
+    private var writingExport by mutableStateOf(false)
+    val busy: Boolean get() = operationBusy || writingExport
     var soundFontStatus by mutableStateOf("Loading SoundFont")
         private set
     var soundFontLoading by mutableStateOf(true)
@@ -109,7 +111,12 @@ class AppModel(application: Application) : AndroidViewModel(application) {
     private val autosave = AutosaveQueue<OpenProject>()
     private var autosaveWorker: Job? = null
     private var autosaveWake: CompletableDeferred<Unit>? = null
-    private var pendingExport: MidiProject? = null
+    private val exportFiles = StagedMidiExports(File(application.noBackupFilesDir, "midi-exports"))
+    internal var preparedExport by mutableStateOf<ExportRequest?>(null)
+        private set
+    private val pickerTokenKey = "minidaw-create-document-token"
+    private val initialBankReady = CompletableDeferred<Unit>()
+    private var fontResultQueued = false
 
     init {
         viewModelScope.launch {
@@ -125,9 +132,10 @@ class AppModel(application: Application) : AndroidViewModel(application) {
                     runCatching { installSavedBank() && (!foreground || !editorActive || engine.start()) }.getOrDefault(false)
                 }
             }
-            soundFontLoading = false
-            soundFontStatus = bankStatus()
-            if (!loaded) show("SoundFont could not start. MIDI editing and export are still available.")
+            soundFontLoading = fontResultQueued
+            soundFontStatus = if (fontResultQueued) "Loading SoundFont" else bankStatus()
+            initialBankReady.complete(Unit)
+            if (!loaded && !fontResultQueued) show("SoundFont could not start. MIDI editing and export are still available.")
             else ensureOutputForEditor()
         }
     }
@@ -137,12 +145,12 @@ class AppModel(application: Application) : AndroidViewModel(application) {
 
     private fun operation(block: suspend () -> Unit) {
         if (busy) return
-        busy = true
+        operationBusy = true
         viewModelScope.launch {
             try { block() }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { show(e.message ?: "Operation failed") }
-            finally { busy = false }
+            finally { operationBusy = false }
         }
     }
 
@@ -280,32 +288,66 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         pauseOutputIfInactive()
     }
 
-    fun prepareExport(): String? {
-        val snapshot = working?.project ?: return null
-        pendingExport = snapshot
-        return ProjectStore.exportFileName(snapshot.name)
+    /** Snapshot the exact edit that was confirmed, including a just-committed recording. */
+    fun prepareExport() {
+        val snapshot = working?.project ?: return show("Open a project before exporting MIDI.")
+        if (busy || preparedExport != null || exportState.get<String>(pickerTokenKey) != null)
+            return show("An operation is already in progress. Finish it before exporting again.")
+        operation {
+            preparedExport = withContext(Dispatchers.IO) { exportFiles.prepare(snapshot) }
+        }
     }
 
-    fun cancelExport() { pendingExport = null }
+    /** In the same main-thread turn, bind the token to this Activity's single chooser and launch.
+     * The restored ActivityResultRegistry can deliver to a brand-new AppModel at Home. */
+    internal fun markExportLaunched(request: ExportRequest): Boolean {
+        if (preparedExport != request || exportState.get<String>(pickerTokenKey) != null) return false
+        exportState[pickerTokenKey] = request.token
+        preparedExport = null
+        return true
+    }
 
-    fun exportMidi(uri: Uri) {
-        val snapshot = pendingExport ?: return
-        pendingExport = null
-        operation {
-            withContext(Dispatchers.IO) {
-                val bytes = MidiCodec.write(snapshot)
-                resolver.openOutputStream(uri, "wt")?.use { it.write(bytes); it.flush() }
-                    ?: error("Cannot create MIDI file")
+    fun finishExport(uri: Uri?) {
+        val token = exportState.remove<String>(pickerTokenKey)
+        if (token == null) {
+            if (uri != null) show("Export request unavailable. No MIDI was written. Open the project and export again.")
+            return
+        }
+        if (uri == null) {
+            viewModelScope.launch(Dispatchers.IO) { exportFiles.discard(token) }
+            return
+        }
+        // A returned URI has already been granted for this request. Do not silently drop
+        // it via the general busy guard; the snapshot no longer depends on current navigation.
+        writingExport = true
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    exportFiles.open(token).use { input ->
+                        val output = resolver.openOutputStream(uri, "wt") ?: error("Cannot create MIDI file")
+                        output.use { input.copyTo(it); it.flush() }
+                    }
+                }
+                show("MIDI exported")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { show("MIDI export failed: " + (e.message ?: "Cannot write the selected file") + ". Your project is safe.") }
+            finally {
+                withContext(NonCancellable + Dispatchers.IO) { exportFiles.discard(token) }
+                writingExport = false
             }
-            show("MIDI exported")
         }
     }
 
     fun pickSoundFont(uri: Uri) {
-        if (soundFontLoading) return
+        if (fontResultQueued || (soundFontLoading && initialBankReady.isCompleted))
+            return show("Another SoundFont is loading. Select the file again when it finishes.")
+        // A returned chooser result can arrive before bundled-bank initialization after
+        // process recreation. Retain the legitimate selection and serialize it, don't drop it.
+        fontResultQueued = true
         soundFontLoading = true
         soundFontStatus = "Loading SoundFont"
         viewModelScope.launch {
+            initialBankReady.await()
             try {
                 val displayName = withContext(Dispatchers.IO) { documentName(uri) }
                 require(displayName?.endsWith(".sf2", ignoreCase = true) == true) { "Select a SoundFont (.sf2) file" }
@@ -346,6 +388,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
                 soundFontStatus = bankStatus()
                 show(e.message ?: "SoundFont loading failed")
             } finally {
+                fontResultQueued = false
                 soundFontLoading = false
                 ensureOutputForEditor()
             }
@@ -418,6 +461,7 @@ class AppModel(application: Application) : AndroidViewModel(application) {
         // ViewModelScope is cancelled when the owner finishes. A final dirty
         // snapshot can still be committed atomically after an in-flight save;
         // neither disk serialization nor native worker join blocks main.
+        preparedExport?.let { abandoned -> CoroutineScope(Dispatchers.IO).launch { exportFiles.discard(abandoned.token) } }
         val finalOpened=working
         val finalSnapshot=finalOpened?.takeIf{!saved}
         val finalDraft=recoveredDraft

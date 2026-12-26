@@ -1,4 +1,4 @@
-# 08:00 audit: distinguish velocity bar ink from the persistent playback marker [minidaw-ci].
+# 10:00 audit: timestamped virtual MIDI input and interrupted document export [minidaw-ci].
 name: Verify Android editor and build APKs
 
 on:

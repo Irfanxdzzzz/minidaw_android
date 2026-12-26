@@ -20,7 +20,7 @@ Standalone local-first MIDI editor prototype for Android. Separate application I
 - `midi-core`: Kotlin/JVM MIDI model, SMF codec and editing logic, independent of Android UI.
 - `audio`: Kotlin/JNI and native C++ realtime sample playback. MIDI files carry program, bank and control events—not audio samples. External MIDI playback needs a compatible instrument bank.
 
-The app saves its own private project files and exports only Standard MIDI File Type 1 (.mid). Original files are never overwritten by editing. Distinct tracks may share one channel; channel volume, program, and sustain are channel-wide. Imported files retain their original track/channel data instead of guessing left or right hand. SF2 playback is local only; no SF3/SFZ or audio export claim.
+The app saves its own private project files and exports only Standard MIDI File Type 1 (.mid). **Project menu → Export MIDI** snapshots the current edit before opening Android’s save picker. If Android restarts the app while that picker is open, finishing Save still writes that same snapshot; cancelling leaves the project untouched. Original files are never overwritten by editing. Distinct tracks may share one channel; channel volume, program, and sustain are channel-wide. Imported files retain their original track/channel data instead of guessing left or right hand. SF2 playback is local only; no SF3/SFZ or audio export claim.
 
 ## Arrangement editor (0.1.4)
 

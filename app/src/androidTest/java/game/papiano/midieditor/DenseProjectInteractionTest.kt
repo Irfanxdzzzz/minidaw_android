@@ -1,5 +1,9 @@
 package game.papiano.midieditor
 
+import android.app.Activity
+import android.app.Instrumentation
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.ContentValues
 import android.net.Uri
 import android.os.Handler
@@ -279,8 +283,20 @@ class DenseProjectInteractionTest {
                 waitFor("Back to projects")
             }
             val out = document("export")
-            ui.runOnIdle { assertNotNull(model.prepareExport()); model.exportMidi(out) }
-            ui.waitUntil(30_000) { ui.runOnIdle { !model.busy } }
+            val inst = InstrumentationRegistry.getInstrumentation()
+            val filter = IntentFilter(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE); addDataType("*/*")
+            }
+            val monitor = inst.addMonitor(filter,
+                Instrumentation.ActivityResult(Activity.RESULT_OK, Intent().setData(out)), true)
+            try {
+                ui.onNodeWithContentDescription("Project menu").performClick()
+                ui.onNodeWithText("Export MIDI").performScrollTo().performClick()
+                ui.waitUntil(30_000) { monitor.hits > 0 }
+                ui.waitUntil(30_000) {
+                    resolver.openFileDescriptor(out, "r")?.use { it.statSize == bytes.size.toLong() } == true
+                }
+            } finally { inst.removeMonitor(monitor) }
             // No model edits requested. Our fixture uses canonical explicit-status type 1:
             // note timing, track layout, velocity, CC7, CC64 and programs must survive byte-for-byte.
             val exported = checkNotNull(resolver.openInputStream(out)).use { it.readBytes() }

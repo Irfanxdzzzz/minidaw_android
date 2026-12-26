@@ -477,6 +477,78 @@ class EditorProductionInteractionTest {
         assertEquals(moved.key,wire.key);assertEquals(moved.channel,wire.channel);assertEquals(moved.velocity,wire.velocity)
     }
 
+    @Test fun realAndroidVirtualPortRecordsSourceTimestampsAndProtectsOtherOwners() {
+        assertTrue(engine.loadDefaultSoundFont());assertTrue(engine.start())
+        val seed=MidiEditor(MidiProject.blank("Timestamp fixture"))
+        val track=seed.project.tracks.single().id
+        seed.insertNote(track,0,45,0,4800,39) // unrelated synthetic backing note
+        enter(initialFixture=seed.project)
+        // Device service registration happens asynchronously after test APK installation.
+        val manager=checkNotNull(rule.activity.getSystemService(android.media.midi.MidiManager::class.java))
+        fun ports():List<String> {
+            @Suppress("DEPRECATION")
+            return manager.devices.flatMap{d->d.ports.map{it.name.orEmpty()}}
+        }
+        try{rule.waitUntil(20_000){"Timestamp contract port" in ports()}}
+        catch(e:Throwable){throw AssertionError("Virtual port not registered; Android MIDI discovered ${ports()}",e)}
+        desc("Open settings drawer").performClick()
+        rule.onNodeWithText("MIDI input").performScrollTo().performClick()
+        val port=rule.onNodeWithText("Timestamp contract port",substring=true)
+        port.performScrollTo().performClick()
+        rule.waitUntil(15_000){TimestampTestDevice.output!=null}
+        desc("Close settings drawer").performClick()
+        desc("Live record MIDI").performClick()
+        rule.onNodeWithText("Channel 1 ·",substring=true).performScrollTo().performClick()
+        rule.mainClock.autoAdvance=false
+        try {
+            rule.onNodeWithText("Start recording").performTouchInput{click(center)}
+            rule.waitUntil(15_000){
+                rule.mainClock.advanceTimeByFrame()
+                rule.onAllNodesWithContentDescription("Stop live recording").fetchSemanticsNodes().isNotEmpty()
+            }
+            val base=System.nanoTime()
+            android.os.SystemClock.sleep(760)
+            val receiver=checkNotNull(TimestampTestDevice.output)
+            fun emit(ms:Long,vararg data:Int){
+                val bytes=ByteArray(data.size){data[it].toByte()}
+                receiver.send(bytes,0,bytes.size,base+ms*1_000_000L)
+            }
+            // One delayed burst. A dispatch-time recorder turns long, distinct notes into
+            // nearly simultaneous events. All target CH1 although input uses several channels.
+            emit(10,0x92,62,37);emit(60,0xb2,64,105)
+            emit(110,0x93,62,109);emit(160,0x94,69,75)
+            emit(210,0x82,62,0);emit(260,0xb8,123,0) // CH9 must not release CH4/5
+            emit(460,0xb2,64,15);emit(610,0x83,62,0);emit(710,0x84,69,0)
+            // Wait for the platform's asynchronous virtual port transport before stopping the take.
+            // STOP drains any already-admitted messages from the independent UI queue.
+            android.os.SystemClock.sleep(200)
+            desc("Stop live recording").performTouchInput{click(center)}
+            rule.waitUntil(15_000){
+                rule.mainClock.advanceTimeByFrame()
+                changed.get().tracks.size==2
+            }
+        }finally{rule.mainClock.autoAdvance=true}
+        val recorded=changed.get()
+        val take=recorded.tracks.single{recorded.isRecordedTake(it.id)}
+        val wire=MidiCodec.read(MidiCodec.write(recorded))
+        val notes=wire.notes().filter{it.key==62 || it.key==69}.sortedBy{it.startTick}
+        assertEquals(listOf(37,109,75),notes.map{it.velocity})
+        assertEquals(listOf(0,0,0),notes.map{it.channel})
+        val ppq=wire.ppq.toLong()
+        fun expectMs(ms:Long,delta:Long){assertTrue("expected ${ms}ms; got ${delta}ticks @ $ppq",
+            kotlin.math.abs(delta-ms*ppq/500.0)<=1.1)}
+        expectMs(100,notes[1].startTick-notes[0].startTick)
+        expectMs(150,notes[2].startTick-notes[0].startTick)
+        expectMs(200,notes[0].endTick-notes[0].startTick)
+        expectMs(500,notes[1].endTick-notes[1].startTick)
+        expectMs(550,notes[2].endTick-notes[2].startTick)
+        val cc=take.events.mapNotNull{e->(e.message as? MidiMessage.Channel)?.takeIf{it.command==0xb0&&it.data1==64}?.let{e.tick to it.data2}}
+        assertEquals(listOf(105,15),cc.map{it.second})
+        expectMs(50,cc.first().first-notes[0].startTick)
+        expectMs(400,cc.last().first-cc.first().first)
+        assertEquals(seed.project.tracks.single(),recorded.tracks.first{it.id==track})
+    }
+
     @Test fun playbackCompletionRewindsToZeroAndLiveRecordAloneShowsKeyboard() {
         assertTrue("Load test SoundFont: ${engine.lastError}", engine.loadDefaultSoundFont())
         assertTrue("Start emulator Android audio: ${engine.lastError}", engine.start())

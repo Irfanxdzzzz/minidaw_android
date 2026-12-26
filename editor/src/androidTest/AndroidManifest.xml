@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Test APK only. Not a port, service or dependency of either distributed APK. -->
+        <service android:name="game.papiano.midieditor.editor.TimestampTestDevice"
+            android:permission="android.permission.BIND_MIDI_DEVICE_SERVICE" android:exported="true">
+            <intent-filter><action android:name="android.media.midi.MidiDeviceService"/></intent-filter>
+            <meta-data android:name="android.media.midi.MidiDeviceService" android:resource="@xml/timestamp_test_device"/>
+        </service>
+    </application>
+</manifest>

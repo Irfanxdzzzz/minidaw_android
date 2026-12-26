@@ -1,5 +1,6 @@
 """Black-box smoke of the actual minified APK on CI's clean synthetic emulator."""
 import os
+import runpy
 import pathlib
 import re
 import subprocess
@@ -140,11 +141,17 @@ try:
     tap('Velocity options')
     tap('Restore velocity height')
     (out / 'performance-apk-gfxinfo.txt').write_text(command('shell', 'dumpsys', 'gfxinfo', package))
+    # After all original performance samples, make the saved project identifiable by a
+    # real piano-roll note in bar 3; the independent file oracle rejects an empty/default MIDI.
+    pl,pt,pr,pb=bounds('Piano roll.',prefix=True)
+    command('shell','input','tap',str((pl+pr)//2),str((pt+pb)//2))
     tap('Back to arrangement')
     node('Back to projects')
     tap('Back to projects')
     node('New project')
     print('Minified performance APK: launcher → create → arrangement → track → roll → expanded velocity → hidden/restored transport → home OK')
+    picker = runpy.run_path(str(pathlib.Path(__file__).with_name('smoke-picker-export.py')))
+    picker['run'](command,bounds,node,tap,evidence,out,package,device_xml)
 except BaseException:
     try:
         evidence('performance-apk-failure')

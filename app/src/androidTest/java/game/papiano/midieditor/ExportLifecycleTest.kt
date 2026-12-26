@@ -1,0 +1,104 @@
+package game.papiano.midieditor
+
+import android.app.Application
+import android.content.ContentValues
+import android.net.Uri
+import android.provider.MediaStore
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.test.platform.app.InstrumentationRegistry
+import game.papiano.midieditor.midi.MidiCodec
+import game.papiano.midieditor.midi.MidiEditor
+import game.papiano.midieditor.midi.MidiProject
+import java.io.File
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+
+/** Cold model contract using isolated ViewModelStores and actual provider-selected files. The
+ * separate installed-APK smoke verifies real system process death + ActivityResult redelivery. */
+class ExportLifecycleTest {
+    @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+    private val app get() = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+    private val resolver get() = app.contentResolver
+    private fun fresh(state:SavedStateHandle, owner:ViewModelStore):AppModel {
+        val holder = object : ViewModelStoreOwner { override val viewModelStore = owner }
+        return ViewModelProvider(holder,object:ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T:ViewModel> create(modelClass:Class<T>):T = AppModel(app,state) as T
+        })[AppModel::class.java]
+    }
+    private fun output(name:String, bytes:ByteArray): Uri {
+        val uri=checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,ContentValues().apply{
+            put(MediaStore.MediaColumns.DISPLAY_NAME,name)
+            put(MediaStore.MediaColumns.MIME_TYPE,"audio/midi")
+            put(MediaStore.MediaColumns.RELATIVE_PATH,"Download/MiniDAW-instrumentation/")
+        }))
+        checkNotNull(resolver.openOutputStream(uri)).use{it.write(bytes)}
+        return uri
+    }
+    private fun bytes(uri:Uri) = checkNotNull(resolver.openInputStream(uri)).use{it.readBytes()}
+
+    @Test fun coldBusyModelWritesExactOldSnapshotAndLostOrCancelledRequestNeverOpensDestination() {
+        val a=ViewModelStore();val b=ViewModelStore();val c=ViewModelStore()
+        val state=SavedStateHandle()
+        val source=ui.runOnIdle{fresh(state,a)}
+        val sentinel=byteArrayOf(0x35,0x26,0x17)
+        val target=output("Returned-${System.nanoTime()}.mid",sentinel)
+        try {
+            ui.runOnIdle{source.create("Portable export")}
+            ui.waitUntil(20_000){ui.runOnIdle{source.current!=null && !source.busy}}
+            val project=MidiEditor(MidiProject.blank("Exact source"))
+            project.insertNote(project.project.tracks.first().id,2,69,123,456,98)
+            val expected=MidiCodec.write(project.project)
+            ui.runOnIdle{source.update(project.project);source.prepareExport()}
+            ui.waitUntil(20_000){ui.runOnIdle{source.preparedExport!=null}}
+            val request=ui.runOnIdle{checkNotNull(source.preparedExport).also { assertTrue(source.markExportLaunched(it)) }}
+            val restored=ui.runOnIdle{SavedStateHandle(state.keys().associateWith { state.get<Any>(it) })}
+            project.insertNote(project.project.tracks.first().id,2,77,612,700,64)
+            val originalId=ui.runOnIdle { checkNotNull(source.current).id.also {
+                source.update(project.project); source.home()
+            } }
+            ui.waitUntil(20_000){ui.runOnIdle{source.current==null && !source.busy}}
+            ui.runOnIdle{source.delete(originalId)}
+            ui.waitUntil(20_000){ui.runOnIdle{!source.busy}}
+            ui.runOnIdle{a.clear()}
+            val cold=ui.runOnIdle{fresh(restored,b).also {
+                assertNull(it.current)
+                it.create("Unrelated newer project")
+                assertTrue("Existing operation must not swallow the picker result",it.busy)
+                it.finishExport(target)
+            }}
+            ui.waitUntil(20_000){ui.runOnIdle{!cold.busy && cold.message=="MIDI exported"}}
+            assertArrayEquals("Never export the newer project instead",expected,bytes(target))
+            val dir=File(app.noBackupFilesDir,"midi-exports")
+            assertFalse(File(dir,"${request.token}.mid").exists())
+
+            // Cancel a new chooser and discard only its staged payload.
+            ui.runOnIdle{cold.prepareExport()}
+            ui.waitUntil(20_000){ui.runOnIdle{cold.preparedExport!=null}}
+            val cancelled=ui.runOnIdle{checkNotNull(cold.preparedExport).also {
+                assertTrue(cold.markExportLaunched(it));cold.finishExport(null)
+            }}
+            ui.waitUntil(10_000){!File(dir,"${cancelled.token}.mid").exists()}
+            checkNotNull(resolver.openOutputStream(target,"wt")).use { it.write(sentinel) }
+            ui.runOnIdle{cold.finishExport(target)}
+            assertTrue(ui.runOnIdle{cold.message.orEmpty().contains("No MIDI was written")})
+            assertArrayEquals(sentinel,bytes(target))
+
+            // Even a syntactically valid saved token cannot truncate the chosen destination
+            // when its private staged bytes are missing.
+            val expired=ui.runOnIdle{fresh(SavedStateHandle(state.keys().associateWith { request.token }),c).also{it.finishExport(target)}}
+            ui.waitUntil(10_000){ui.runOnIdle{!expired.busy && expired.message.orEmpty().contains("Export request expired")}}
+            assertArrayEquals(sentinel,bytes(target))
+            val temporaryId=ui.runOnIdle{checkNotNull(cold.current).id.also{cold.home()}}
+            ui.waitUntil(20_000){ui.runOnIdle{cold.current==null && !cold.busy}}
+            ui.runOnIdle{cold.delete(temporaryId)}
+            ui.waitUntil(20_000){ui.runOnIdle{!cold.busy}}
+        } finally {ui.runOnIdle{a.clear();b.clear();c.clear()};resolver.delete(target,null,null)}
+    }
+}

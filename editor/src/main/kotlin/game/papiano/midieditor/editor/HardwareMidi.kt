@@ -22,6 +22,8 @@ internal class HardwareMidi(context:Context):Closeable {
     private var device:MidiDevice?=null
     private var port:MidiOutputPort?=null
     private var generation=0
+    private var ingress:MidiIngress?=null
+    fun inputBoundary():Long=ingress?.boundary()?:System.nanoTime()
     private var callback:MidiManager.DeviceCallback?=null
     @Suppress("DEPRECATION")
     fun choices():List<MidiInputChoice> = try {
@@ -32,7 +34,7 @@ internal class HardwareMidi(context:Context):Closeable {
             }
         }
     }catch(_:Exception){emptyList()}
-    fun connect(choice:MidiInputChoice,onStatus:(String)->Unit,onMessage:(Int,Int,Int)->Unit){
+    fun connect(choice:MidiInputChoice,onStatus:(String)->Unit,onMessage:(CapturedMidi)->Unit){
         close()
         val token=++generation
         val m=manager?:run{onStatus("Android MIDI unavailable.");return}
@@ -43,22 +45,23 @@ internal class HardwareMidi(context:Context):Closeable {
                 val openedPort=try{opened.openOutputPort(choice.port)}catch(_:Exception){null}
                 if(openedPort==null){opened.close();onStatus("Could not open MIDI port.");return@openDevice}
                 device=opened;port=openedPort
-                val decoder=MidiInputDecoder { status,d1,d2->
-                    handler.post{if(token==generation)onMessage(status,d1,d2)}
-                }
+                val input=MidiIngress(post={delay,run->handler.postDelayed(run,delay)},remove=handler::removeCallbacks,deliver={event->
+                    if(token==generation){
+                        onMessage(event)
+                        if(event.overflow)onStatus("MIDI input overloaded: some events were lost.")
+                    }
+                })
+                ingress=input
                 try {
                     openedPort.connect(object:MidiReceiver(){
-                    override fun onSend(msg:ByteArray,offset:Int,count:Int,timestamp:Long){
-                        synchronized(decoder){decoder.feed(msg,offset,count)}
-                    }
-                    override fun onFlush(){
-                        synchronized(decoder){decoder.reset()}
-                        handler.post{if(token==generation)onMessage(0xb0,123,0)}
-                    }
+                        override fun onSend(msg:ByteArray,offset:Int,count:Int,timestamp:Long)=input.receive(msg,offset,count,timestamp)
+                        override fun onFlush()=input.flush()
                     })
                 val watcher=object:MidiManager.DeviceCallback(){
                     override fun onDeviceRemoved(info:MidiDeviceInfo){
                         if(token==generation && info.id==choice.device.id){
+                            inputBoundary()
+                            onMessage(CapturedMidi(0,0,0,System.nanoTime()))
                             close()
                             onStatus("MIDI device disconnected.")
                         }
@@ -77,34 +80,11 @@ internal class HardwareMidi(context:Context):Closeable {
     }
     override fun close(){
         generation++
+        ingress?.close();ingress=null
         callback?.let{try{manager?.unregisterDeviceCallback(it)}catch(_:Exception){}}
         callback=null
         try{port?.close()}catch(_:Exception){}
         try{device?.close()}catch(_:Exception){}
         port=null;device=null
-    }
-}
-
-internal class MidiInputDecoder(private val onMessage:(Int,Int,Int)->Unit) {
-    private var status=0
-    private var first=-1
-    private var systemExclusive=false
-    fun reset(){status=0;first=-1;systemExclusive=false}
-    fun feed(bytes:ByteArray,offset:Int,count:Int){
-        for(i in offset until offset+count){
-            val b=bytes[i].toInt() and 255
-            if(b>=0xf8)continue // MIDI realtime messages do not cancel running status.
-            if(b==0xf0){reset();systemExclusive=true;continue}
-            if(b==0xf7){reset();continue}
-            if(systemExclusive)continue
-            if(b>=0x80){
-                status=if(b<=0xef)b else 0
-                first=-1
-                continue
-            }
-            if(status==0)continue
-            if((status and 0xf0) in listOf(0xc0,0xd0)){onMessage(status,b,0);continue}
-            if(first<0)first=b else {onMessage(status,first,b);first=-1}
-        }
     }
 }

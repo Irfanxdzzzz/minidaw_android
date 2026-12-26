@@ -66,6 +66,16 @@ internal class PlaybackPlan(val project:MidiProject,minimumEndTick:Long=0L,
 }
 
 /** Playback sync never waits on a schedule build, seek scan, or audio-command lock. */
+/** Frozen monotonic clock from the same epoch and tempo map used to play the backing track.
+ * Captured once when arming; asynchronous delivery, a later pause or a new take cannot retime it. */
+class MidiCaptureClock internal constructor(private val project:MidiProject,private val startNs:Long,
+    private val startUs:Long,private val endTick:Long) {
+    fun tickAt(nanos:Long):Long {
+        val elapsed=(nanos-startNs).coerceAtLeast(0L)/1000L
+        val us=if(elapsed>Long.MAX_VALUE-startUs)Long.MAX_VALUE else startUs+elapsed
+        return project.tickAtMicros(us).coerceAtMost(endTick)
+    }
+}
 private data class PositionSnapshot(
     val stopped:Long=0L,val project:MidiProject?=null,val startNs:Long=0L,
     val startUs:Long=0L,val endTick:Long=0L
@@ -129,6 +139,7 @@ class MidiTransport internal constructor(private val engine:PlaybackOutput):Clos
     @Volatile internal var scheduledWakeCount=0L
         private set
     val positionTick:Long get()=position.tick()
+    fun captureClock():MidiCaptureClock?=position.let{snap->snap.project?.let{MidiCaptureClock(it,snap.startNs,snap.startUs,snap.endTick)}}
 
     private fun currentUs():Long {
         val elapsed=((System.nanoTime()-startNs).coerceAtLeast(0L))/1000L

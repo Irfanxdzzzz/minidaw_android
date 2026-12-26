@@ -28,10 +28,10 @@ object EditorInputSmoke {
             check(span/step<=width/11f+1){ "Too many grid lines at $width/$span" }
         }
         val messages=mutableListOf<Triple<Int,Int,Int>>()
-        val decoder=MidiInputDecoder { s,d1,d2->messages+=Triple(s,d1,d2) }
+        val decoder=MidiInputDecoder { m->messages+=Triple(m.status,m.d1,m.d2) }
         fun feed(vararg values:Int) {
             val bytes=values.map{it.toByte()}.toByteArray()
-            decoder.feed(bytes,0,bytes.size)
+            decoder.feed(bytes,0,bytes.size,0L)
         }
         feed(0x91,60) // split packet
         feed(97,0xf8,64,35,60,0) // running status, realtime, note-on zero

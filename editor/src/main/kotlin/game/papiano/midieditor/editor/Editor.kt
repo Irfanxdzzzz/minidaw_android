@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import game.papiano.midieditor.audio.MidiCaptureClock
 import game.papiano.midieditor.audio.MidiTransport
 import game.papiano.midieditor.audio.SoundFontEngine
 import game.papiano.midieditor.midi.*
@@ -76,9 +77,22 @@ private val ChromeBorder=Color(0xFF333538)
 private enum class TransportIcon { BACK, PLAY, PAUSE, STOP, RECORD, TOOLS, MORE, CLOSE }
 private data class EditorCommand(val action:()->Unit,val after:(Boolean)->Unit)
 private data class PreparedEdit(val project:MidiProject,val undo:Boolean,val redo:Boolean,val error:String?=null,val selection:Set<Long>?=null)
-private enum class InputSource { TOUCH, HARDWARE, AUDITION }
+private sealed interface InputSource {
+    data object TOUCH:InputSource
+    data object AUDITION:InputSource
+    data class Hardware(val incomingChannel:Int):InputSource
+}
 private data class VoiceKey(val channel:Int,val key:Int)
-private data class LiveNote(val track:Long,val channel:Int,val key:Int,val tick:Long,val velocity:Int,val owners:MutableSet<InputSource>)
+private data class LivePress(val tick:Long,val velocity:Int)
+private class LiveNote(val track:Long,val channel:Int,val key:Int) {
+    val counts=mutableMapOf<InputSource,Int>()
+    val owners get()=counts.keys
+    val presses=ArrayDeque<LivePress>()
+    fun press(source:InputSource,tick:Long,velocity:Int){
+        counts[source]=(counts[source]?:0)+1
+        presses.addLast(LivePress(tick,velocity))
+    }
+}
 private fun MidiTrack.channels():List<Int> = channelNumbers
 
 @Composable
@@ -168,6 +182,9 @@ fun EditorScreen(
     var defaultVelocity by remember{mutableIntStateOf(100)}
     var fixedVelocity by remember{mutableStateOf(false)}
     var keyboardBase by remember{mutableIntStateOf(48)}
+    // Most recently authored pedal value wins on the routed output. Flushing one port must
+    // restore another live owner's pedal, or the backing lane's actual value, not a global panic.
+    val pedalOwners=remember{linkedMapOf<InputSource,Int>()}
     var livePedalOverride by remember{mutableStateOf<Int?>(null)}
     var ccSelected by remember{mutableStateOf<CcPoint?>(null)}
     var sustainSelected by remember{mutableStateOf<SustainHold?>(null)}
@@ -182,7 +199,8 @@ fun EditorScreen(
     var takeId by remember{mutableStateOf<String?>(recoveredTake?.id)}
     var recordEndTick by remember{mutableLongStateOf(recoveredTake?.endTick?:0L)}
     var recordOriginTick by remember{mutableLongStateOf(recoveredTake?.startTick?:0L)}
-    var recordOriginNs by remember{mutableLongStateOf(0L)}
+    val hardwareCutoff=remember{longArrayOf(Long.MIN_VALUE)}
+    var recordClock by remember{mutableStateOf<MidiCaptureClock?>(null)}
     fun cursorTick()=playheadState.longValue
     fun setCursor(tick:Long){playheadState.longValue=tick;slowTick.longValue=tick}
     fun cancelPending(){transportRequest[0]++;transportPending=false}
@@ -305,11 +323,9 @@ fun EditorScreen(
             }
         }
     }
-    fun clockTick():Long = if(recording) {
-        // Preserve original performance timing, independent of visual grid and display polling.
-        val elapsedUs=((System.nanoTime()-recordOriginNs).coerceAtLeast(0))/1000
-        if(transport.isPlaying) transport.positionTick else model.tickAtMicros(model.microsAtTick(recordOriginTick)+elapsedUs)
-    } else playhead
+    fun clockTick(atNs:Long=System.nanoTime()):Long = if(recording){
+        recordClock?.tickAt(atNs)?:recordOriginTick
+    }else playhead
     fun applyChannel(ch:Int=channel) {
         val timeline=model.playbackView()
         val tick=cursorTick();val state=timeline.channelStateAt(ch,tick)
@@ -323,36 +339,54 @@ fun EditorScreen(
         engine.controlChange(ch,10,state.pan)
         engine.controlChange(ch,64,if(ch==channel)livePedalOverride?:state.sustain else state.sustain)
     }
-    fun noteDownChannel(key:Int,vel:Int,ch:Int,source:InputSource=InputSource.TOUCH) {
+    fun noteDownChannel(key:Int,vel:Int,ch:Int,source:InputSource=InputSource.TOUCH,eventNs:Long?=null) {
         if(!ready||transportPending){if(!ready)message="Load a SoundFont to hear notes.";return}
         val targetChannel=if(recording)recordChannel?:ch else ch
         val voice=VoiceKey(targetChannel,key)
         val current=held[voice]
-        if(current!=null){current.owners.add(source);return}
+        val start=clockTick(eventNs?:System.nanoTime())
+        if(current!=null){
+            // Monitor the same note-on stream the take exports. The SF2 engine and SMF
+            // both release overlapping same-key voices FIFO on the one routed channel.
+            // A UI audition must not retrigger a note that is physically held.
+            if(source==InputSource.AUDITION)return
+            if(source is InputSource.Hardware || source !in current.owners){
+                current.press(source,start,vel);engine.noteOn(targetChannel,key,vel)
+            }
+            return
+        }
         if(!playing && !recording)applyChannel(targetChannel)
-        val start=clockTick()
         val ownerTrack=if(recording)recordTrackId?:trackId else trackId
-        held[voice]=LiveNote(ownerTrack,targetChannel,key,start,vel,linkedSetOf(source))
+        held[voice]=LiveNote(ownerTrack,targetChannel,key).also{it.press(source,start,vel)}
         engine.noteOn(targetChannel,key,vel)
     }
     fun noteDown(key:Int,vel:Int)=noteDownChannel(key,vel,channel,InputSource.TOUCH)
-    fun finishVoice(voice:VoiceKey,commit:Boolean){
+    fun savePress(n:LiveNote,press:LivePress,end:Long){
+        val saved=NewMidiNote(n.track,n.channel,n.key,press.tick,max(press.tick+1,end),press.velocity)
+        takeNotes.add(saved);recordedPreview.add(saved);takeDirty[0]=true
+    }
+    fun finishVoice(voice:VoiceKey,commit:Boolean,eventNs:Long?=null){
         val n=held.remove(voice)?:return
-        engine.noteOff(n.channel,n.key)
+        repeat(n.presses.size){engine.noteOff(n.channel,n.key)}
         if(recording&&commit){
-            val end=max(n.tick+1,clockTick())
-            val saved=NewMidiNote(n.track,n.channel,n.key,n.tick,end,n.velocity)
-            takeNotes.add(saved);recordedPreview.add(saved);takeDirty[0]=true
+            val end=clockTick(eventNs?:System.nanoTime())
+            n.presses.forEach{savePress(n,it,end)}
         }
     }
-    fun releaseOwner(voice:VoiceKey,source:InputSource){
+    fun releaseOwner(voice:VoiceKey,source:InputSource,eventNs:Long?=null){
         val n=held[voice]?:return
-        n.owners.remove(source)
-        if(n.owners.isEmpty())finishVoice(voice,true)
+        val count=n.counts[source]?:return
+        if(count==1)n.counts.remove(source) else n.counts[source]=count-1
+        // SMF has no per-voice ID. Paired FIFO on the one routed channel preserves both
+        // actual note-ons (including velocities) and both note-off times for same-key overlaps.
+        val press=n.presses.removeFirst()
+        engine.noteOff(n.channel,n.key)
+        if(recording)savePress(n,press,clockTick(eventNs?:System.nanoTime()))
+        if(n.owners.isEmpty())finishVoice(voice,false,eventNs)
     }
-    fun noteUp(key:Int,source:InputSource=InputSource.TOUCH){
+    fun noteUp(key:Int,source:InputSource=InputSource.TOUCH,eventNs:Long?=null){
         val voice=held.keys.firstOrNull{it.key==key&&held[it]?.owners?.contains(source)==true}?:return
-        releaseOwner(voice,source)
+        releaseOwner(voice,source,eventNs)
     }
     fun releaseHeld(commit:Boolean=true,silenceBacking:Boolean=true) {
         held.keys.toList().forEach{finishVoice(it,commit)}
@@ -364,6 +398,7 @@ fun EditorScreen(
             if(recording && commit && overrideValue>=64){takeControls.add(RecordedControl(recordTrackId?:trackId,recordChannel?:channel,clockTick(),64,0));takeDirty[0]=true}
             livePedalOverride=null
         }
+        pedalOwners.clear()
         if(silenceBacking)engine.allNotesOff()
     }
     fun checkpointTake(){
@@ -372,7 +407,7 @@ fun EditorScreen(
         val end=if(recording)clockTick()else recordEndTick
         val notes=takeNotes.toMutableList()
         if(recording)for(n in held.values){
-            if(n.channel==ch&&end>n.tick)notes.add(NewMidiNote(n.track,n.channel,n.key,n.tick,end,n.velocity))
+            if(n.channel==ch)for(press in n.presses)notes.add(NewMidiNote(n.track,n.channel,n.key,press.tick,max(end,press.tick+1),press.velocity))
         }
         val controls=takeControls.toMutableList()
         if(controls.lastOrNull{it.controller==64}?.value?.let{it>=64}==true)
@@ -409,12 +444,13 @@ fun EditorScreen(
         }){created=editor.commitChannelTake(ch,start,end,notes,controls,takeId=id)}
     }
     fun stop(reset:Boolean=false){
+        hardwareCutoff[0]=hardware.inputBoundary()
         cancelPending()
         val wasRecording=recording
         val at=if(wasRecording)clockTick()else if(playing)transport.positionTick else cursorTick()
         releaseHeld()
         if(reset)transport.stop()else transport.pause()
-        recording=false;playing=false
+        recording=false;playing=false;recordClock=null
         if(wasRecording)recordEndTick=at
         setCursor(if(reset)0L else at)
         if(reset){
@@ -636,7 +672,11 @@ fun EditorScreen(
                 if(debugUi)android.util.Log.d("MiniDawGrip","record request channel=$ch started=$started playing=${transport.isPlaying} ready=${engine.isReady} error=${transport.lastError}")
                 if(!started||!transport.isPlaying){message=transport.lastError?:"Unable to start recording.";return@launch}
                 trackId=representative.id;channel=ch
-                recordOriginTick=start;recordEndTick=start;recordOriginNs=System.nanoTime()
+                val capture=transport.captureClock()
+                if(capture==null){transport.pause();message="Recording clock is unavailable.";return@launch}
+                // Input accepted while the worker was preparing belongs to the previous state.
+                hardwareCutoff[0]=hardware.inputBoundary();releaseHeld(silenceBacking=false)
+                recordOriginTick=start;recordEndTick=start;recordClock=capture
                 takeId=java.util.UUID.randomUUID().toString();takeDirty[0]=false
                 recordTrackId=representative.id;recordChannel=ch;recording=true;playing=true
                 follow=true
@@ -748,26 +788,46 @@ fun EditorScreen(
         val hold=sustainSelected?:return
         update(after={ok->if(ok)sustainSelected=null}){editor.deleteSustainHold(hold)}
     }
+    fun applyLivePedal(owner:InputSource,value:Int,atNs:Long){
+        pedalOwners.remove(owner);pedalOwners[owner]=value
+        livePedalOverride=value
+        val out=if(recording)recordChannel?:channel else channel
+        engine.controlChange(out,64,value)
+        if(recording){takeControls.add(RecordedControl(recordTrackId?:trackId,out,clockTick(atNs),64,value));takeDirty[0]=true}
+    }
     fun togglePedal() {
         val effective=livePedalOverride?:model.playbackView().channelStateAt(channel,clockTick()).sustain
-        val value=if(effective>=64)0 else 127
-        livePedalOverride=value
-        engine.controlChange(channel,64,value)
-        if(recording){takeControls.add(RecordedControl(recordTrackId?:trackId,recordChannel?:channel,clockTick(),64,value));takeDirty[0]=true}
+        applyLivePedal(InputSource.TOUCH,if(effective>=64)0 else 127,System.nanoTime())
     }
-
-    val hardwareReceive by rememberUpdatedState<(Int,Int,Int)->Unit>({status,d1,d2->
-        // Route the chosen hardware port to the currently selected MIDI channel.
-        when(status and 0xf0) {
-            0x90 -> if(d2==0)noteUp(d1,InputSource.HARDWARE) else if(ready)noteDownChannel(d1,d2,channel,InputSource.HARDWARE)
-            0x80 -> noteUp(d1,InputSource.HARDWARE)
-            0xb0 -> when(d1) {
-                64 -> {
-                    livePedalOverride=d2
-                    engine.controlChange(channel,64,d2)
-                    if(recording){takeControls.add(RecordedControl(recordTrackId?:trackId,recordChannel?:channel,clockTick(),64,d2));takeDirty[0]=true}
-                }
-                120,123 -> releaseHeld()
+    fun releaseHardware(incoming:Int?,resetPedal:Boolean,atNs:Long){
+        fun matches(s:InputSource)=s is InputSource.Hardware && (incoming==null||s.incomingChannel==incoming)
+        for((voice,n) in held.toMap())for((source,count) in n.counts.filterKeys(::matches))repeat(count){releaseOwner(voice,source,atNs)}
+        if(resetPedal && pedalOwners.keys.any(::matches)){
+            val effectiveOwner=pedalOwners.keys.last()
+            pedalOwners.keys.removeAll(::matches)
+            if(matches(effectiveOwner)){
+                val out=if(recording)recordChannel?:channel else channel
+                livePedalOverride=pedalOwners.values.lastOrNull()
+                val tick=clockTick(atNs)
+                val restore=livePedalOverride?:model.playbackView().channelStateAt(out,tick).sustain
+                engine.controlChange(out,64,restore)
+                if(recording){takeControls.add(RecordedControl(recordTrackId?:trackId,out,tick,64,restore));takeDirty[0]=true}
+            }
+        }
+    }
+    val hardwareReceive by rememberUpdatedState<(CapturedMidi)->Unit>(receive@{m->
+        // A pre-arm message, including an old release, must not alter a new take.
+        if(m.nanos<hardwareCutoff[0])return@receive
+        if(m.isFlush){releaseHardware(null,true,m.nanos);return@receive}
+        val incoming=m.status and 15
+        val source=InputSource.Hardware(incoming)
+        when(m.status and 0xf0){
+            0x90 -> if(m.d2==0)noteUp(m.d1,source,m.nanos) else if(ready)noteDownChannel(m.d1,m.d2,channel,source,m.nanos)
+            0x80 -> noteUp(m.d1,source,m.nanos)
+            0xb0 -> when(m.d1){
+                64 -> applyLivePedal(source,m.d2,m.nanos)
+                123 -> releaseHardware(incoming,false,m.nanos) // All notes off respects sustain.
+                120 -> releaseHardware(incoming,true,m.nanos)
             }
         }
     })
@@ -1344,16 +1404,13 @@ fun EditorScreen(
         }
         EditorDialog.PLAY_NOTE -> ValueDialog("Play MIDI key",60,0,127,"The note plays with the selected channel instrument. In record mode it is recorded.", {dialog=null}){key->preview(key);dialog=null}
         EditorDialog.MIDI_INPUT -> MidiInputDialog(hardware,hardwareStatus,channel,{dialog=null},onDisconnect={
-            if(recording||playing)stop() else releaseHeld()
+            hardwareCutoff[0]=hardware.inputBoundary();releaseHardware(null,true,System.nanoTime())
             hardware.close();hardwareStatus="No MIDI device connected";dialog=null
         },onConnect={choice->
-            if(recording||playing)stop() else releaseHeld()
+            hardwareCutoff[0]=hardware.inputBoundary();releaseHardware(null,true,System.nanoTime())
             hardware.connect(choice,{status->
                 hardwareStatus=status;message=status
-                if(status.contains("disconnected")) {
-                    currentStop(false)
-                }
-            },{status,d1,d2->hardwareReceive(status,d1,d2)})
+            },{event->hardwareReceive(event)})
             dialog=null
         })
         EditorDialog.TAKE_RECOVERY -> AlertDialog(

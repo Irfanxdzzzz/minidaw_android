@@ -1,0 +1,44 @@
+package game.papiano.midieditor
+
+import game.papiano.midieditor.midi.MidiEditor
+import game.papiano.midieditor.midi.MidiProject
+import java.io.File
+import javax.sound.midi.MidiSystem
+import javax.sound.midi.ShortMessage
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class StagedMidiExportsTest {
+    @get:Rule val temp = TemporaryFolder()
+    @Test fun exactSnapshotSurvivesFreshOwnerLaterEditAndCancellationOfAnotherRequest() {
+        val dir = temp.newFolder("exports")
+        val store = StagedMidiExports(dir)
+        val edit = MidiEditor(MidiProject.blank("Take A"))
+        val track = edit.project.tracks.first().id
+        edit.setProgram(track, 4, 0, 41)
+        edit.insertNote(track, 4, 70, 120, 600, 98)
+        edit.setControl(track, 4, 130, 64, 108)
+        val original = store.prepare(edit.project)
+        edit.insertNote(track, 4, 72, 900, 1280, 77)
+        val newer = store.prepare(edit.project)
+        assertNotEquals(original.token, newer.token)
+        assertEquals("Take A.mid", original.fileName)
+        val reopened = StagedMidiExports(dir)
+        reopened.discard(newer.token)
+        val events = reopened.open(original.token).use { input ->
+            val sequence = MidiSystem.getSequence(input.buffered())
+            sequence.tracks.flatMap { t -> (0 until t.size()).mapNotNull { i ->
+                val e=t[i]; (e.message as? ShortMessage)?.let { listOf(e.tick,it.command.toLong(),it.channel.toLong(),it.data1.toLong(),it.data2.toLong()) }
+            } }
+        }
+        assertEquals(listOf(listOf(120L,144L,4L,70L,98L)),events.filter { it[1]==144L && it[4]>0 })
+        assertTrue(events.any { it.take(4)==listOf(600L,128L,4L,70L) })
+        assertTrue(events.contains(listOf(130L,176L,4L,64L,108L)))
+        assertTrue(runCatching { reopened.open(newer.token).close() }.isFailure)
+        assertTrue(runCatching { reopened.open("../outside.mid").close() }.isFailure)
+        reopened.discard(original.token)
+        assertEquals(0,dir.listFiles()!!.size)
+    }
+}

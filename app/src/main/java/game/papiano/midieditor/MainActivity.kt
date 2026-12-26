@@ -167,7 +167,18 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
         uri?.let(model::importMidi)
     }
     val exportMidi = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/midi")) { uri ->
-        if (uri == null) model.cancelExport() else model.exportMidi(uri)
+        model.finishExport(uri)
+    }
+    // Registered at a stable top-level position even when the restored process starts at Home.
+    val readyExport = model.preparedExport
+    LaunchedEffect(readyExport) {
+        if (readyExport != null && model.markExportLaunched(readyExport)) {
+            try { exportMidi.launch(readyExport.fileName) }
+            catch (e: Exception) {
+                model.finishExport(null)
+                model.show("Cannot open the save picker. Your project is safe. Try exporting again.")
+            }
+        }
     }
     val pickFont = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(model::pickSoundFont)
@@ -227,7 +238,7 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit) {
                     onRestoreSoundFont={if(model.soundFontLoading)model.show("SoundFont is loading")else model.restoreDefaultSoundFont()},
                     recoveredTake=model.recoveredTake(),
                     onHome = model::home,
-                    onExport = { model.prepareExport()?.let(exportMidi::launch) },
+                    onExport = model::prepareExport,
                     engine = model.engine,
                     onPickSoundFont = {
                         if (model.soundFontLoading) model.show("SoundFont is loading")

@@ -1,0 +1,3 @@
+<devices><device manufacturer="MiniDAW Tests" product="Virtual event source">
+    <output-port name="Timestamp contract port"/>
+</device></devices>
