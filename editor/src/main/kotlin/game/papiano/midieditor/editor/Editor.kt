@@ -122,14 +122,20 @@ fun EditorScreen(
     var hardwareStatus by remember{mutableStateOf("No MIDI device connected")}
     val noteIndex=model.noteIndex
     val controlIndex=model.controlIndex
-    fun initialTrack(project:MidiProject)=project.tracks.asSequence()
-        .filter{it.hasChannelEvents&&project.pedalLaneForTrack(it.id)==null}
-        .minByOrNull{it.channelNumbers.min()}?:project.tracks.first()
-    var trackId by remember {mutableLongStateOf(initialTrack(model).id)}
-    var channel by remember {mutableIntStateOf(model.tracks.firstOrNull{it.id==trackId}?.channels()?.firstOrNull() ?:0)}
+    val arranged=remember(modelPublication){arrangementLanes(model)}
+    val channelsByRow=remember(arranged){arranged.filter{it.inlinePedal==null}.associate{it.id to it.channelNumbers}}
+    val noteRows=remember(arranged){arranged.filter{it.pedalChannel==null&&it.channelNumbers.isNotEmpty()}}
+    fun initialTrack(project:MidiProject,lanes:List<ArrangementLane> = arrangementLanes(project)):MidiTrack {
+        val id=lanes.firstOrNull{it.pedalChannel==null&&it.channelNumbers.isNotEmpty()}?.id
+            ?:lanes.firstOrNull{it.inlinePedal==null}?.id
+        return project.tracks.firstOrNull{it.id==id}?:project.tracks.first()
+    }
+    var trackId by remember {mutableLongStateOf(initialTrack(model,arranged).id)}
+    var channel by remember {mutableIntStateOf(channelsByRow[trackId]?.firstOrNull()?:0)}
     val track=model.tracks.firstOrNull{it.id==trackId}?:model.tracks.first()
+    val trackChannels=channelsByRow[track.id].orEmpty()
     val trackIndex=model.tracks.indexOf(track)
-    val color = trackColor(track.channelNumbers.singleOrNull()?:trackIndex)
+    val color = trackColor(trackChannels.singleOrNull()?:trackIndex)
     val trackNotes=noteIndex.notesForTrack(track.id)
     var selection by remember {mutableStateOf<Set<Long>>(emptySet(),referentialEqualityPolicy())}
     var selectionFrame by remember{mutableStateOf<MidiSelectionBounds?>(null)}
@@ -272,7 +278,7 @@ fun EditorScreen(
         if(missingTrack){
             val nextTrack=initialTrack(model)
             trackId=nextTrack.id
-            channel=nextTrack.channels().firstOrNull()?:0
+            channel=nextTrack.arrangementChannels.firstOrNull()?:model.sustainChannelForTrack(nextTrack.id)?:0
         }
         if(missingTrack||missingClip||wrongAutomation){
             songView=true;automationView=false;mixedPedalView=false;velocityOpen=false;selectedClipId=null;selection=emptySet();ccSelected=null;sustainSelected=null
@@ -516,11 +522,11 @@ fun EditorScreen(
         val resolved=model.pedalLaneForTrack(id)?:id
         val newTrack=model.tracks.firstOrNull{it.id==resolved}?:return
         trackId=newTrack.id
-        val channels=newTrack.channels()
+        val channels=channelsByRow[newTrack.id].orEmpty()
         if(channel !in channels&&channels.isNotEmpty())channel=channels.first()
         selection=emptySet();selectionFrame=null;ccSelected=null;sustainSelected=null
     }
-    fun hasChannel(id:Long)=model.tracks.firstOrNull{it.id==id}?.channelNumbers?.isNotEmpty()==true
+    fun hasChannel(id:Long)=channelsByRow[id].orEmpty().isNotEmpty()
     fun createAt(id:Long,tick:Long,onGridLine:Boolean=false){
         if(recording||editBusy||transportPending||takeCommitPending||takeFailure)return
         val resolved=model.pedalLaneForTrack(id)?:id
@@ -540,7 +546,7 @@ fun EditorScreen(
         selection=emptySet();ccSelected=null;sustainSelected=null;contextTarget=null;selectTool=false
         changeAutomation(sourceView(clip,focusProjectTick,RollViewport(0.0,1.0,74.0,24.0)))
     }
-    fun openSustainChannel(){
+    fun openSustainChannel(createIfMissing:Boolean=false){
         if(recording||transportPending||takeCommitPending||takeFailure)return
         val ch=channel
         if(model.tracks.none{ch in it.channelNumbers})return
@@ -550,7 +556,13 @@ fun EditorScreen(
             channel=ch;contextTarget=null;selection=emptySet();ccSelected=null;sustainSelected=null;dialog=null
         }
         val id=model.sustainTrackForChannel(ch)
-        if(id!=null){choose(id);return}
+        if(id!=null){
+            val tick=cursorTick()
+            val clip=navigationClip(model.clipsForTrack(id),tick)
+            if(clip!=null){dialog=null;openAutomation(id,ch,clip,tick.coerceIn(clip.startTick,clip.endTick-1))}
+            else{choose(id);message="No pedal clip yet. Tap + on the sustain row."}
+            return
+        }
         // Imported mixed note/controller tracks already own their raw CC64 messages.
         // Open the actual channel automation without inventing another SMF track.
         if(model.controlIndex.hasController(ch,64)){
@@ -566,6 +578,11 @@ fun EditorScreen(
             changeAutomation(previous.copy(left=focus-fraction*span,span=span));selection=emptySet();ccSelected=null;sustainSelected=null;dialog=null
             return
         }
+        if(!createIfMissing){
+            noteRows.firstOrNull{ch in it.channelNumbers}?.let{choose(it.id)}
+            message="Tap + Pedal under channel ${ch+1} to add sustain."
+            return
+        }
         var created=-1L
         update(after={ok->if(ok)choose(created)}){created=editor.ensureSustainTrack(ch)}
     }
@@ -575,10 +592,12 @@ fun EditorScreen(
         if(clip==null){
             val resolved=model.pedalLaneForTrack(id)?:id
             val tick=atTick?:cursorTick()
-            val existing=model.clipsForTrack(resolved).firstOrNull{tick>=it.startTick&&tick<it.endTick}
-            if(existing!=null){openRoll(resolved,tick-existing.offset,preserveSelection,existing);return}
-            // Opening a track in a gap only focuses the row; creation is an explicit action.
-            selectTrack(id);contextTarget=null;return
+            val existing=navigationClip(model.clipsForTrack(resolved),tick)
+            if(existing!=null){
+                val focus=tick.coerceIn(existing.startTick,existing.endTick-1)
+                openRoll(resolved,focus-existing.offset,preserveSelection,existing);return
+            }
+            selectTrack(id);contextTarget=null;message="No clip yet. Tap + on this track.";return
         }
         cancelPaste();rememberClipPitch()
         if(songView||automationView)velocityOpen=false
@@ -689,7 +708,7 @@ fun EditorScreen(
             }
         }
     }
-    val hasRecordTarget=remember(model){model.tracks.any{model.pedalLaneForTrack(it.id)==null&&it.channelNumbers.isNotEmpty()}}
+    val hasRecordTarget=noteRows.isNotEmpty()
     fun startRecord(){
         cancelPaste()
         if(!hasRecordTarget){message="Add a MIDI channel before recording.";return}
@@ -703,7 +722,7 @@ fun EditorScreen(
         stop()
         if(takeNotes.isNotEmpty()||takeControls.isNotEmpty()){message="Save the previous recording first.";return}
         val ch=target.channel
-        val representative=model.tracks.firstOrNull{model.pedalLaneForTrack(it.id)==null&&ch in it.channelNumbers}
+        val representative=noteRows.firstOrNull{ch in it.channelNumbers}
         if(representative==null){message="Choose an existing MIDI channel.";return}
         selectTrack(representative.id);channel=ch
         selectedClipId=null;automationView=false;velocityOpen=false;songView=true;selection=emptySet()
@@ -845,14 +864,14 @@ fun EditorScreen(
         val result=withContext(Dispatchers.Default){runCatching<MidiPastePlan?>{
             val p=placement
             require(p.snapshot===snapshot){"Project changed; place a fresh copy"}
-            require(snapshot.tracks.firstOrNull{it.id==p.targetTrackId}?.channelNumbers?.isNotEmpty()==true){"Place a copy on a MIDI channel"}
+            require(noteRows.any{it.id==p.targetTrackId}){"Place a copy on a MIDI channel"}
             if(p.clip!=null){p.snapshot.validateClipPaste(p.clip,p.targetTrackId,p.tick);null}
             else{
                 val c=requireNotNull(p.notes)
                 val plan=p.snapshot.planPaste(c,p.targetTrackId,p.tick,p.key,timeline=p.timeline,ownerClipId=p.ownerClipId)
-                // Check every actual note endpoint, not the whole frame including empty rows.
-                val neutral=snapshot.tracks.filter{it.channelNumbers.isEmpty()}.mapTo(HashSet()){it.id}
-                require(plan.destinationTrackIds.none{it in neutral}){"Choose MIDI channel tracks for all copied notes"}
+                // Onsets must stay visible; legitimate SMF releases can live on separate
+                // invisible raw rows and are never remapped just for display.
+                require(acceptsPasteEndpoints(snapshot,plan,arranged)){"Choose MIDI channel tracks for all copied notes"}
                 plan
             }
         }}
@@ -1075,7 +1094,7 @@ fun EditorScreen(
                         pasteCheck?.takeIf{it.request===p}?.let{it.error==null},p.notes?.bounds!=null,(p.notes?.maxKey?:p.originKey)-p.originKey,p.notes?.maxTrackOffset?:0)}
                     if(songView){
                         ArrangementScreen(
-                            model=model,cache=arrangementCache,trackId=track.id,selected=selection,leftTick=arrangementLeft,visibleTicks=arrangementSpan,
+                            model=model,cache=arrangementCache,projectedLanes=arranged,trackId=track.id,selected=selection,leftTick=arrangementLeft,visibleTicks=arrangementSpan,
                             playhead=0L,selectionMode=selectTool,
                             onSelectTrack={id->selectTrack(id);contextTarget=null},
                             onOpenTrack={id->openRoll(id)},onOpenTrackAt={id,tick->openRoll(id,tick)},
@@ -1097,6 +1116,7 @@ fun EditorScreen(
                             onZoom={follow=false;zoomTime(it)},onAddTrack={dialog=EditorDialog.NEW_TRACK},
                             onAddChannelTrack={ch->if(!recording&&!transportPending&&!takeFailure){channel=ch;dialog=EditorDialog.NEW_CHANNEL_TRACK}},
                             onOpenSustain={ch->if(!recording&&!transportPending&&!takeFailure){channel=ch;openSustainChannel()}},
+                            onAddSustain={ch->if(!recording&&!transportPending&&!takeFailure){channel=ch;openSustainChannel(createIfMissing=true)}},
                             selectedChannel=channel,onTrackOptions={id->selectTrack(id);contextTarget=null;dialog=EditorDialog.TRACK_MENU},onDismissContext={contextTarget=null},accessibleMarker={slowTick.longValue},
                             onClipChange=::editClip,
                             onCreateClip={id,tick->
@@ -1308,8 +1328,8 @@ fun EditorScreen(
                 ChannelSettingsDrawer(Modifier.width(drawerWidth).fillMaxHeight().windowInsetsPadding(controlInsets.only(WindowInsetsSides.End)),
                     controlIndex,channel,slowTick,recording||transportPending||takeCommitPending||takeFailure,
                     onProgram={dialog=EditorDialog.PROGRAM},onVolume={dialog=EditorDialog.VOLUME},onPan={dialog=EditorDialog.PAN},
-                    existingChannels=track.channelNumbers.toList(),onFocusChannel={next->
-                        if(next in track.channelNumbers&&next!=channel&&!recording){
+                    existingChannels=trackChannels,onFocusChannel={next->
+                        if(next in trackChannels&&next!=channel&&!recording){
                             releaseHeld(silenceBacking=!playing);channel=next;ccSelected=null;sustainSelected=null
                         }
                     },
@@ -1420,20 +1440,27 @@ fun EditorScreen(
             } else {
                 add(MenuAction("Edit notes","Exact note values",enabled=!recording){dialog=EditorDialog.NOTES})
                 add(MenuAction(if(velocityOpen)"Hide velocity" else "Velocity",enabled=!recording){openLane(Lane.VELOCITY);dialog=null})
-                add(MenuAction(if(sustainOpen)"Hide sustain" else "Sustain",enabled=!recording){openLane(Lane.SUSTAIN);dialog=null})
-                add(MenuAction("Sustain Pedal", "Channel ${channel+1} CC64",enabled=!recording){dialog=null;openSustainChannel()})
+                add(MenuAction(if(sustainOpen)"Hide sustain" else "Sustain","Show or hide the pedal overlay in this piano roll",enabled=!recording){openLane(Lane.SUSTAIN);dialog=null})
                 if(recording)add(MenuAction("Keyboard options"){dialog=EditorDialog.KEYBOARD_MENU})
             }
             }
             add(MenuAction("Grid","Snap and note length",enabled=!recording){dialog=EditorDialog.SNAP})
             add(MenuAction("View","Zoom, position and navigation"){dialog=EditorDialog.VIEW_MENU})
         },{dialog=null})
-        EditorDialog.TRACK_LIST -> ActionMenu("Tracks",model.tracks.map{t->MenuAction(t.name.ifBlank{"Track ${model.tracks.indexOf(t)+1}"},"Open piano roll"){dialog=null;openRoll(t.id)}}, {dialog=null})
+        EditorDialog.TRACK_LIST -> ActionMenu("Tracks",arranged.filter{it.channelNumbers.isNotEmpty()}.map{lane->
+            val ch=lane.pedalChannel
+            if(ch!=null)MenuAction("Sustain · CC64","Channel ${ch+1} · Edit shared pedal"){
+                dialog=null;channel=ch;openSustainChannel()
+            }else MenuAction(lane.name.ifBlank{"Track ${model.tracks.indexOfFirst{it.id==lane.id}+1}"},
+                "CH "+lane.channelNumbers.joinToString(", "){(it+1).toString()}+" · Open track"){
+                dialog=null;openRoll(lane.id)
+            }
+        }.ifEmpty{listOf(MenuAction("No MIDI channels",enabled=false){})}, {dialog=null})
         EditorDialog.TRACK_MENU -> ActionMenu(track.name.ifBlank{"Track ${trackIndex+1}"},buildList{
-            if(track.channelNumbers.isNotEmpty())add(MenuAction("New clip","One bar at the selected grid line"){createAt(track.id,cursorTick())})
+            if(trackChannels.isNotEmpty())add(MenuAction("New clip","One bar at the selected grid line"){createAt(track.id,cursorTick())})
             add(MenuAction("Track properties","Rename or reorder"){dialog=EditorDialog.TRACK})
-            if(track.channelNumbers.size>1)add(MenuAction("MIDI channel","Channel ${channel+1}"){dialog=EditorDialog.TRACK_CHANNELS})
-            if(channel in track.channelNumbers){
+            if(trackChannels.size>1)add(MenuAction("MIDI channel","Channel ${channel+1}"){dialog=EditorDialog.TRACK_CHANNELS})
+            if(channel in trackChannels){
                 add(MenuAction("Instrument",presetName(channel,controlIndex.stateAt(channel,0L).program,controlIndex.soundingBankAt(channel,0L))){dialog=EditorDialog.PROGRAM})
                 add(MenuAction("Volume","CC7 · ${channelState!!.volume}"){dialog=EditorDialog.VOLUME})
                 add(MenuAction("Pan","CC10 · ${channelState!!.pan}"){dialog=EditorDialog.PAN})
@@ -1441,7 +1468,7 @@ fun EditorScreen(
             }
             add(MenuAction("Delete track",enabled=!recording&&!editBusy&&(model.tracks.size>1||track.channelNumbers.isNotEmpty())){askRemove(null)})
         },{dialog=null})
-        EditorDialog.TRACK_CHANNELS -> ActionMenu("MIDI channel",track.channelNumbers.map{ch->
+        EditorDialog.TRACK_CHANNELS -> ActionMenu("MIDI channel",trackChannels.map{ch->
             MenuAction("Channel ${ch+1}",if(ch==channel)"Selected" else null){
                 releaseHeld(silenceBacking=!playing);channel=ch;dialog=EditorDialog.TRACK_MENU
             }
@@ -1506,7 +1533,7 @@ fun EditorScreen(
             }
         }
         EditorDialog.NEW_TRACK -> {
-            val used=remember(model.noteIndex){model.tracks.asSequence().flatMap{it.channelNumbers.asSequence()}.toSet()}
+            val used=remember(arranged){arranged.flatMap{it.channelNumbers}.toSet()}
             val available=(0..15).filterTo(linkedSetOf()){it !in used}
             val free=available.firstOrNull{it!=9}?:available.firstOrNull()?:0
             if(available.isEmpty())ActionMenu("All 16 MIDI channels are in use",used.sorted().map{ch->
@@ -1515,7 +1542,7 @@ fun EditorScreen(
             else NewChannelDialog(free,available,{dialog=null}){name,ch,program->
                 var created=-1L
                 update(after={ok->if(ok){selectTrack(created);channel=ch;selection=emptySet();ccSelected=null}}){
-                    require(editor.project.tracks.none{ch in it.channelNumbers}){"That MIDI channel already exists; add a track to it instead"}
+                    require(arrangementLanes(editor.project).none{ch in it.channelNumbers}){"That MIDI channel already exists; add a track to it instead"}
                     created=editor.addTrack(name,ch,program)
                 }
                 dialog=null
@@ -1545,9 +1572,10 @@ fun EditorScreen(
                         if(model===target.snapshot&&!recording&&!editBusy&&!transportPending&&!takeCommitPending&&!takeFailure){
                             releaseHeld();dismiss()
                             update(after={ok->if(ok){
-                                val surviving=model.tracks.firstOrNull{it.id==target.row&&it.channelNumbers.isNotEmpty()}
-                                    ?:initialTrack(model)
-                                trackId=surviving.id
+                                val remaining=arrangementLanes(model)
+                                val surviving=remaining.firstOrNull{it.id==target.row&&it.channelNumbers.isNotEmpty()}
+                                    ?:remaining.firstOrNull{it.pedalChannel==null}?:remaining.first()
+                                trackId=if(surviving.inlinePedal==null)surviving.id else initialTrack(model,remaining).id
                                 channel=channel.takeIf{it in surviving.channelNumbers}?:surviving.channelNumbers.firstOrNull()?:0
                                 songView=true;automationView=false;mixedPedalView=false;selectedClipId=null;selectedArrangementClip=null
                                 selection=emptySet();selectionFrame=null;sustainSelected=null;ccSelected=null;clipTarget=null;contextTarget=null
@@ -1573,7 +1601,7 @@ fun EditorScreen(
                 dialog=null
                 if(playing)stop()
                 val shown=model
-                val id=shown.tracks.firstOrNull{shown.pedalLaneForTrack(it.id)==null&&ch in it.channelNumbers}?.id?:track.id
+                val id=noteRows.firstOrNull{ch in it.channelNumbers}?.id?:track.id
                 update(after={ok->if(ok){
                     val pos=cursorTick();val sounding=model.playbackView().channelStateAt(ch,pos)
                     val bank=model.playbackView().controlIndex.soundingBankAt(ch,pos)
@@ -1591,7 +1619,7 @@ fun EditorScreen(
             val cc=if(volume)7 else 10
             ChannelValueDialog(if(volume)"Channel ${channel+1} volume • CC7" else "Channel ${channel+1} pan • CC10",
                 if(volume)channelState!!.volume else channelState!!.pan,dialogTick,{dialog=null}) {value,tick->
-                val ch=channel;val id=model.tracks.firstOrNull{model.pedalLaneForTrack(it.id)==null&&ch in it.channelNumbers}?.id?:track.id
+                val ch=channel;val id=noteRows.firstOrNull{ch in it.channelNumbers}?.id?:track.id
                 update(after={ok->if(ok)engine.controlChange(ch,cc,value)}){editor.setChannelControl(id,ch,tick,cc,value)}
                 dialog=null
             }
@@ -1743,8 +1771,7 @@ fun EditorScreen(
         EditorDialog.RECORD_TARGET -> {
             val targets=remember(model,dialogTick){
                 val index=model.playbackView().controlIndex
-                model.tracks.asSequence().filter{model.pedalLaneForTrack(it.id)==null}
-                    .flatMap{it.channelNumbers.asSequence()}.distinct().sorted().map{ch->
+                noteRows.asSequence().flatMap{it.channelNumbers.asSequence()}.distinct().sorted().map{ch->
                         val state=index.stateAt(ch,dialogTick)
                         RecordingTarget(ch,presetName(ch,state.program,index.soundingBankAt(ch,dialogTick)))
                     }.toList()

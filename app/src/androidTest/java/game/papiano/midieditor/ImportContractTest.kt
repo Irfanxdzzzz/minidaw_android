@@ -205,4 +205,93 @@ class ImportContractTest {
         libraryRow.assertIsDisplayed()
         rule.onNodeWithContentDescription("MIDI arrangement.",substring=true).assertDoesNotExist()
     }
+
+    // Independently encoded, original synthetic controller/isolated-note data, not user MIDI.
+    // VOLUME and PEDAL occupy exact, identified SMF event fields, never arbitrary byte matches.
+    private fun repairFixture(volume: Int, pedal: Int): ByteArray {
+        fun octet(v: Int) = v.toString(16).padStart(2, '0')
+        val data = listOf(
+            "4d546864000000060001000301e0",
+            "4d54726b0000002000ff0305536574757000ff510307a12000b007VV00b707VV00bf07VV00ff2f00",
+            "4d54726b0000003200ff030b496e74726f206e6f74657300c0288170b040PP8170b040008b2090364e7880360bac0890472d7880471378ff2f00",
+            "4d54726b0000001700ff03044261737300c221009223297882230d00ff2f00",
+        ).joinToString("").replace("VV", octet(volume)).replace("PP", octet(pedal))
+        return data.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    }
+
+    @Test fun repairedImportKeepsLongRestEditableAndExportsPedalOnOriginalChannelAndTrack() {
+        home()
+        val source = repairFixture(255, 100)
+        val input = document("Recovered-${System.nanoTime()}.mid", source)
+        val output = document("Recovered-out-${System.nanoTime()}.mid", byteArrayOf())
+        openDocument(input)
+        awaitText("Corrected 3 volume values (255 → 127)")
+        fun desc(label: String) = rule.onNodeWithContentDescription(label, substring = true)
+        fun waitDesc(label: String) = rule.waitUntil(15_000) {
+            rule.onAllNodesWithContentDescription(label, substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        fun dialogText(s: String, partial: Boolean = false) =
+            rule.onNode(hasText(s, substring = partial) and hasAnyAncestor(isDialog()) and hasClickAction())
+        fun snapshot() = rule.runOnIdle {
+            checkNotNull(androidx.lifecycle.ViewModelProvider(rule.activity)[AppModel::class.java].editorSnapshot())
+        }
+        waitDesc("MIDI arrangement.")
+        val before = snapshot()
+        assertEquals(listOf("Setup", "Intro notes", "Bass"), before.tracks.map { it.name })
+        val intro = before.tracks[1].id
+        val clip = before.clipsForTrack(intro).single()
+        assertEquals(1920L, clip.startTick)
+        assertEquals(7920L, clip.endTick)
+        assertEquals(listOf(1920L,7680L), before.notes().filter { it.trackId == intro }.map { it.startTick })
+        fun checkedReturn() {
+            waitDesc("Piano roll.")
+            assertEquals("Opening a row must not materialize clips or notes", before, snapshot())
+            desc("Back to arrangement").performClick()
+            waitDesc("MIDI arrangement.")
+        }
+        // Open an imported track explicitly from inside its silent introduction; not a blank clip.
+        desc("Editing tools").performClick()
+        dialogText("Tracks").performScrollTo().performClick()
+        rule.onAllNodes(hasText("Setup", substring = true) and hasAnyAncestor(isDialog())).assertCountEquals(0)
+        dialogText("Intro notes", partial = true).performScrollTo().performClick()
+        checkedReturn()
+        val rail = desc("Track 1: Intro notes")
+        rail.performTouchInput { doubleClick(center) }
+        checkedReturn()
+        val open = desc("MIDI arrangement.").fetchSemanticsNode().config[
+            androidx.compose.ui.semantics.SemanticsActions.CustomActions
+        ].single { it.label == "Open selected track" }
+        rule.runOnIdle { assertTrue(open.action()) }
+        checkedReturn()
+
+        // Select and edit the controller via its real displayed lane (no direct model edits).
+        val pedalLabel = "Existing Sustain CC64 on channel 1"
+        rule.onAllNodesWithContentDescription(pedalLabel, substring = true).assertCountEquals(1)
+        desc(pedalLabel).assertIsDisplayed()
+        captureDashboardOnCleanCi("repaired-import-arrangement.png")
+        desc(pedalLabel).performTouchInput { click(center) }
+        waitDesc("Sustain Pedal CC64 automation.")
+        captureDashboardOnCleanCi("repaired-import-cc64.png")
+        desc("Editing tools").performClick()
+        dialogText("Edit CC64 values").performScrollTo().performClick()
+        awaitText("Tick 240 • value 100 • ON")
+        rule.onNodeWithText("Tick 240 • value 100 • ON").performScrollTo().performClick()
+        rule.onNode(hasSetTextAction() and hasText("Value (0–127)")).performScrollTo().performTextReplacement("93")
+        dialogText("Save event").performScrollTo().performClick()
+        rule.waitUntil(10_000) { snapshot().channelStateAt(0,240L).sustain == 93 }
+        desc("Back to arrangement").performClick()
+        waitDesc("MIDI arrangement.")
+        desc("Project menu").performClick()
+        dispatch(Intent.ACTION_CREATE_DOCUMENT, output) {
+            dialogText("Export MIDI").performScrollTo().performClick()
+        }
+        // Independent byte oracle checks every track, channel, note and CC at its original tick.
+        // In particular, hidden CH8/16 setup data must still be present in the exported document.
+        val expected = repairFixture(127, 93)
+        rule.waitUntil(15_000) {
+            resolver.openInputStream(output)?.use { it.readBytes().size >= expected.size } == true
+        }
+        assertArrayEquals(expected, resolver.openInputStream(output)?.use { it.readBytes() })
+        assertArrayEquals("Leave the input document untouched", source, resolver.openInputStream(input)?.use { it.readBytes() })
+    }
 }

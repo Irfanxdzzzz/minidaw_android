@@ -47,6 +47,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import game.papiano.midieditor.midi.MidiPastePlan
+import game.papiano.midieditor.midi.MidiMessage
 import game.papiano.midieditor.midi.MidiClip
 import game.papiano.midieditor.midi.NewMidiNote
 import game.papiano.midieditor.midi.MidiNote
@@ -379,24 +381,58 @@ private class ArrangementTapHistory{
     var coordinates:LayoutCoordinates?=null
 }
 internal fun rulerScrubTick(anchor:Long,candidate:Long,deltaX:Float,slop:Float,dragging:Boolean):Long = if(dragging||kotlin.math.abs(deltaX)>slop)candidate else anchor
-internal data class ArrangementLane(val id:Long,val name:String,val channelNumbers:List<Int>,val inlinePedal:Int?=null)
+internal data class ArrangementLane(val id:Long,val name:String,val channelNumbers:List<Int>,
+    val inlinePedal:Int?=null,val pedalChannel:Int?=inlinePedal)
+
+/** A track-open command is navigation, not a timeline hit or a request to create a clip. */
+internal fun navigationClip(clips:List<MidiClip>,tick:Long):MidiClip? =
+    clips.asSequence().filterNot{it.deleted}.minWithOrNull(compareBy<MidiClip>{
+        when { tick<it.startTick->it.startTick-tick; tick>=it.endTick->tick-(it.endTick-1); else->0L }
+    }.thenBy{it.startTick}.thenBy{it.id})
 
 internal fun arrangementLanes(model:MidiProject):List<ArrangementLane> {
-    val playable=model.tracks.filter{it.channelNumbers.isNotEmpty()}
-    val tracks=if(playable.isEmpty())model.tracks else playable
-    val tracksByChannel=tracks.groupBy{it.channelNumbers.minOrNull()}
-    val channels=playable.flatMap{it.channelNumbers}.distinct().sorted()
+    val explicit=model.clipLayout.asSequence().filterNot{it.deleted}.map{it.trackId}.toSet()
+    val rows=model.tracks.mapNotNull{track->
+        val owner=model.pedalLaneForTrack(track.id)
+        if(owner!=null && owner!=track.id)return@mapNotNull null
+        val pedal=model.sustainChannelForTrack(track.id)
+        val channels=when {
+            pedal!=null->listOf(pedal)
+            track.arrangementChannels.isNotEmpty()->track.arrangementChannels
+            track.id in explicit->track.channelNumbers
+            else->emptyList()
+        }
+        if(channels.isEmpty())null else ArrangementLane(track.id,track.name,channels,pedalChannel=pedal)
+    }
+    val byChannel=rows.groupBy{it.channelNumbers.first()}
     return buildList {
-        tracksByChannel[null].orEmpty().forEach{add(ArrangementLane(it.id,it.name,it.channelNumbers))}
-        for(channel in channels){
-            tracksByChannel[channel].orEmpty().sortedBy{model.pedalLaneForTrack(it.id)!=null}.forEach{
-                add(ArrangementLane(it.id,it.name,it.channelNumbers))
-            }
-            if(model.sustainTrackForChannel(channel)==null&&model.controlIndex.hasController(channel,64)){
-                // This display lane opens the real events on their original source tracks.
-                add(ArrangementLane(-1L-channel,"Sustain Pedal",listOf(channel),inlinePedal=channel))
+        for(ch in 0..15){
+            addAll(byChannel[ch].orEmpty().sortedBy{it.pedalChannel!=null})
+            if(model.sustainTrackForChannel(ch)==null && model.controlIndex.hasController(ch,64)){
+                // A view of original events, not a new track or a copy of the pedal.
+                add(ArrangementLane(-1L-ch,"Sustain Pedal",listOf(ch),inlinePedal=ch))
             }
         }
+        if(isEmpty())model.tracks.firstOrNull()?.let{add(ArrangementLane(it.id,it.name,emptyList()))}
+    }
+}
+
+/** Hidden metadata rows cannot acquire note onsets through a frame paste. A real
+ * cross-track release must retain its original (possibly invisible) physical row. */
+internal fun acceptsPasteEndpoints(model:MidiProject,plan:MidiPastePlan,lanes:List<ArrangementLane>):Boolean{
+    val noteRows=lanes.filter{it.pedalChannel==null&&it.channelNumbers.isNotEmpty()}.mapTo(HashSet()){it.id}
+    val rawById=model.tracks.associateBy{it.id}
+    val releaseChannels=HashMap<Long,Int>()
+    return plan.targetTrackId in noteRows && plan.endpoints.all{e->
+        e.onTrackId in noteRows && (e.offTrackId in noteRows || run{
+            val mask=releaseChannels.getOrPut(e.offTrackId){
+                rawById[e.offTrackId]?.events?.fold(0){m,event->
+                    val msg=event.message as? MidiMessage.Channel
+                    if(msg?.isNoteOff==true)m or (1 shl msg.channel) else m
+                }?:0
+            }
+            mask and (1 shl e.channel)!=0
+        })
     }
 }
 
@@ -436,6 +472,7 @@ internal fun ArrangementScreen(
     onAddChannelTrack:(Int)->Unit={},
     onTrackOptions:(Long)->Unit={},
     onOpenSustain:(Int)->Unit={},
+    onAddSustain:(Int)->Unit=onOpenSustain,
     recordingPreview:()->List<NewMidiNote> = {emptyList()},
     recordingTrack:Long?=null,
     recordingChannel:Int?=null,
@@ -448,7 +485,8 @@ internal fun ArrangementScreen(
     pasteVisual:PasteVisual?=null,onPlacePaste:(Long,Long)->Unit={_,_->},
     onResizeExact:()->Unit={},onSelectionFrame:(MidiSelectionBounds?)->Unit={},editGrid:Long=0L,
     onHydrateClipSelection:(MidiClip,Set<Long>)->Unit={_,_->},
-    onBeginRulerPan:()->Unit={}
+    onBeginRulerPan:()->Unit={},
+    projectedLanes:List<ArrangementLane>?=null
 ) {
     // Expensive content projection and exact note index are tied to project revision, not playhead.
     val projection=remember(model.noteIndex,cache){cache.read(model)}
@@ -456,7 +494,7 @@ internal fun ArrangementScreen(
     LaunchedEffect(projection){
         meterData.value=projection.cachedMeters ?: withContext(Dispatchers.Default){projection.prepareMeters()}
     }
-    val lanes=remember(projection){arrangementLanes(model)}
+    val lanes=projectedLanes?:remember(projection){arrangementLanes(model)}
     val trackNumbers=remember(lanes){lanes.filter{it.inlinePedal==null}.mapIndexed{i,track->track.id to i+1}.toMap()}
     val selectScope=rememberCoroutineScope()
     val ticket=remember{longArrayOf(0L)}
@@ -488,6 +526,7 @@ internal fun ArrangementScreen(
     val addTrack by rememberUpdatedState(onAddTrack)
     val addSibling by rememberUpdatedState(onAddChannelTrack)
     val openPedal by rememberUpdatedState(onOpenSustain)
+    val addPedal by rememberUpdatedState(onAddSustain)
     val trackOptions by rememberUpdatedState(onTrackOptions)
     val isLocked by rememberUpdatedState(interactionLocked||recordingChannel!=null)
     val currentRecording by rememberUpdatedState(recordingPreview)
@@ -770,8 +809,7 @@ internal fun ArrangementScreen(
                 ) {
                     itemsIndexed(lanes,key={_,track->track.id}){index,track->
                         val isChosen=track.id==trackId
-                        val alias=model.pedalLaneForTrack(track.id)?.takeIf{it!=track.id}
-                        val trackTitle=if(alias!=null)"Shared pedal source" else track.name.ifBlank{"Track ${trackNumbers[track.id]}"}
+                        val trackTitle=track.name.ifBlank{"Track ${trackNumbers[track.id]}"}
                         val ch=track.inlinePedal?:track.channelNumbers.minOrNull()
                         val rowColor=trackColor(ch?:index)
                         val showTrackContext={
@@ -779,7 +817,7 @@ internal fun ArrangementScreen(
                             if(!isLocked&&input.projection===projection){
                                 ++ticket[0]
                                 tapHistory.previous=null;fixedFrame=null;chooseClip(null);select(emptySet())
-                                val pedal=track.inlinePedal?:alias?.let(model::sustainChannelForTrack)
+                                val pedal=track.inlinePedal
                                 if(pedal!=null)openPedal(pedal)else{
                                     val tick=lineAt(currentPlayhead())
                                     val y=(rulerPx+index*rowPx-scrollPx()+rowPx*.5f)/fullHeight
@@ -795,37 +833,34 @@ internal fun ArrangementScreen(
                                 .combinedClickable(
                                     role=Role.Button,
                                     enabled=!interactionLocked && recordingChannel==null,
-                                    onClickLabel=if(track.inlinePedal!=null)"Edit sustain pedal" else "Track options",
-                                    onLongClickLabel="Track options",
-                                    onClick=showTrackContext,
+                                    onClickLabel=if(track.pedalChannel!=null)"Edit sustain pedal" else "Track options",
+                                    onLongClickLabel=if(track.inlinePedal!=null)"Edit sustain pedal" else "Track options",
+                                    onClick={
+                                        val chPedal=track.pedalChannel
+                                        if(chPedal==null)showTrackContext() else if(!isLocked){
+                                            ++ticket[0];tapHistory.previous=null;fixedFrame=null;dismissContext();openPedal(chPedal)
+                                        }
+                                    },
                                     onLongClick=showTrackContext,
                                     onDoubleClick={if(!isLocked){
                                         fixedFrame=null;dismissContext()
-                                        if(track.inlinePedal!=null){openPedal(track.inlinePedal)}else if(alias!=null){model.sustainChannelForTrack(alias)?.let(openPedal)}else{
-                                        choose(track.id)
-                                        val gen=++ticket[0];val at=currentPlayhead()
-                                        selectScope.launch {
-                                            val block=withContext(Dispatchers.Default){projection.row(track.id).blockAt(at)}
-                                            if(input.projection===projection&&ticket[0]==gen&&!isLocked){
-                                                if(block!=null){if(openClip!=null)openClip?.invoke(block.clip,null)else openAt(track.id,at)}
-                                            }
-                                        }
-                                        }
+                                        ++ticket[0];tapHistory.previous=null
+                                        track.pedalChannel?.let(openPedal)?:openTrackAction(track.id)
                                     }}
                                 ).semantics {
                                     contentDescription=track.inlinePedal?.let{"Existing Sustain CC64 on channel ${it+1}"}
                                         ?:"Track ${trackNumbers[track.id]}: $trackTitle"
                                     this.selected=isChosen
                                     stateDescription=listOf(if(isChosen)"Selected" else "Not selected")
-                                        .plus(track.channelNumbers.map{"Channel ${it+1}"}).joinToString(", ")
+                                        .plus(track.channelNumbers.map{"Channel ${it+1}"}).plus(if(track.pedalChannel!=null)listOf("Shared sustain pedal, CC64")else emptyList()).joinToString(", ")
                                     customActions=listOfNotNull(
                                         if(track.inlinePedal==null)CustomAccessibilityAction("Channel and track settings"){
                                             if(!isLocked){++ticket[0];dismissContext();trackOptions(track.id);true}else false
                                         }else null,
                                         if(track.inlinePedal==null&&track.channelNumbers.isNotEmpty())CustomAccessibilityAction("Add clip at playhead") {
-                                            if(!isLocked){fixedFrame=null;choose(track.id);if(alias==null)createClip(track.id,lineAt(currentPlayhead()))else model.sustainChannelForTrack(alias)?.let(openPedal)};true
+                                            if(!isLocked){fixedFrame=null;choose(track.id);createClip(track.id,lineAt(currentPlayhead()))};true
                                         }else null,
-                                        if(track.inlinePedal==null)CustomAccessibilityAction("Select all track notes") {
+                                        if(track.pedalChannel==null&&track.channelNumbers.isNotEmpty())CustomAccessibilityAction("Select all track notes") {
                                             val generation=++ticket[0]
                                             selectScope.launch {
                                                 val ids=withContext(Dispatchers.Default){projection.row(track.id).allIds()}
@@ -851,7 +886,7 @@ internal fun ArrangementScreen(
                                 Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(1.dp)){
                                     if(ch!=null)Text("CH "+track.channelNumbers.joinToString(", "){(it+1).toString()},fontSize=10.sp,lineHeight=12.sp,color=TextMuted,
                                         maxLines=1,overflow=TextOverflow.Ellipsis)
-                                    Text(trackTitle,color=if(isChosen)Color.White else Color(0xFFD3D3D5),
+                                    Text(if(track.pedalChannel!=null)"Sustain · CC64" else trackTitle,color=if(isChosen)Color.White else Color(0xFFD3D3D5),
                                         fontSize=12.sp,lineHeight=14.sp,fontWeight=if(isChosen)FontWeight.SemiBold else FontWeight.Normal,
                                         maxLines=if(ch!=null)1 else 2,overflow=TextOverflow.Ellipsis)
                                 }
@@ -867,7 +902,7 @@ internal fun ArrangementScreen(
                                 .semantics{contentDescription="Add track to channel "+(chosenChannel+1)},contentAlignment=Alignment.CenterStart){Text("+ Track",color=Color.White,fontSize=12.sp)}
                             // A dedicated row or the visible imported-CC64 strip already opens the pedal.
                             if(model.sustainTrackForChannel(chosenChannel)==null&&!model.controlIndex.hasController(chosenChannel,64)){
-                                Box(Modifier.fillMaxWidth().heightIn(min=48.dp).dawFocusOutline().clickable(enabled=!interactionLocked&&recordingChannel==null,role=Role.Button){openPedal(chosenChannel)}
+                                Box(Modifier.fillMaxWidth().heightIn(min=48.dp).dawFocusOutline().clickable(enabled=!interactionLocked&&recordingChannel==null,role=Role.Button){addPedal(chosenChannel)}
                                     .semantics{contentDescription="Sustain Pedal for channel "+(chosenChannel+1)},contentAlignment=Alignment.CenterStart){Text("+ Pedal",color=Color.White,fontSize=12.sp)}
                             }
                         }

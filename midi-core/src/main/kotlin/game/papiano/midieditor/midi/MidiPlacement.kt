@@ -33,6 +33,8 @@ internal fun MidiProject.requireEditableNoteRange(trackId:Long,start:Long,end:Lo
 
 /** Project-identity-bound geometric placement. No MIDI objects, event IDs, history, or
  * source edits are allocated by pointer movement. Full pairing is verified at confirmation. */
+data class MidiPasteEndpoint(val onTrackId:Long,val offTrackId:Long,val channel:Int)
+
 class MidiPastePlan internal constructor(internal val snapshot:MidiProject,
     val targetTrackId:Long,val targetTick:Long,val targetKey:Int,internal val notes:List<Note>) {
     /** Exact physical rows touched by this plan, including cross-row releases but not
@@ -42,6 +44,8 @@ class MidiPastePlan internal constructor(internal val snapshot:MidiProject,
             for(note in notes){ add(note.onTrack); add(note.offTrack) }
         }
     }
+    /** A destination's onset and release can live on different physical SMF tracks. */
+    val endpoints:List<MidiPasteEndpoint> by lazy { notes.map{MidiPasteEndpoint(it.onTrack,it.offTrack,it.entry.channel)}.distinct() }
     internal data class Note(val onTrack:Long,val offTrack:Long,val pitch:Int,val start:Long,
         val end:Long,val entry:MidiClipboard.Entry,val owner:MidiClip?=null)
 }

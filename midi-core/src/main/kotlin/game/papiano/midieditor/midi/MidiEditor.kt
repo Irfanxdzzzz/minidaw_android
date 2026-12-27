@@ -987,8 +987,12 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
     fun addTrack(name: String, channel: Int, program: Int = project.channelStateAt(0)[channel].program): Long {
         require(name.isNotBlank() && channel in 0..15 && program in 0..127)
         require(project.tracks.size < MidiCodec.MAX_TRACKS) { "Track limit reached" }
-        val used = project.tracks.any { it.hasChannelEvents && channel in it.channelNumbers }
-        require(!used || project.channelStateAt(0)[channel].program == program) {
+        // A conductor's CC7/CC10 setup is not a reservation for a particular instrument.
+        // Real note/explicitly addressed rows, banks and programs still share one patch per channel.
+        val used = project.tracks.any { it.claimsInstrument(channel) }
+        val authored = project.tracks.any { channel in it.arrangementChannels }
+        val currentProgram = project.channelStateAt(0)[channel].program
+        require(!authored || currentProgram == program) {
             "Channel is shared; change its instrument explicitly or choose an unused channel"
         }
         val id = trackId()
@@ -999,7 +1003,15 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         if (!used) events.addAll(listOf(channelEvent(0, 0xb0, channel, 0, 0),
             channelEvent(0, 0xb0, channel, 32, 0), channelEvent(0, 0xc0, channel, program)))
         events.add(MidiEvent(0, eventId(), MidiMessage.Meta(0x2f, emptyList())))
-        transact { it.copy(tracks = it.tracks + MidiTrack(id, name, events)) }
+        transact { p ->
+            val candidate=p.copy(tracks = p.tracks + MidiTrack(id, name, events))
+            // An imported setup-only channel is still available for a first musical row.
+            // Keep its imported patch when the requested program matches; otherwise treat
+            // the explicit preset choice as an initial-GM edit, not a reset of future PCs.
+            val plan=if(used && !authored && program!=currentProgram)
+                candidate.planInitialGmInstrument(id,channel,program) else null
+            if(plan==null)candidate else candidate.applyGmPlan(plan,plan.events.map{it.copy(event=it.event.copy(id=eventId()))})
+        }
         return id
     }
     fun renameTrack(trackId: Long, name: String) {

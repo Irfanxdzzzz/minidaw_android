@@ -188,11 +188,12 @@ class AppModel(application: Application, private val exportState: SavedStateHand
                 ?: error("Could not read selected file")
             ProjectStore.normalizeName(cleanName) to data
         }
-        val project = withContext(Dispatchers.Default) {
-            prepareForEditor(MidiCodec.read(bytes, name))
+        val (project, notice) = withContext(Dispatchers.Default) {
+            val imported = MidiCodec.readImport(bytes, name)
+            prepareForEditor(imported.project) to imported.notice
         }
         showProject(withContext(Dispatchers.IO) { storageLock.withLock { store.create(project) } })
-        show("MIDI imported")
+        show(notice)
     }
 
     fun rename(id: String, name: String) = operation {

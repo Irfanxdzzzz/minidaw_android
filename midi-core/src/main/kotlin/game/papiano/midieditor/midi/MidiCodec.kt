@@ -5,6 +5,16 @@ import java.io.ByteArrayOutputStream
 /** Explicit import/export failure, never silently drops a source event. */
 class MidiFormatException(message: String) : IllegalArgumentException(message)
 
+/** A user import may repair one documented nonstandard volume encoding. Private snapshots
+ * always use strict read(). The caller can tell the user exactly what changed. */
+data class MidiImportResult(val project: MidiProject, val correctedVolumeEvents: Int) {
+    val notice: String get() = when (correctedVolumeEvents) {
+        0 -> "MIDI imported"
+        1 -> "MIDI imported. Corrected 1 volume value (255 → 127)."
+        else -> "MIDI imported. Corrected $correctedVolumeEvents volume values (255 → 127)."
+    }
+}
+
 /**
  * Standard MIDI File 0/1 (PPQ). Type 1 export preserves source tracks, their channel messages,
  * all meta-event payloads, SysEx, original tick positions and event order at the same tick.
@@ -17,7 +27,14 @@ object MidiCodec {
     const val MAX_EVENT_PAYLOAD = 1024 * 1024
     private const val MAX_DELTA = 0x0fffffffL
 
-    fun read(bytes: ByteArray, name: String = "Imported MIDI"): MidiProject {
+    fun read(bytes: ByteArray, name: String = "Imported MIDI"): MidiProject =
+        decode(bytes, name, externalImport = false).project
+
+    fun readImport(bytes: ByteArray, name: String = "Imported MIDI"): MidiImportResult =
+        decode(bytes, name, externalImport = true)
+
+    private fun decode(bytes: ByteArray, name: String, externalImport: Boolean): MidiImportResult {
+        var correctedVolumeEvents = 0
         checkFormat(bytes.size <= MAX_FILE_BYTES, "MIDI exceeds supported 32 MiB limit")
         val r = Reader(bytes)
         checkFormat(r.fourCC() == "MThd", "Missing MThd MIDI header")
@@ -59,7 +76,20 @@ object MidiCodec {
                         in 0x80..0xef -> {
                             running = first
                             val d1 = t.dataByte()
-                            val d2 = if (oneData(first)) 0 else t.dataByte()
+                            // Some exporters write full-scale volume as an unsigned byte (FF).
+                            // Accept only the value slot of an *explicit* CC7, never a status,
+                            // a note/other controller or a running-status event. Do not skip bytes
+                            // or resynchronize; every remaining event must still parse strictly.
+                            val d2 = if (oneData(first)) 0 else if (externalImport && first in 0xb0..0xbf && d1 == 7) {
+                                val value = t.u8()
+                                if (value == 0xff) {
+                                    correctedVolumeEvents++
+                                    127
+                                } else {
+                                    checkFormat(value < 0x80, "Invalid MIDI data byte")
+                                    value
+                                }
+                            } else t.dataByte()
                             event = MidiMessage.Channel(first, d1, d2)
                         }
                         0xff -> {
@@ -91,7 +121,7 @@ object MidiCodec {
             tracks.add(MidiTrack(index.toLong(), trackName ?: "Track ${index + 1}", events))
         }
         checkFormat(r.remaining == 0, "Unexpected extra chunks/data after declared MIDI tracks")
-        return MidiProject(name, ppq, tracks, extra)
+        return MidiImportResult(MidiProject(name, ppq, tracks, extra), correctedVolumeEvents)
     }
 
     /**
