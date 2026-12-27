@@ -1,4 +1,4 @@
-# Verify responsive display matrix without skipped profiles and editor regression gates [minidaw-ci]. Recheck exact actionable accessibility selectors.
+# Verify responsive display matrix without skipped profiles and editor regression gates [minidaw-ci]. Recheck exact actionable accessibility selectors. Verify fixed footer after IME dismissal.
 name: Verify Android editor and build APKs
 
 on:

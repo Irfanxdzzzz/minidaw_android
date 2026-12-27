@@ -279,9 +279,44 @@ class ImportContractTest {
         dialogText("Edit CC64 values").performScrollTo().performClick()
         awaitText("Tick 240 • value 100 • ON")
         dialogText("Tick 240 • value 100 • ON").performScrollTo().performClick()
-        rule.onNode(hasSetTextAction() and hasText("Value (0–127)") and hasAnyAncestor(isDialog()))
-            .performScrollTo().performTextReplacement("93")
-        dialogText("Save event").performScrollTo().performClick()
+        val value = rule.onNode(hasSetTextAction() and hasText("Value (0–127)") and hasAnyAncestor(isDialog()))
+        value.performScrollTo().performTextReplacement("93")
+        value.assertTextContains("93")
+        // This single-line numeric editor advertises the keyboard's Done action.
+        value.performImeAction()
+        // DawModal pins its footer outside the scrollable body. Wait for Done's
+        // real system hide animation; use Back only if the IME remains shown.
+        // Never scroll a non-scrollable footer.
+        fun imeFlags(): Set<String> {
+            val dump = android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                inst.uiAutomation.executeShellCommand("dumpsys input_method")
+            ).bufferedReader().use { it.readText() }
+            return Regex("""\bmInputShown\s*=\s*(true|false)\b""")
+                .findAll(dump).map { it.groupValues[1] }.toSet()
+        }
+        rule.waitForIdle()
+        var stable = 0
+        var previous = emptySet<String>()
+        val fallbackAt = android.os.SystemClock.elapsedRealtime() + 1500L
+        rule.waitUntil(6000) {
+            val flags = imeFlags()
+            stable = if (flags.size == 1 && flags == previous) stable + 1 else 0
+            previous = flags
+            stable >= 1 && (flags == setOf("false") ||
+                (flags == setOf("true") && android.os.SystemClock.elapsedRealtime() >= fallbackAt))
+        }
+        if (previous == setOf("true")) {
+            inst.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        }
+        var hidden = 0
+        rule.waitUntil(6000) {
+            hidden = if (imeFlags() == setOf("false")) hidden + 1 else 0
+            hidden >= 2
+        }
+        // Assert the dialog and the actual value survived keyboard dismissal.
+        value.assertTextContains("93")
+        val save = dialogText("Save event")
+        save.assertIsDisplayed().assertIsEnabled().performTouchInput { click(center) }
         rule.waitUntil(10_000) { snapshot().channelStateAt(0,240L).sustain == 93 }
         action("Back to arrangement").performClick()
         waitDesc("MIDI arrangement.")
