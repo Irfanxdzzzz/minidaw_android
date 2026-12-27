@@ -587,6 +587,7 @@ fun EditorScreen(
         update(after={ok->if(ok)choose(created)}){created=editor.ensureSustainTrack(ch)}
     }
     fun openRoll(id:Long,atTick:Long?=null,preserveSelection:Boolean=false,clip:MidiClip?=null){
+        if(debugUi)android.util.Log.d("MiniDawClipTarget","openRoll track=$id clip=${clip?.id} at=$atTick recording=$recording transportPending=$transportPending takeCommitPending=$takeCommitPending takeFailure=$takeFailure songView=$songView")
         if(recording||transportPending||takeCommitPending||takeFailure)return
         if(!hasChannel(id)){selectTrack(id);contextTarget=null;return}
         if(clip==null){
@@ -609,6 +610,7 @@ fun EditorScreen(
         selectTrack(id)
         selectedClipId=clip?.id
         songView=false;contextTarget=null;selectTool=false
+        if(debugUi)android.util.Log.d("MiniDawClipTarget","openRoll accepted track=$trackId clip=$selectedClipId songView=$songView automation=$automationView")
         selection=if(preserveSelection)previousSelection.filterTo(linkedSetOf()){model.noteIndex.byId(it)?.trackId==id}else emptySet()
         val focus=atTick?:previous?.startTick?:arrangementLeft
         if(clip!=null){

@@ -282,31 +282,27 @@ class ImportContractTest {
         val value = rule.onNode(hasSetTextAction() and hasText("Value (0–127)") and hasAnyAncestor(isDialog()))
         value.performScrollTo().performTextReplacement("93")
         value.assertTextContains("93")
-        // This single-line numeric editor advertises the keyboard's Done action.
-        value.performImeAction()
-        // DawModal pins its footer outside the scrollable body. Wait for Done's
-        // real system hide animation; use Back only if the IME remains shown.
-        // Never scroll a non-scrollable footer.
-        fun imeFlags(): Set<String> {
-            val dump = android.os.ParcelFileDescriptor.AutoCloseInputStream(
-                inst.uiAutomation.executeShellCommand("dumpsys input_method")
-            ).bufferedReader().use { it.readText() }
-            return Regex("""\bmInputShown\s*=\s*(true|false)\b""")
-                .findAll(dump).map { it.groupValues[1] }.toSet()
-        }
+        // The native keyboard advertises Done, but Compose exposes ImeAction.Default.
+        // Observe the actual keyboard and dismiss it with Back only when truly shown.
+        // DawModal pins its footer outside the scrollable body; never scroll it.
+        val automation = inst.uiAutomation
+        fun shell(command: String): String = android.os.ParcelFileDescriptor.AutoCloseInputStream(
+            automation.executeShellCommand(command)
+        ).bufferedReader().use { it.readText() }
+        fun imeFlags(): Set<String> = Regex("""\bmInputShown\s*=\s*(true|false)\b""")
+            .findAll(shell("dumpsys input_method")).map { it.groupValues[1] }.toSet()
         rule.waitForIdle()
         var stable = 0
         var previous = emptySet<String>()
-        val fallbackAt = android.os.SystemClock.elapsedRealtime() + 1500L
+        val keyboardSettledAt = android.os.SystemClock.elapsedRealtime() + 1000L
         rule.waitUntil(6000) {
             val flags = imeFlags()
             stable = if (flags.size == 1 && flags == previous) stable + 1 else 0
             previous = flags
-            stable >= 1 && (flags == setOf("false") ||
-                (flags == setOf("true") && android.os.SystemClock.elapsedRealtime() >= fallbackAt))
+            stable >= 1 && android.os.SystemClock.elapsedRealtime() >= keyboardSettledAt
         }
         if (previous == setOf("true")) {
-            inst.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+            shell("input keyevent KEYCODE_BACK")
         }
         var hidden = 0
         rule.waitUntil(6000) {
@@ -316,7 +312,30 @@ class ImportContractTest {
         // Assert the dialog and the actual value survived keyboard dismissal.
         value.assertTextContains("93")
         val save = dialogText("Save event")
-        save.assertIsDisplayed().assertIsEnabled().performTouchInput { click(center) }
+        save.assertIsDisplayed().assertIsEnabled()
+        // A native Dialog is its own input window. Resolve the visible app-owned
+        // Save label in screen coordinates, as the existing volume contract does.
+        // Tap once, no retries and no direct dialog/model callback.
+        fun saveRects(node: android.view.accessibility.AccessibilityNodeInfo?,
+                      hits: MutableList<android.graphics.Rect>) {
+            if (node == null || node.packageName?.toString() != inst.targetContext.packageName) return
+            if (node.text?.toString() == "Save event" && node.isEnabled && node.isVisibleToUser) {
+                val rect = android.graphics.Rect().also { node.getBoundsInScreen(it) }
+                if (!rect.isEmpty) hits.add(rect)
+            }
+            for (i in 0 until node.childCount) saveRects(node.getChild(i), hits)
+        }
+        var target: android.graphics.Rect? = null
+        rule.waitUntil(5000) {
+            val hits = mutableListOf<android.graphics.Rect>()
+            saveRects(automation.rootInActiveWindow, hits)
+            target = hits.distinct().singleOrNull()
+            target != null
+        }
+        val button = checkNotNull(target)
+        assertEquals(setOf("false"), imeFlags())
+        shell("input tap ${button.centerX()} ${button.centerY()}")
+        rule.waitUntil(10_000) { rule.onAllNodesWithText("Channel 1 • sustain CC64").fetchSemanticsNodes().isEmpty() }
         rule.waitUntil(10_000) { snapshot().channelStateAt(0,240L).sustain == 93 }
         action("Back to arrangement").performClick()
         waitDesc("MIDI arrangement.")

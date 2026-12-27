@@ -2507,7 +2507,11 @@ class EditorProductionInteractionTest {
         val timeline=desc("MIDI arrangement.")
         val y=desc("Track $row: $title").fetchSemanticsNode().boundsInRoot.center.y-timeline.fetchSemanticsNode().boundsInRoot.top
         timeline.performTouchInput{doubleClick(Offset(width*tick/15360f,y))}
-        awaitDesc("Piano roll.")
+        try{awaitDesc("Piano roll.")}catch(t:Throwable){
+            runCatching { visualEvidence("open-timeline-clip-failure") }
+            runCatching { rule.onRoot().printToLog("MiniDawClipTarget") }
+            throw t
+        }
     }
     @Test fun arrangementAccessibleSelectionAndRollInspectorUseAudibleProjectTime(){
         val seed=MidiEditor(MidiProject.blank("Projected editing"))

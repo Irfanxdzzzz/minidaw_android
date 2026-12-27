@@ -1056,18 +1056,25 @@ internal fun ArrangementScreen(
                                         }
 
                                         var cancelled=false
-                                        val quick=withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                        val quick=try{withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
                                             while(!released && !moved && !pinching) {
                                                 val event=awaitPointerEvent()
                                                 if(event.changes.count{it.pressed}>1) {pinching=true;break}
                                                 val c=event.changes.firstOrNull{it.id==down.id}
-                                                if(c==null||c.isConsumed){cancelled=true;break}
+                                                if(c==null||c.isConsumed){
+                                                    if(traceTaps&&doubleCandidate)android.util.Log.d("MiniDawClipTarget","quick cancel g=$generation missing=${c==null} consumed=${c?.isConsumed} pressed=${c?.pressed} event=${event.type}")
+                                                    cancelled=true;break
+                                                }
                                                 last=c
                                                 if(!c.pressed)released=true
                                                 if((c.position-from).getDistance()>viewConfiguration.touchSlop)moved=true
                                             }
                                             true
+                                        }}catch(e:kotlinx.coroutines.CancellationException){
+                                            if(traceTaps&&doubleCandidate)android.util.Log.d("MiniDawClipTarget","quick coroutine cancelled g=$generation released=$released moved=$moved pinching=$pinching",e)
+                                            throw e
                                         }
+                                        if(traceTaps&&doubleCandidate)android.util.Log.d("MiniDawClipTarget","quick complete g=$generation ticket=${ticket[0]} cancelled=$cancelled released=$released moved=$moved pinching=$pinching timedOut=${quick==null} locked=$isLocked sameProjection=${input.projection===now.projection}")
                                         if(cancelled)return@awaitEachGesture
                                         if(released && !moved) {
                                             if(rowIndex!=null && !isLocked && input.projection===now.projection && ticket[0]==generation) {
@@ -1082,6 +1089,7 @@ internal fun ArrangementScreen(
                                                         // Commit the same marker chosen by the first tap, whether
                                                         // its asynchronous context lookup completed or was superseded.
                                                         val marker=checkNotNull(lastTap).tick.coerceIn(c.startTick,c.endTick-1)
+                                                        if(traceTaps)android.util.Log.d("MiniDawClipTarget","commit double g=$generation clip=${c.id} track=$id marker=$marker onOpenClip=${openClip!=null}")
                                                         if(openClip!=null)openClip?.invoke(c,marker)else openAt(id,marker)
                                                     }
                                                 } else {
