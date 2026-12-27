@@ -131,6 +131,7 @@ fun EditorScreen(
         return project.tracks.firstOrNull{it.id==id}?:project.tracks.first()
     }
     var trackId by remember {mutableLongStateOf(initialTrack(model,arranged).id)}
+    var revealTrackId by remember{mutableStateOf<Long?>(null)}
     var channel by remember {mutableIntStateOf(channelsByRow[trackId]?.firstOrNull()?:0)}
     val track=model.tracks.firstOrNull{it.id==trackId}?:model.tracks.first()
     val trackChannels=channelsByRow[track.id].orEmpty()
@@ -515,6 +516,7 @@ fun EditorScreen(
     }
     fun selectTrack(id:Long){
         if(id==trackId||recording||transportPending||takeCommitPending||takeFailure)return
+        revealTrackId=null
         cancelPaste()
         releaseHeld(silenceBacking=!playing)
         if(!songView)savedRolls[trackId]=rollViewport.value
@@ -584,7 +586,7 @@ fun EditorScreen(
             return
         }
         var created=-1L
-        update(after={ok->if(ok)choose(created)}){created=editor.ensureSustainTrack(ch)}
+        update(after={ok->if(ok){choose(created);revealTrackId=created}}){created=editor.ensureSustainTrack(ch)}
     }
     fun openRoll(id:Long,atTick:Long?=null,preserveSelection:Boolean=false,clip:MidiClip?=null){
         if(debugUi)android.util.Log.d("MiniDawClipTarget","openRoll track=$id clip=${clip?.id} at=$atTick recording=$recording transportPending=$transportPending takeCommitPending=$takeCommitPending takeFailure=$takeFailure songView=$songView")
@@ -1096,7 +1098,8 @@ fun EditorScreen(
                         pasteCheck?.takeIf{it.request===p}?.let{it.error==null},p.notes?.bounds!=null,(p.notes?.maxKey?:p.originKey)-p.originKey,p.notes?.maxTrackOffset?:0)}
                     if(songView){
                         ArrangementScreen(
-                            model=model,cache=arrangementCache,projectedLanes=arranged,trackId=track.id,selected=selection,leftTick=arrangementLeft,visibleTicks=arrangementSpan,
+                            model=model,cache=arrangementCache,projectedLanes=arranged,revealTrackId=revealTrackId,
+                            onRevealTrackDone={id->if(revealTrackId==id)revealTrackId=null},trackId=track.id,selected=selection,leftTick=arrangementLeft,visibleTicks=arrangementSpan,
                             playhead=0L,selectionMode=selectTool,
                             onSelectTrack={id->selectTrack(id);contextTarget=null},
                             onOpenTrack={id->openRoll(id)},onOpenTrackAt={id,tick->openRoll(id,tick)},
@@ -1528,7 +1531,7 @@ fun EditorScreen(
             val ch=channel
             TextDialog("New track • Channel ${ch+1}","Track ${model.tracks.size+1}","Create",{dialog=null}){name->
                 var created=-1L
-                update(after={ok->if(ok){selectTrack(created);channel=ch;selection=emptySet();ccSelected=null}}){
+                update(after={ok->if(ok){selectTrack(created);channel=ch;selection=emptySet();ccSelected=null;revealTrackId=created}}){
                     created=editor.addChannelTrack(name,ch)
                 }
                 dialog=null
@@ -1543,7 +1546,7 @@ fun EditorScreen(
             },{dialog=null})
             else NewChannelDialog(free,available,{dialog=null}){name,ch,program->
                 var created=-1L
-                update(after={ok->if(ok){selectTrack(created);channel=ch;selection=emptySet();ccSelected=null}}){
+                update(after={ok->if(ok){selectTrack(created);channel=ch;selection=emptySet();ccSelected=null;revealTrackId=created}}){
                     require(arrangementLanes(editor.project).none{ch in it.channelNumbers}){"That MIDI channel already exists; add a track to it instead"}
                     created=editor.addTrack(name,ch,program)
                 }

@@ -1039,7 +1039,49 @@ class EditorProductionInteractionTest {
             rule.waitUntil(10_000){rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
                 rule.runOnIdle{rule.activity.window.decorView.hasWindowFocus()}}
             mark("activate the dedicated rail Add pedal once")
-            railAction("Sustain Pedal for channel 1")
+            val rail=rule.onNode(hasScrollToIndexAction())
+            val add=desc("Sustain Pedal for channel 1")
+            rail.performScrollToNode(hasContentDescription("Sustain Pedal for channel 1"))
+            add.assertIsDisplayed().assertIsEnabled().assertHasClickAction()
+            val railBounds=rail.fetchSemanticsNode().boundsInWindow
+            val addBounds=add.fetchSemanticsNode().boundsInWindow
+            assertTrue("Add pedal must be fully reachable inside the actual rail, not clipped by transport: $addBounds / $railBounds",
+                addBounds.height>=48f*pxPerDp-1f && addBounds.top>=railBounds.top-1f &&
+                    addBounds.bottom<=railBounds.bottom+1f && addBounds.center.x in railBounds.left..railBounds.right)
+            val addShift=rule.runOnIdle{
+                val decor=rule.activity.window.decorView
+                check(decor.hasWindowFocus())
+                val screen=IntArray(2);val window=IntArray(2)
+                decor.getLocationOnScreen(screen);decor.getLocationInWindow(window)
+                Offset((screen[0]-window[0]).toFloat(),(screen[1]-window[1]).toFloat())
+            }
+            dialogEvidence("shared-pedal-before-add-touch")
+            val addPoint=addBounds.center+addShift
+            mark("physical Add pedal tap at $addPoint")
+            val addDown=android.os.SystemClock.uptimeMillis()
+            fun addTouch(action:Int,time:Long){
+                val event=android.view.MotionEvent.obtain(addDown,time,action,addPoint.x,addPoint.y,0)
+                event.source=android.view.InputDevice.SOURCE_TOUCHSCREEN
+                try{assertTrue("Android rejected Add pedal touch action=$action",automation.injectInputEvent(event,true))}
+                finally{event.recycle()}
+            }
+            addTouch(android.view.MotionEvent.ACTION_DOWN,addDown)
+            android.os.SystemClock.sleep(70)
+            addTouch(android.view.MotionEvent.ACTION_UP,android.os.SystemClock.uptimeMillis())
+            mark("wait actual dedicated row commit and automatically revealed plus")
+            rule.waitUntil(10_000){changed.get().tracks.size==3 && changed.get().sustainTrackForChannel(0)!=null}
+            val dedicated=desc("Track 3: Sustain Pedal")
+            val addClip=desc("Add clip to Sustain Pedal")
+            rule.waitUntil(10_000){runCatching{dedicated.assertIsDisplayed().assertIsSelected();addClip.assertIsDisplayed().assertIsEnabled();true}.getOrDefault(false)}
+            dedicated.assertIsSelected().assertIsDisplayed()
+            addClip.assertIsDisplayed().assertIsEnabled()
+            val rowBounds=dedicated.fetchSemanticsNode().boundsInWindow
+            val clipBounds=addClip.fetchSemanticsNode().boundsInWindow
+            val body=desc("MIDI arrangement.").fetchSemanticsNode().boundsInWindow
+            assertTrue("New sustain row's plus must be physically visible without another manual scroll",
+                clipBounds.height>=48f*pxPerDp-1f && clipBounds.top>=body.top-1f && clipBounds.bottom<=body.bottom+1f &&
+                    clipBounds.center.y in rowBounds.top..rowBounds.bottom)
+            dialogEvidence("shared-pedal-created-visible-plus")
         }catch(e:Throwable){
             android.util.Log.e("MiniDawFrame","Shared pedal failure at $stage (+${android.os.SystemClock.elapsedRealtime()-started}ms)",e)
             runCatching{dialogEvidence("shared-pedal-tools-failure")}
@@ -1073,7 +1115,7 @@ class EditorProductionInteractionTest {
         graph.assertDoesNotExist()
         // This channel now has a dedicated pedal row; a second Add pedal command would be ambiguous.
         desc("Sustain Pedal for channel 1").assertDoesNotExist()
-        desc(plus).performClick()
+        desc(plus).performTouchInput{click(center)}
         rule.onNode(hasScrollToIndexAction()).performScrollToIndex(0)
         val pedalTrack=checkNotNull(changed.get().sustainTrackForChannel(0))
         rule.waitUntil(10_000){changed.get().clipsForTrack(pedalTrack).size==1}

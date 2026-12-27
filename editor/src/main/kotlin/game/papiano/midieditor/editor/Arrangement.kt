@@ -486,7 +486,8 @@ internal fun ArrangementScreen(
     onResizeExact:()->Unit={},onSelectionFrame:(MidiSelectionBounds?)->Unit={},editGrid:Long=0L,
     onHydrateClipSelection:(MidiClip,Set<Long>)->Unit={_,_->},
     onBeginRulerPan:()->Unit={},
-    projectedLanes:List<ArrangementLane>?=null
+    projectedLanes:List<ArrangementLane>?=null,
+    revealTrackId:Long?=null,onRevealTrackDone:(Long)->Unit={}
 ) {
     // Expensive content projection and exact note index are tied to project revision, not playhead.
     val projection=remember(model.noteIndex,cache){cache.read(model)}
@@ -551,6 +552,21 @@ internal fun ArrangementScreen(
     val topInsetPx=max(cutout.getTop(density),gestures.getTop(density))
     val topInset=with(density){topInsetPx.toDp()}
     val railScroll=rememberLazyListState()
+    val revealDone by rememberUpdatedState(onRevealTrackDone)
+    LaunchedEffect(revealTrackId,lanes){
+        val id=revealTrackId?:return@LaunchedEffect
+        val index=lanes.indexOfFirst{it.id==id&&it.inlinePedal==null}
+        if(index<0)return@LaunchedEffect
+        // Only explicit row creation requests a reveal. Compose's keyed list can keep
+        // the old channel-actions footer anchored after inserting a new row above it.
+        // Wait for the updated list layout before checking the exact physical row.
+        withFrameNanos{}
+        val info=railScroll.layoutInfo
+        val visible=info.visibleItemsInfo.firstOrNull{it.key==id}
+        if(visible==null||visible.offset<info.viewportStartOffset||
+            visible.offset+visible.size>info.viewportEndOffset)railScroll.scrollToItem(index)
+        revealDone(id)
+    }
     val viewport=remember{mutableStateOf(limitViewport(model,leftTick.toDouble(),visibleTicks.toDouble()))}
     val viewportGesture=remember{ViewportGesture()}
     // Commit only when a local drag/pinch ends; parent navigation/playback follow still syncs here.
@@ -886,7 +902,7 @@ internal fun ArrangementScreen(
                                 Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(1.dp)){
                                     if(ch!=null)Text("CH "+track.channelNumbers.joinToString(", "){(it+1).toString()},fontSize=10.sp,lineHeight=12.sp,color=TextMuted,
                                         maxLines=1,overflow=TextOverflow.Ellipsis)
-                                    Text(if(track.pedalChannel!=null)"Sustain · CC64" else trackTitle,color=if(isChosen)Color.White else Color(0xFFD3D3D5),
+                                    Text(if(track.pedalChannel!=null)"Sustain" else trackTitle,color=if(isChosen)Color.White else Color(0xFFD3D3D5),
                                         fontSize=12.sp,lineHeight=14.sp,fontWeight=if(isChosen)FontWeight.SemiBold else FontWeight.Normal,
                                         maxLines=if(ch!=null)1 else 2,overflow=TextOverflow.Ellipsis)
                                 }
@@ -1356,9 +1372,11 @@ internal fun ArrangementScreen(
                     val lastVisible=(firstVisible+ceil((fullHeight-rulerPx)/rowPx).toInt()+1).coerceAtMost(lanes.lastIndex)
                     for(i in firstVisible..lastVisible){
                         val t=lanes[i]
-                        val row=prepared.value?.rows?.get(t.id) ?: continue
                         val addClipLabel="Add clip to "+t.name.ifBlank{"Track "+(i+1)}
-                        if(t.inlinePedal==null && t.channelNumbers.isNotEmpty() && row.empty && model.clipsForTrack(t.id).isEmpty() && (model.pedalLaneForTrack(t.id)?.let{it==t.id}!=false) && recordingChannel==null){
+                        // The immutable clip list owns add/no-add. A cold visual
+                        // projection must not temporarily remove the empty-row action.
+                        if(t.inlinePedal==null && t.channelNumbers.isNotEmpty() &&
+                            model.clipsForTrack(t.id).isEmpty() && (model.pedalLaneForTrack(t.id)?.let{it==t.id}!=false) && recordingChannel==null){
                             val y=with(density){(i*rowPx-scrollPx()).toDp()}
                             Box(Modifier.offset(x=6.dp,y=y).height(rowHeight).width(48.dp),contentAlignment=Alignment.Center){
                                 // The plus stays visible, but becomes disabled while an edit commits.
