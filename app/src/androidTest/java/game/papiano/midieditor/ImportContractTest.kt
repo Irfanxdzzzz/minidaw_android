@@ -226,7 +226,10 @@ class ImportContractTest {
         val output = document("Recovered-out-${System.nanoTime()}.mid", byteArrayOf())
         openDocument(input)
         awaitText("Corrected 3 volume values (255 → 127)")
-        fun desc(label: String) = rule.onNodeWithContentDescription(label, substring = true)
+        fun desc(label: String, partial: Boolean = false) = rule.onNodeWithContentDescription(label, substring = partial)
+        // Canvas instructions also mention "Editing tools"; only the exact button is actionable here.
+        fun action(label: String) = rule.onNode(hasContentDescription(label) and hasClickAction())
+            .assertIsEnabled().assertIsDisplayed()
         fun waitDesc(label: String) = rule.waitUntil(15_000) {
             rule.onAllNodesWithContentDescription(label, substring = true).fetchSemanticsNodes().isNotEmpty()
         }
@@ -246,11 +249,11 @@ class ImportContractTest {
         fun checkedReturn() {
             waitDesc("Piano roll.")
             assertEquals("Opening a row must not materialize clips or notes", before, snapshot())
-            desc("Back to arrangement").performClick()
+            action("Back to arrangement").performClick()
             waitDesc("MIDI arrangement.")
         }
         // Open an imported track explicitly from inside its silent introduction; not a blank clip.
-        desc("Editing tools").performClick()
+        action("Editing tools").performClick()
         dialogText("Tracks").performScrollTo().performClick()
         rule.onAllNodes(hasText("Setup", substring = true) and hasAnyAncestor(isDialog())).assertCountEquals(0)
         dialogText("Intro notes", partial = true).performScrollTo().performClick()
@@ -258,7 +261,7 @@ class ImportContractTest {
         val rail = desc("Track 1: Intro notes")
         rail.performTouchInput { doubleClick(center) }
         checkedReturn()
-        val open = desc("MIDI arrangement.").fetchSemanticsNode().config[
+        val open = desc("MIDI arrangement.", partial = true).fetchSemanticsNode().config[
             androidx.compose.ui.semantics.SemanticsActions.CustomActions
         ].single { it.label == "Open selected track" }
         rule.runOnIdle { assertTrue(open.action()) }
@@ -266,22 +269,23 @@ class ImportContractTest {
 
         // Select and edit the controller via its real displayed lane (no direct model edits).
         val pedalLabel = "Existing Sustain CC64 on channel 1"
-        rule.onAllNodesWithContentDescription(pedalLabel, substring = true).assertCountEquals(1)
+        rule.onAllNodesWithContentDescription(pedalLabel).assertCountEquals(1)
         desc(pedalLabel).assertIsDisplayed()
         captureDashboardOnCleanCi("repaired-import-arrangement.png")
         desc(pedalLabel).performTouchInput { click(center) }
         waitDesc("Sustain Pedal CC64 automation.")
         captureDashboardOnCleanCi("repaired-import-cc64.png")
-        desc("Editing tools").performClick()
+        action("Editing tools").performClick()
         dialogText("Edit CC64 values").performScrollTo().performClick()
         awaitText("Tick 240 • value 100 • ON")
-        rule.onNodeWithText("Tick 240 • value 100 • ON").performScrollTo().performClick()
-        rule.onNode(hasSetTextAction() and hasText("Value (0–127)")).performScrollTo().performTextReplacement("93")
+        dialogText("Tick 240 • value 100 • ON").performScrollTo().performClick()
+        rule.onNode(hasSetTextAction() and hasText("Value (0–127)") and hasAnyAncestor(isDialog()))
+            .performScrollTo().performTextReplacement("93")
         dialogText("Save event").performScrollTo().performClick()
         rule.waitUntil(10_000) { snapshot().channelStateAt(0,240L).sustain == 93 }
-        desc("Back to arrangement").performClick()
+        action("Back to arrangement").performClick()
         waitDesc("MIDI arrangement.")
-        desc("Project menu").performClick()
+        action("Project menu").performClick()
         dispatch(Intent.ACTION_CREATE_DOCUMENT, output) {
             dialogText("Export MIDI").performScrollTo().performClick()
         }
