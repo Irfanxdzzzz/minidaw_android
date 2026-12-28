@@ -205,4 +205,151 @@ class ImportContractTest {
         libraryRow.assertIsDisplayed()
         rule.onNodeWithContentDescription("MIDI arrangement.",substring=true).assertDoesNotExist()
     }
+
+    // Independently encoded, original synthetic controller/isolated-note data, not user MIDI.
+    // VOLUME and PEDAL occupy exact, identified SMF event fields, never arbitrary byte matches.
+    private fun repairFixture(volume: Int, pedal: Int): ByteArray {
+        fun octet(v: Int) = v.toString(16).padStart(2, '0')
+        val data = listOf(
+            "4d546864000000060001000301e0",
+            "4d54726b0000002000ff0305536574757000ff510307a12000b007VV00b707VV00bf07VV00ff2f00",
+            "4d54726b0000003200ff030b496e74726f206e6f74657300c0288170b040PP8170b040008b2090364e7880360bac0890472d7880471378ff2f00",
+            "4d54726b0000001700ff03044261737300c221009223297882230d00ff2f00",
+        ).joinToString("").replace("VV", octet(volume)).replace("PP", octet(pedal))
+        return data.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    }
+
+    @Test fun repairedImportKeepsLongRestEditableAndExportsPedalOnOriginalChannelAndTrack() {
+        home()
+        val source = repairFixture(255, 100)
+        val input = document("Recovered-${System.nanoTime()}.mid", source)
+        val output = document("Recovered-out-${System.nanoTime()}.mid", byteArrayOf())
+        openDocument(input)
+        awaitText("Corrected 3 volume values (255 → 127)")
+        fun desc(label: String, partial: Boolean = false) = rule.onNodeWithContentDescription(label, substring = partial)
+        // Canvas instructions also mention "Editing tools"; only the exact button is actionable here.
+        fun action(label: String) = rule.onNode(hasContentDescription(label) and hasClickAction())
+            .assertIsEnabled().assertIsDisplayed()
+        fun waitDesc(label: String) = rule.waitUntil(15_000) {
+            rule.onAllNodesWithContentDescription(label, substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        fun dialogText(s: String, partial: Boolean = false) =
+            rule.onNode(hasText(s, substring = partial) and hasAnyAncestor(isDialog()) and hasClickAction())
+        fun snapshot() = rule.runOnIdle {
+            checkNotNull(androidx.lifecycle.ViewModelProvider(rule.activity)[AppModel::class.java].editorSnapshot())
+        }
+        waitDesc("MIDI arrangement.")
+        val before = snapshot()
+        assertEquals(listOf("Setup", "Intro notes", "Bass"), before.tracks.map { it.name })
+        val intro = before.tracks[1].id
+        val clip = before.clipsForTrack(intro).single()
+        assertEquals(1920L, clip.startTick)
+        assertEquals(7920L, clip.endTick)
+        assertEquals(listOf(1920L,7680L), before.notes().filter { it.trackId == intro }.map { it.startTick })
+        fun checkedReturn() {
+            waitDesc("Piano roll.")
+            assertEquals("Opening a row must not materialize clips or notes", before, snapshot())
+            action("Back to arrangement").performClick()
+            waitDesc("MIDI arrangement.")
+        }
+        // Open an imported track explicitly from inside its silent introduction; not a blank clip.
+        action("Editing tools").performClick()
+        dialogText("Tracks").performScrollTo().performClick()
+        rule.onAllNodes(hasText("Setup", substring = true) and hasAnyAncestor(isDialog())).assertCountEquals(0)
+        dialogText("Intro notes", partial = true).performScrollTo().performClick()
+        checkedReturn()
+        val rail = desc("Track 1: Intro notes")
+        rail.performTouchInput { doubleClick(center) }
+        checkedReturn()
+        val open = desc("MIDI arrangement.", partial = true).fetchSemanticsNode().config[
+            androidx.compose.ui.semantics.SemanticsActions.CustomActions
+        ].single { it.label == "Open selected track" }
+        rule.runOnIdle { assertTrue(open.action()) }
+        checkedReturn()
+
+        // Select and edit the controller via its real displayed lane (no direct model edits).
+        val pedalLabel = "Existing Sustain CC64 on channel 1"
+        rule.onAllNodesWithContentDescription(pedalLabel).assertCountEquals(1)
+        desc(pedalLabel).assertIsDisplayed()
+        captureDashboardOnCleanCi("repaired-import-arrangement.png")
+        desc(pedalLabel).performTouchInput { click(center) }
+        waitDesc("Sustain Pedal CC64 automation.")
+        captureDashboardOnCleanCi("repaired-import-cc64.png")
+        action("Editing tools").performClick()
+        dialogText("Edit CC64 values").performScrollTo().performClick()
+        awaitText("Tick 240 • value 100 • ON")
+        dialogText("Tick 240 • value 100 • ON").performScrollTo().performClick()
+        val value = rule.onNode(hasSetTextAction() and hasText("Value (0–127)") and hasAnyAncestor(isDialog()))
+        value.performScrollTo().performTextReplacement("93")
+        value.assertTextContains("93")
+        // The native keyboard advertises Done, but Compose exposes ImeAction.Default.
+        // Observe the actual keyboard and dismiss it with Back only when truly shown.
+        // DawModal pins its footer outside the scrollable body; never scroll it.
+        val automation = inst.uiAutomation
+        fun shell(command: String): String = android.os.ParcelFileDescriptor.AutoCloseInputStream(
+            automation.executeShellCommand(command)
+        ).bufferedReader().use { it.readText() }
+        fun imeFlags(): Set<String> = Regex("""\bmInputShown\s*=\s*(true|false)\b""")
+            .findAll(shell("dumpsys input_method")).map { it.groupValues[1] }.toSet()
+        rule.waitForIdle()
+        var stable = 0
+        var previous = emptySet<String>()
+        val keyboardSettledAt = android.os.SystemClock.elapsedRealtime() + 1000L
+        rule.waitUntil(6000) {
+            val flags = imeFlags()
+            stable = if (flags.size == 1 && flags == previous) stable + 1 else 0
+            previous = flags
+            stable >= 1 && android.os.SystemClock.elapsedRealtime() >= keyboardSettledAt
+        }
+        if (previous == setOf("true")) {
+            shell("input keyevent KEYCODE_BACK")
+        }
+        var hidden = 0
+        rule.waitUntil(6000) {
+            hidden = if (imeFlags() == setOf("false")) hidden + 1 else 0
+            hidden >= 2
+        }
+        // Assert the dialog and the actual value survived keyboard dismissal.
+        value.assertTextContains("93")
+        val save = dialogText("Save event")
+        save.assertIsDisplayed().assertIsEnabled()
+        // A native Dialog is its own input window. Resolve the visible app-owned
+        // Save label in screen coordinates, as the existing volume contract does.
+        // Tap once, no retries and no direct dialog/model callback.
+        fun saveRects(node: android.view.accessibility.AccessibilityNodeInfo?,
+                      hits: MutableList<android.graphics.Rect>) {
+            if (node == null || node.packageName?.toString() != inst.targetContext.packageName) return
+            if (node.text?.toString() == "Save event" && node.isEnabled && node.isVisibleToUser) {
+                val rect = android.graphics.Rect().also { node.getBoundsInScreen(it) }
+                if (!rect.isEmpty) hits.add(rect)
+            }
+            for (i in 0 until node.childCount) saveRects(node.getChild(i), hits)
+        }
+        var target: android.graphics.Rect? = null
+        rule.waitUntil(5000) {
+            val hits = mutableListOf<android.graphics.Rect>()
+            saveRects(automation.rootInActiveWindow, hits)
+            target = hits.distinct().singleOrNull()
+            target != null
+        }
+        val button = checkNotNull(target)
+        assertEquals(setOf("false"), imeFlags())
+        shell("input tap ${button.centerX()} ${button.centerY()}")
+        rule.waitUntil(10_000) { rule.onAllNodesWithText("Channel 1 • sustain CC64").fetchSemanticsNodes().isEmpty() }
+        rule.waitUntil(10_000) { snapshot().channelStateAt(0,240L).sustain == 93 }
+        action("Back to arrangement").performClick()
+        waitDesc("MIDI arrangement.")
+        action("Project menu").performClick()
+        dispatch(Intent.ACTION_CREATE_DOCUMENT, output) {
+            dialogText("Export MIDI").performScrollTo().performClick()
+        }
+        // Independent byte oracle checks every track, channel, note and CC at its original tick.
+        // In particular, hidden CH8/16 setup data must still be present in the exported document.
+        val expected = repairFixture(127, 93)
+        rule.waitUntil(15_000) {
+            resolver.openInputStream(output)?.use { it.readBytes().size >= expected.size } == true
+        }
+        assertArrayEquals(expected, resolver.openInputStream(output)?.use { it.readBytes() })
+        assertArrayEquals("Leave the input document untouched", source, resolver.openInputStream(input)?.use { it.readBytes() })
+    }
 }

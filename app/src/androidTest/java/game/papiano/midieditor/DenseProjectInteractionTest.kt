@@ -260,14 +260,7 @@ class DenseProjectInteractionTest {
                     assertTrue("Expanded velocity is not the dominant editor lane: $v / $roll",
                         v.height >= 0.70f * (v.height + roll.height))
                 }
-                timed("hide-transport", i) {
-                    ui.onNodeWithContentDescription("Hide transport").performClick()
-                    waitFor("Show transport")
-                    ui.onNodeWithContentDescription("Play project").assertDoesNotExist()
-                    ui.onNodeWithContentDescription("Velocity lane.", substring = true).assertIsDisplayed()
-                }
-                ui.onNodeWithContentDescription("Show transport").performClick()
-                waitFor("Play project")
+                ui.onNodeWithContentDescription("Play project").assertIsDisplayed()
                 options("Restore velocity height")
                 options("Hide velocity lane")
                 ui.onNodeWithContentDescription("Velocity lane.", substring = true).assertDoesNotExist()

@@ -238,7 +238,7 @@ class ResponsiveEditorWindowTest {
         // transport action using only a real DPAD event, then return via Back.
         dpad(KeyEvent.KEYCODE_DPAD_RIGHT)
         rule.waitUntil(10_000){
-            listOf("Hide transport","Swipe down to close piano roll","Play project").any{label->
+            listOf("Back to arrangement","Play project").any{label->
                 rule.onAllNodes(hasContentDescription(label) and isFocused()).fetchSemanticsNodes().isNotEmpty()
             }
         }

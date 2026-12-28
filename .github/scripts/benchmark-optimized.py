@@ -490,9 +490,6 @@ class Bench:
                          lambda:self.verify_velocity(False),{'swipe':[(vx,vy),destination],'duration_ms':280,'roll_bounds':roll})
             self.option('Expand velocity')
             self.timed_tap(f'velocity-expand-{i}','Expand velocity',lambda:self.verify_velocity(True))
-            self.timed_tap(f'transport-hide-{i}','Hide transport',
-                           lambda:(self.find('Show transport'),self.assert_absent('Play project'),self.verify_velocity(True))[-1])
-            self.goto('Show transport')
             self.find('Play project')
             self.option('Restore velocity height')
             self.goto('Restore velocity height')

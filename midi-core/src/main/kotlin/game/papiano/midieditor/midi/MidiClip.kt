@@ -51,16 +51,15 @@ internal class ClipArrangement(private val project:MidiProject) {
                 maxOf(shiftTick(start,1),t.summary.endTick,ns.maxOfOrNull{it.endTick}?:0L)))
         }
         if(ns.isEmpty())return@computeIfAbsent emptyList()
-        val bounds=ArrayList<Pair<Long,Long>>()
-        var start=ns.first().startTick;var end=start
-        val gap=project.ppq*4L
-        for(n in ns){
-            if(n.startTick>=end && n.startTick-end>=gap){bounds.add(start to maxOf(end,shiftTick(start,1)));start=n.startTick;end=start}
-            end=maxOf(end,n.endTick)
-        }
-        bounds.add(start to maxOf(end,shiftTick(start,1),project.tracks.first{it.id==id}.summary.endTick))
-        bounds.mapIndexed{i,(a,b)->MidiClip(i.toLong(),id,if(i==0)0L else a,
-            bounds.getOrNull(i+1)?.first?:Long.MAX_VALUE,a,b)}
+        // SMF stores events, not arrangement clip boundaries. A long rest, tempo/meter
+        // change, marker or pedal release is not evidence that the performer cut the track.
+        // Retain one editable window; explicit private clip layouts take precedence above.
+        val start=ns.first().startTick
+        // A matching release may belong to another MTrk, after this track's own EOT.
+        // Even an instantaneous final attack must lie *inside* the half-open window
+        // after an explicit split, rather than being dropped from playback/export.
+        val end=maxOf(shiftTick(ns.last().startTick,1),ns.maxOf{it.endTick},project.tracks.first{it.id==id}.summary.endTick)
+        listOf(MidiClip(0,id,0,Long.MAX_VALUE,start,end))
     }
     fun toSource(id:Long,tick:Long):Long {
         val row=explicit[id]?:return tick
@@ -193,7 +192,16 @@ internal class ClipArrangement(private val project:MidiProject) {
             val events=if(removed==null)t.events else t.events.filterNot{it.id in removed}
             // Save actual clip length including extended silence in the standard EOT timestamp.
             val declared=explicit[t.id]?.let{r->r.maxOfOrNull{it.endTick}?:0L}?.takeUnless{end->
-                end>t.summary.endTick && explicit.getValue(t.id)==implicitSource.clipsForTrack(t.id)
+                if(end<=t.summary.endTick)false else {
+                    // A final cross-track release (or zero-length attack at EOT) can make the
+                    // editable window longer than this MTrk. Splitting that window is not an
+                    // instruction to extend the physical source track. A moved/resized right
+                    // edge, by contrast, must still materialize its new duration.
+                    val tail=explicit.getValue(t.id).maxByOrNull{it.endTick}
+                    val original=implicitSource.clipsForTrack(t.id).singleOrNull()
+                    tail!=null && original!=null && tail.offset==original.offset &&
+                        tail.sourceEnd==original.sourceEnd && tail.endTick==original.endTick
+                }
             }
             val merged=events.filterNot{declared!=null && (it.message as? MidiMessage.Meta)?.type==0x2f}.toMutableList()
             merged.addAll(added[t.id].orEmpty())

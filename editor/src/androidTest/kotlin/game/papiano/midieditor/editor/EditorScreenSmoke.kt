@@ -429,14 +429,10 @@ class EditorScreenSmoke {
             }
             rule.onNodeWithContentDescription("Velocity lane.",substring=true).assertExists()
             rule.onNodeWithContentDescription("Swipe up to show piano keyboard").assertDoesNotExist()
-            rule.onNodeWithContentDescription("Hide transport").performClick()
-            rule.onNodeWithContentDescription("Show transport").performClick()
             rule.onNodeWithContentDescription("Play project").assertIsDisplayed()
             rule.onNodeWithContentDescription("Live piano keyboard.",substring=true).assertDoesNotExist()
             rule.onNodeWithContentDescription("Velocity lane.",substring=true).assertExists()
-            rule.onNodeWithContentDescription("Swipe down to close piano roll").performTouchInput{
-                down(center);moveTo(center+Offset(0f,95f));up()
-            }
+            rule.onNodeWithContentDescription("Back to arrangement").performClick()
             rule.onNodeWithContentDescription("MIDI arrangement.",substring=true).assertExists()
         }finally{engine.close()}
     }
