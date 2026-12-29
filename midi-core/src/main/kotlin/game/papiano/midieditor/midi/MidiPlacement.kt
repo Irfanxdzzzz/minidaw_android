@@ -111,11 +111,11 @@ class MidiClipClipboard private constructor(val originTrackId:Long,val originTic
                 (e.message as? MidiMessage.Channel)?.let{it.command==0xb0 && it.data1==64}==true
             }){"This take contains owned pedal automation; copying it as a note clip would lose that data"}
             val notes=project.visibleClipNotes(trackId,c.id).map{n->
-                require(n.offTrackId==n.trackId){"Copy these cross-track notes as a selection instead"}
                 n.copy(startTick=n.startTick+c.offset,endTick=n.endTick+c.offset)
             }
             return MidiClipClipboard(trackId,c.startTick,c.endTick-c.startTick,
-                MidiClipboard.fromNotes(project,notes),notes.mapTo(HashSet()){it.channel}.ifEmpty{row.channelNumbers.toSet()})
+                MidiClipboard.fromNotes(project,notes).forClipDestination(null),
+                notes.mapTo(HashSet()){it.channel}.ifEmpty{row.arrangementChannels.toSet()})
         }
     }
 }
@@ -143,12 +143,21 @@ internal fun MidiProject.planNewClip(trackId:Long,startTick:Long,endTick:Long):N
     return NewClipLayout(window,next.sortedBy{it.startTick})
 }
 
-fun MidiProject.validateClipPaste(clipboard:MidiClipClipboard,targetTrackId:Long,targetTick:Long) {
+/** Preserve original channels on compatible destinations; route an ordinary
+ * single-channel clip to the other track's existing single channel. Do not clone
+ * the source instrument, volume or CC64 (those belong to the channel, not a note clip). */
+internal fun MidiProject.clipPasteChannel(clipboard:MidiClipClipboard,targetTrackId:Long):Int? {
     val dest=tracks.firstOrNull{it.id==targetTrackId}?:throw IllegalArgumentException("Unknown paste track")
     require(pedalLaneForTrack(targetTrackId)==null){"A note clip cannot be pasted on a sustain row"}
-    require(targetTrackId==clipboard.originTrackId || dest.channelNumbers.containsAll(clipboard.channels)){
-        "Choose a track on the same MIDI channel"
-    }
-    require(tracks.sumOf{it.events.size.toLong()} + 2L*clipboard.notes.size<=MidiCodec.MAX_EVENTS){"Copied notes exceed the MIDI event limit"}
+    val channels=dest.arrangementChannels
+    require(channels.isNotEmpty()){"Choose a note track with a MIDI channel"}
+    if(targetTrackId==clipboard.originTrackId || channels.containsAll(clipboard.channels))return null
+    require(clipboard.channels.size==1 && channels.size==1){"Choose a single-channel destination or one containing all source channels"}
+    return channels.single()
+}
+
+fun MidiProject.validateClipPaste(clipboard:MidiClipClipboard,targetTrackId:Long,targetTick:Long) {
+    clipPasteChannel(clipboard,targetTrackId)
+    require(tracks.sumOf{it.events.size.toLong()} + 2L*ownedNotes.size + 2L*clipboard.notes.size<=MidiCodec.MAX_EVENTS){"Copied notes exceed the MIDI event limit"}
     planNewClip(targetTrackId,targetTick,checkedAdd(targetTick,clipboard.durationTicks))
 }

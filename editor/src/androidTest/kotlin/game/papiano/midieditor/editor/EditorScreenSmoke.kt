@@ -256,130 +256,45 @@ class EditorScreenSmoke {
     @Test fun trackSettingsContextAndSharedChannelSustainWritesRealCc64() {
         val engine=SoundFontEngine(InstrumentationRegistry.getInstrumentation().targetContext)
         val seed=MidiEditor(MidiProject.blank("CC64"))
+        val id=seed.project.tracks.first().id
+        seed.createClip(id,0,3840);seed.insertNote(id,0,60,960,1200,100)
         seed.addTrack("Left hand",0)
+        seed.setControl(id,0,960,64,127);seed.setControl(id,0,2400,64,0)
         var state=seed.project
         var phase="enter editor"
-        fun mark(step:String){phase=step;android.util.Log.i("MiniDawInlinePedal",step)}
-        fun inDialog(label:String)=hasText(label) and hasAnyAncestor(isDialog())
-        fun awaitModal(title:String) {
-            mark("await modal $title")
-            rule.waitUntil(10_000){
-                rule.onAllNodes(inDialog(title)).fetchSemanticsNodes().size==1 &&
-                    rule.runOnIdle{
-                        val focus=android.view.inspector.WindowInspector.getGlobalWindowViews().singleOrNull{it.hasWindowFocus()}
-                        focus!=null && focus!==rule.activity.window.decorView
-                    }
-            }
-            rule.onNode(inDialog(title)).assertIsDisplayed()
-        }
-        fun awaitEditorFocus(){
-            mark("await editor focus and native dialog dismissal")
-            rule.waitUntil(10_000){
-                rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
-                    rule.runOnIdle{
-                        val decor=rule.activity.window.decorView
-                        decor.hasWindowFocus() &&
-                            androidx.core.view.ViewCompat.getRootWindowInsets(decor)
-                                ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime())==false
-                    }
-            }
-        }
         try {
-            rule.setContent {
-                MaterialTheme(colorScheme=palette) {
-                    EditorScreen(state,{state=it},{},{},engine)
-                }
-            }
+            rule.setContent {MaterialTheme(colorScheme=palette){EditorScreen(state,{state=it},{},{},engine)}}
             rule.onNodeWithContentDescription("Track 1: Piano").performClick()
-            rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("More").fetchSemanticsNodes().isNotEmpty()}
-            rule.onNodeWithContentDescription("More").performClick()
-            rule.onNodeWithText("MIDI channel").assertDoesNotExist()
-            rule.onNodeWithText("Instrument").assertExists()
+            rule.onNode(hasText("Volume") and hasAnyAncestor(isDialog())).assertExists()
+            rule.onNode(hasText("Mute track") and hasAnyAncestor(isDialog())).assertExists()
+            rule.onNode(hasText("Sustain Pedal") and hasAnyAncestor(isDialog())).assertDoesNotExist()
             rule.onNodeWithContentDescription("Close menu").performClick()
-            openRollFromContext()
-            tools("Sustain")
-            val sustain=rule.onNodeWithContentDescription("Sustain options")
-            val v=rule.onNodeWithContentDescription("Swipe up to show velocity lane")
-            val pedalBounds=sustain.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-            val velocityBounds=v.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-            assertTrue("Collapsed velocity handle overlaps the independent sustain grip: $velocityBounds / $pedalBounds",
-                velocityBounds.bottom<=pedalBounds.top+1f || pedalBounds.bottom<=velocityBounds.top+1f ||
-                velocityBounds.right<=pedalBounds.left+1f || pedalBounds.right<=velocityBounds.left+1f)
-            // Real tap, not direct SemanticsActions.OnClick: the visible pedal
-            // control must win dispatch even with the adjacent velocity grip.
-            val tickMatcher=hasSetTextAction() and hasText("Tick") and hasAnyAncestor(isDialog())
-            fun field()=rule.onNode(tickMatcher)
-            fun openPedalMenu(){
-                awaitEditorFocus()
-                mark("single physical Sustain grip tap")
-                sustain.assertIsDisplayed().assertHasClickAction().performTouchInput{click(center)}
-                awaitModal("Sustain")
-            }
-            fun choosePedalAction(label:String){
-                mark("select actual Sustain menu action $label")
-                rule.onNode(inDialog(label)).performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
-            }
-            fun assertPedalCursor(expected:Long){
-                openPedalMenu()
-                choosePedalAction("Edit CC64 values")
-                awaitModal("Channel 1 • sustain CC64")
-                mark("await loaded CC64 Tick field, expected=$expected")
-                rule.waitUntil(10_000){
-                    rule.onAllNodes(tickMatcher).fetchSemanticsNodes().size==1 &&
-                        rule.onAllNodes(inDialog("Loading controller points…")).fetchSemanticsNodes().isEmpty()
-                }
-                field().assert(SemanticsMatcher.expectValue(
-                    androidx.compose.ui.semantics.SemanticsProperties.EditableText,
-                    androidx.compose.ui.text.AnnotatedString(expected.toString())
-                ))
-                rule.onNode(inDialog("Insert")).assertIsDisplayed().assertIsEnabled()
-                rule.onNode(inDialog("Cancel")).performClick()
-                awaitEditorFocus()
-            }
-            fun seekExact(tick:Long){
-                awaitEditorFocus()
-                tools("View")
-                rule.onNode(inDialog("Seek to tick")).performScrollTo().performClick()
-                rule.waitUntil(10_000){rule.onAllNodes(tickMatcher).fetchSemanticsNodes().size==1}
-                field().performTextClearance();field().performTextInput(tick.toString())
-                rule.onNode(inDialog("Seek")).performClick()
-                awaitEditorFocus()
-                rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Editing tools") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
-            }
+            val timeline=rule.onNodeWithContentDescription("MIDI arrangement.",substring=true)
+            val viewport=timeline.fetchSemanticsNode().config[EditorViewportKey]
+            val row=rule.onNodeWithContentDescription("Track 1: Piano")
+            val y=row.fetchSemanticsNode().boundsInRoot.center.y-timeline.fetchSemanticsNode().boundsInRoot.top
+            timeline.performTouchInput{doubleClick(Offset(((960-viewport.left)/viewport.span*width).toFloat(),y))}
+            phase="note editor without sustain"
+            rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("Piano roll.",substring=true).fetchSemanticsNodes().isNotEmpty()}
+            rule.onNodeWithContentDescription("Sustain track.",substring=true).assertDoesNotExist()
+            rule.onNodeWithContentDescription("Sustain options").assertDoesNotExist()
+            rule.onNodeWithContentDescription("Swipe up to show velocity lane").performClick()
+            rule.onNodeWithContentDescription("Velocity lane.",substring=true).assertIsDisplayed()
+            rule.onNodeWithContentDescription("Back to arrangement").performClick()
+            val pedal="Existing Sustain CC64 on channel 1"
+            rule.onAllNodesWithContentDescription(pedal).assertCountEquals(1)
+            rule.onNodeWithContentDescription(pedal).performTouchInput{click(center)}
+            phase="dedicated CC64 values"
+            rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("Sustain Pedal CC64 automation.",substring=true).fetchSemanticsNodes().isNotEmpty()}
+            tools("Edit CC64 values")
+            rule.onNodeWithText("Tick 2400 • value 0 • OFF").performScrollTo().performClick()
+            val tick=rule.onNode(hasText("Tick") and hasSetTextAction() and hasAnyAncestor(isDialog()))
+            tick.performScrollTo().performTextReplacement("1440")
+            rule.onNodeWithText("Save event").performClick()
             fun events(project:MidiProject)=project.timeline().mapNotNull{
                 val m=it.event.message as? MidiMessage.Channel
                 if(m?.channel==0 && m.command==0xb0 && m.data1==64)it.event.tick to m.data2 else null
             }
-            // Entering on the half-bar body must set the marker, even if the first
-            // tap's background context lookup loses the race with the second tap.
-            assertPedalCursor(960)
-            openPedalMenu()
-            choosePedalAction("Pedal on at cursor")
-            rule.waitUntil(10_000){events(state)==listOf(960L to 127)}
-            rule.runOnIdle {
-                assertEquals(0,state.channelStateAt(0)[0].sustain)
-                assertEquals(127,state.channelStateAt(960)[0].sustain)
-                val wire=MidiCodec.read(MidiCodec.write(state))
-                assertEquals(listOf(960L to 127),events(wire))
-            }
-            // Open velocity too, without closing sustain. Their two independent
-            // hit targets must remain in their own visual lanes, rather than
-            // expanding one target across the neighboring control.
-            awaitEditorFocus()
-            v.performTouchInput{click(center)}
-            val openVelocity=rule.onNodeWithContentDescription("Velocity options").assertIsDisplayed()
-                .fetchSemanticsNode().boundsInRoot
-            val openSustain=sustain.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-            val actualVelocity=rule.onNodeWithContentDescription("Velocity lane.",substring=true)
-                .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-            val actualSustain=rule.onNodeWithContentDescription("Sustain track.",substring=true)
-                .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-            assertTrue("Both lanes must retain separate stacked controls: $openVelocity / $openSustain",
-                openSustain.bottom<=openVelocity.top+1f && actualSustain.bottom<=actualVelocity.top+1f &&
-                    openVelocity.top>=actualVelocity.top-1f)
-            seekExact(1440);assertPedalCursor(1440)
-            openPedalMenu()
-            choosePedalAction("Pedal off at cursor")
             val expected=listOf(960L to 127,1440L to 0)
             rule.waitUntil(10_000){events(state)==expected}
             rule.runOnIdle{
@@ -388,6 +303,8 @@ class EditorScreenSmoke {
                 assertEquals(0,wire.channelStateAt(959)[0].sustain)
                 assertEquals(127,wire.channelStateAt(1439)[0].sustain)
                 assertEquals(0,wire.channelStateAt(1440)[0].sustain)
+                assertEquals(2,state.tracks.size)
+                assertEquals(1,wire.notes().size)
             }
         }catch(t:Throwable){
             android.util.Log.e("MiniDawInlinePedal","Failure at $phase",t)

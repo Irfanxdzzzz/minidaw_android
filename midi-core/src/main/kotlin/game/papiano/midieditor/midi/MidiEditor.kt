@@ -124,12 +124,13 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
      * independent note endpoints, and exactly one undo including an empty clip's silence. */
     fun pasteClip(clipboard:MidiClipClipboard,targetTrackId:Long,targetTick:Long):Long {
         project.validateClipPaste(clipboard,targetTrackId,targetTick)
+        val destinationNotes=clipboard.notes.forClipDestination(project.clipPasteChannel(clipboard,targetTrackId))
         val stage=MidiEditor(project,1)
         stage.nextEventId=nextEventId
         val id=stage.createClip(targetTrackId,targetTick,checkedAdd(targetTick,clipboard.durationTicks))
         if(!clipboard.notes.isEmpty) {
             val onset=checkedAdd(targetTick,clipboard.notes.originTick-clipboard.originTick)
-            stage.pasteFrame(clipboard.notes,targetTrackId,onset,timeline=true)
+            stage.pasteFrame(destinationNotes,targetTrackId,onset,timeline=true)
         }
         transact{stage.project}
         return id
