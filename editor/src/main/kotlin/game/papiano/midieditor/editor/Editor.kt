@@ -211,6 +211,14 @@ fun EditorScreen(
     var livePedalOverride by remember{mutableStateOf<Int?>(null)}
     var ccSelected by remember{mutableStateOf<CcPoint?>(null)}
     var dialog by remember{mutableStateOf<EditorDialog?>(if(recoveredTake!=null)EditorDialog.TAKE_RECOVERY else null)}
+    val arrangementGestures=remember{ArrangementGestureSequence()}
+    // Tools and placement controls own their own input. Two taps in the arrangement
+    // separated by one of these surfaces are never the same double-tap sequence.
+    // Do not reset just because the first tap displayed the inline clip actions.
+    DisposableEffect(dialog,drawerExpanded,pastePending!=null){
+        arrangementGestures.advance()
+        onDispose{}
+    }
     var contextTarget by remember{mutableStateOf<EditorContext?>(null)}
     var clipTarget by remember{mutableStateOf<EditorContext?>(null)}
     var message by remember{mutableStateOf("")}
@@ -819,6 +827,7 @@ fun EditorScreen(
     }
     fun copyTimelineClip(clip:MidiClip){
         if(!songView||automationView||recording||editBusy||transportPending)return
+        arrangementGestures.advance() // Invalidate immediately, before clipboard capture on the worker.
         val snapshot=model;val request=++copyGeneration[0];contextTarget=null
         scope.launch{
             val result=withContext(Dispatchers.Default){runCatching{MidiClipClipboard.capture(snapshot,clip.trackId,clip.id)}}
@@ -1099,7 +1108,7 @@ fun EditorScreen(
                             recordingPreview={recordedPreview},recordingTrack=recordTrackId,recordingChannel=recordChannel,
                             recordingStartTick=recordOriginTick,
                             interactionLocked=recording||transportPending||editBusy||takeCommitPending||takeFailure,
-                            canPaste=hasClipboard,modifier=Modifier.fillMaxSize(),selectedClip=selectedTimelineClip(),
+                            canPaste=hasClipboard,gestureSequence=arrangementGestures,modifier=Modifier.fillMaxSize(),selectedClip=selectedTimelineClip(),
                             onChooseClip={selectedArrangementClip=it?.let{c->c.trackId to c.id}},
                             pasteVisual=pasteVisual,onPlacePaste={id,tick->relocatePaste(id,tick)},editGrid=grid,
                             onResizeExact={selectedTimelineClip()?.let{c->clipTarget=EditorContext(c.trackId,c.startTick,null,.5f,.5f,c);dialog=EditorDialog.CLIP_RESIZE}},

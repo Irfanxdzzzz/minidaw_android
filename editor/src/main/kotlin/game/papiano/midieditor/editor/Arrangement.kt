@@ -19,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -366,6 +367,13 @@ internal fun arrangementGrid(
     return marks
 }
 
+/** Input ownership token on the main thread, shared with controls outside the canvas.
+ * Advancing it breaks an unfinished tap pair without discarding row selection or geometry. */
+internal class ArrangementGestureSequence {
+    var current=0L
+        private set
+    fun advance():Long=++current
+}
 private data class TapRecord(val windowPosition:Offset?,val trackId:Long,val projection:ArrangementProjection,
     val tick:Long,val clipId:Long?,val upTime:Long,val generation:Long)
 private class ArrangementTapHistory{
@@ -453,6 +461,7 @@ internal fun ArrangementScreen(
     onZoom:(Int)->Unit,
     onAddTrack:()->Unit,
     canPaste:Boolean,
+    gestureSequence:ArrangementGestureSequence,
     modifier:Modifier=Modifier,
     onOpenTrackAt:(Long,Long)->Unit={id,_->onOpenTrack(id)},
     onViewportChange:((Long,Long)->Unit)?=null,
@@ -490,7 +499,6 @@ internal fun ArrangementScreen(
     }
     val lanes=projectedLanes?:remember(projection){arrangementLanes(model)}
     val trackNumbers=remember(lanes){lanes.filter{it.inlinePedal==null}.mapIndexed{i,track->track.id to i+1}.toMap()}
-    val ticket=remember{longArrayOf(0L)}
     val input by rememberUpdatedState(ArrangementInput(model,selected,trackId,leftTick.coerceAtLeast(0),visibleTicks.coerceAtLeast(1),selectionMode,canPaste,projection,lanes))
     val viewportChange by rememberUpdatedState(onViewportChange)
     val createClip by rememberUpdatedState(onCreateClip)
@@ -568,7 +576,7 @@ internal fun ArrangementScreen(
     // Layout changes can replace the pointer-input coroutine between two taps.
     // Retain only the last completed tap in a stable window coordinate space.
     val tapHistory=remember{ArrangementTapHistory()}
-    LaunchedEffect(projection) { ticket[0]++ }
+    DisposableEffect(projection) { gestureSequence.advance();onDispose{} }
 
     BoxWithConstraints(modifier.fillMaxSize().background(SurfaceDark)) {
         val usable=usableWorkspaceDp(maxWidth.value,leadingInset.value,with(density){trailingInsetPx.toDp().value})
@@ -599,7 +607,7 @@ internal fun ArrangementScreen(
         fun desktopArrange(motion:DesktopMotion,fraction:Float){
             if(isLocked || dragClip!=null || ghostDrag!=null)return
             // A wheel/remote navigation cancels obsolete context lookup and tap pairing.
-            ++ticket[0];tapHistory.previous=null;dismissContext()
+            gestureSequence.advance();tapHistory.previous=null;dismissContext()
             val old=viewport.value
             val x=fraction.coerceIn(0f,1f)
             val zoomed=focalViewport(input.model,old,x,x,1f,motion.timeZoom.toFloat())
@@ -699,10 +707,13 @@ internal fun ArrangementScreen(
         val tapDistance=with(density){36.dp.toPx()}
 
         Column(Modifier.fillMaxSize()) {
-            Row(Modifier.fillMaxWidth().height(rulerHeight).background(Panel), verticalAlignment=Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().height(rulerHeight).clipToBounds().background(Panel).drawWithContent {
+                drawContent()
+                if (size.height >= 1f) drawRect(Line, Offset(0f, size.height - 1f), Size(size.width, 1f))
+            }, verticalAlignment=Alignment.CenterVertically) {
                 Box(Modifier.width(railWidth).fillMaxHeight().padding(start=leadingInset,top=topInset)
                     .dawFocusOutline().clickable(enabled=!interactionLocked&&recordingChannel==null,role=Role.Button,onClickLabel="Add channel"){
-                        ++ticket[0];tapHistory.previous=null;dismissContext();addTrack()
+                        gestureSequence.advance();tapHistory.previous=null;dismissContext();addTrack()
                     }.semantics{contentDescription="Add channel"},contentAlignment=Alignment.CenterStart){
                     Row(Modifier.padding(horizontal=6.dp),verticalAlignment=Alignment.CenterVertically,
                         horizontalArrangement=Arrangement.spacedBy(4.dp)){
@@ -728,7 +739,7 @@ internal fun ArrangementScreen(
                             awaitEachGesture {
                                 val down=awaitFirstDown(requireUnconsumed=false)
                                 if(down.position.y<topInsetPx||isLocked)return@awaitEachGesture
-                                ++ticket[0];tapHistory.previous=null
+                                gestureSequence.advance();tapHistory.previous=null
                                 dismissContext()
                                 val initial=viewport.value
                                 val g=currentGeometry(size.width.toFloat(),size.height.toFloat())
@@ -780,7 +791,6 @@ internal fun ArrangementScreen(
                     ){
                         val g=currentGeometry(size.width,size.height)
                         drawLine(Line,Offset.Zero,Offset(0f,size.height),1.dp.toPx())
-                        drawLine(Line,Offset(0f,size.height-1f),Offset(size.width,size.height-1f),1f)
                         for(mark in marks.value){
                             val x=g.x(mark.tick).coerceIn(0f,size.width)
                             val markHeight=if(mark.strong)7.dp.toPx()else 4.dp.toPx()
@@ -801,7 +811,13 @@ internal fun ArrangementScreen(
                 }
             }
 
-            Row(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
+            // Keep the rail and the scrolling canvas below one opaque, stationary seam.
+            // The first physical body pixel touches the ruler's antialiased tick ends;
+            // leaving a moving clip behind that edge can tint it during vertical pans.
+            Row(Modifier.weight(1f).fillMaxWidth().clipToBounds().drawWithContent {
+                drawContent()
+                if (size.height >= 1f) drawRect(Line, size = Size(size.width, 1f))
+            }) {
                 // Separate track gutter: identity and context only, no exposed mixer or channel controls.
                 LazyColumn(
                     modifier=Modifier.width(railWidth).fillMaxHeight().background(Panel),
@@ -814,7 +830,7 @@ internal fun ArrangementScreen(
                         val rowColor=trackColor(ch?:index).let{if(track.id in mutedTrackIds)TextMuted else it}
                         val showTrackContext={
                             if(!isLocked&&input.projection===projection&&placement==null){
-                                ++ticket[0];tapHistory.previous=null;chooseClip(null);select(emptySet());dismissContext()
+                                gestureSequence.advance();tapHistory.previous=null;chooseClip(null);select(emptySet());dismissContext()
                                 val pedal=track.pedalChannel
                                 if(pedal!=null)openPedal(pedal)else trackOptions(track.id)
                             }
@@ -920,7 +936,7 @@ internal fun ArrangementScreen(
                                     awaitEachGesture {
                                         val down=awaitFirstDown(requireUnconsumed=false)
                                         val now=input
-                                        val generation=++ticket[0]
+                                        val generation=gestureSequence.advance()
                                         val lastTap=tapHistory.previous
                                         tapHistory.previous=null
                                         if(down.isConsumed)return@awaitEachGesture
@@ -1037,17 +1053,17 @@ internal fun ArrangementScreen(
                                             if(traceTaps&&doubleCandidate)android.util.Log.d("MiniDawClipTarget","quick coroutine cancelled g=$generation released=$released moved=$moved pinching=$pinching",e)
                                             throw e
                                         }
-                                        if(traceTaps&&doubleCandidate)android.util.Log.d("MiniDawClipTarget","quick complete g=$generation ticket=${ticket[0]} cancelled=$cancelled released=$released moved=$moved pinching=$pinching timedOut=${quick==null} locked=$isLocked sameProjection=${input.projection===now.projection}")
+                                        if(traceTaps&&doubleCandidate)android.util.Log.d("MiniDawClipTarget","quick complete g=$generation ticket=${gestureSequence.current} cancelled=$cancelled released=$released moved=$moved pinching=$pinching timedOut=${quick==null} locked=$isLocked sameProjection=${input.projection===now.projection}")
                                         if(cancelled)return@awaitEachGesture
                                         if(released && !moved) {
-                                            if(rowIndex!=null && !isLocked && input.projection===now.projection && ticket[0]==generation) {
+                                            if(rowIndex!=null && !isLocked && input.projection===now.projection && gestureSequence.current==generation) {
                                                 if(doubleCandidate) {
                                                     // The exact target was resolved before the gesture began, using
                                                     // the immutable model even if its display projection is still loading.
                                                     // Do not introduce a second asynchronous lookup after a valid double tap.
                                                     val id=now.lanes[rowIndex].id
                                                     val c=exactClip
-                                                    if(c!=null && input.projection===now.projection && ticket[0]==generation && !isLocked){
+                                                    if(c!=null && input.projection===now.projection && gestureSequence.current==generation && !isLocked){
                                                         dismissContext();choose(id);chooseClip(c)
                                                         // Commit the same marker chosen by the first tap, whether
                                                         // its asynchronous context lookup completed or was superseded.

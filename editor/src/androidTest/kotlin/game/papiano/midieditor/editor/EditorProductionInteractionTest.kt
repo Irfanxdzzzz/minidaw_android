@@ -941,6 +941,22 @@ class EditorProductionInteractionTest {
         assertEquals(viewportBefore,visible(timeline))
         assertEquals(markerBefore,ruler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription])
         val after=rulerPixels()
+        if(!baseline.contentEquals(after)){
+            // Preserve both full-stage crops at the failing frame, including the seam;
+            // do not mask a row, allow a color tolerance, or retry the comparison.
+            val w=before.width.roundToInt()
+            val h=before.height.roundToInt()
+            val first=baseline.indices.firstOrNull{it>=after.size||baseline[it]!=after[it]}
+            android.util.Log.e("MiniDawRuler","rulerPx=${w}x${h} firstMismatch=$first " +
+                "rowBefore=$rowBounds rowAfter=$afterRow marker=$markerBefore")
+            if(InstrumentationRegistry.getArguments().getString("minidawEvidence")=="true" &&
+                w>0 && h>0 && baseline.size==w*h && after.size==w*h){
+                for((label,pixels) in listOf("before" to baseline,"after" to after)){
+                    val bitmap=Bitmap.createBitmap(pixels,w,h,Bitmap.Config.ARGB_8888)
+                    try{saveEvidence("ruler-fractional-scroll-$label",bitmap)}finally{bitmap.recycle()}
+                }
+            }
+        }
         assertArrayEquals("No scrolled content can paint into the fixed header",baseline,after)
         ruler.performTouchInput{click(Offset(width*.502f,height-2f))}
         rule.waitUntil(10_000){ruler.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]=="Grid tick 7680"}
@@ -2579,8 +2595,13 @@ class EditorProductionInteractionTest {
         desc("Editing tools").performClick()
         rule.onNode(hasText("Paste at cursor") and hasAnyAncestor(isDialog())).assertDoesNotExist()
         desc("Close menu").performClick()
+        rule.waitUntil(10_000){rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() &&
+            rule.runOnIdle{rule.activity.window.decorView.hasWindowFocus()}}
         assertArrayEquals(MidiCodec.write(original),MidiCodec.write(changed.get()))
+        // The previous tap selected this same clip nearby. An intervening modal must
+        // invalidate that tap; do not add a timeout-sized delay or retry this tap.
         tap("Track 1: Piano",4800)
+        roll.assertDoesNotExist()
         awaitDesc("Copy clip");desc("Copy clip").performTouchInput{click(center)}
         awaitDesc("Cancel paste")
         tap("Track 2: Second channel",9600)
@@ -2611,14 +2632,19 @@ class EditorProductionInteractionTest {
         t.performTouchInput{click(Offset(width*.0625f,35f*pxPerDp))}
         awaitDesc("Copy clip");desc("Copy clip").performClick()
         awaitDesc("Cancel paste");desc("Cancel paste").performClick()
-        openTimelineClip(960)
-        desc("Editing tools").performClick()
-        rule.onNode(hasText("Paste at cursor") and hasAnyAncestor(isDialog())).assertDoesNotExist()
-        desc("Close menu").performClick()
+        // Copy/Cancel separated the taps on the same clip. This first tap must
+        // still select, never open the roll using the historical DOWN as tap one.
+        t.performTouchInput{click(Offset(width*.0625f,35f*pxPerDp))}
+        roll.assertDoesNotExist()
+        awaitDesc("Edit");desc("Edit").performTouchInput{click(center)}
+        awaitDesc("Piano roll.")
         val ink=waitForInk()
         roll.performTouchInput{click(ink.middle)}
         awaitDesc("Copy")
         desc("Paste").assertDoesNotExist()
+        desc("Editing tools").performClick()
+        rule.onNode(hasText("Paste at cursor") and hasAnyAncestor(isDialog())).assertDoesNotExist()
+        desc("Close menu").performClick()
         assertArrayEquals(MidiCodec.write(original),MidiCodec.write(changed.get()))
     }
 

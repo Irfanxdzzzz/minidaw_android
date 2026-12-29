@@ -24,6 +24,7 @@ import android.graphics.Bitmap
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import game.papiano.midieditor.editor.EditorViewportKey
 import game.papiano.midieditor.midi.*
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
@@ -226,9 +227,19 @@ class DenseProjectInteractionTest {
             ui.runOnIdle { model.importMidi(source) } // Actual DocumentsUI result handler; picker itself not driven here.
             waitFor("Track 1: Timing")
             sample("open-roll") {
-                ui.onNodeWithContentDescription("Track 1: Timing").performTouchInput { doubleClick(center) }
-                // One genuine track double tap must resolve its populated clip even while the
-                // dense arrangement projection is starting; never mask a dropped input with a retry.
+                // Rail belongs to track settings. Double-tap the first note clip through
+                // the arrangement canvas once, even while its dense preview is starting.
+                val row=ui.onNodeWithContentDescription("Track 1: Timing").assertIsDisplayed()
+                val canvas=ui.onNodeWithContentDescription("MIDI arrangement.",substring=true).assertIsDisplayed()
+                val n=canvas.fetchSemanticsNode()
+                val view=n.config[EditorViewportKey]
+                val y=row.fetchSemanticsNode().boundsInRoot.center.y-n.boundsInRoot.top
+                canvas.performTouchInput {
+                    val x=((960L-view.left)/view.span*width).toFloat()
+                    check(x in 0f..<width.toFloat() && y in 0f..<height.toFloat()) { "Clip outside arrangement: ($x,$y)" }
+                    doubleClick(Offset(x,y))
+                }
+                waitFor("Piano roll.")
                 waitFor("Back to arrangement")
             }
             val worstByAction = linkedMapOf<String, MutableList<Long>>()
