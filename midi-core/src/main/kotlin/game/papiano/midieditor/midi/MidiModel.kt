@@ -39,6 +39,9 @@ data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>
     val arrangementChannels: List<Int> get() = summary.arrangementChannels
     internal fun claimsInstrument(channel: Int) =
         channel in arrangementChannels || (summary.patchMask and (1 shl channel)) != 0
+    /** Our private, non-musical SMF row retains a channel after its last child is removed.
+     * Both the marker and absence of notes are required; imported instrument names are not guessed. */
+    val isChannelSetup: Boolean get() = summary.setupShell
     val hasChannelEvents: Boolean get() = summary.hasChannelEvents
     internal val sustainRowChannel: Int? get() = summary.pedalChannel
     internal val summary: TrackSummary by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -47,6 +50,7 @@ data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>
         var sorted = true
         var pedalOnly = true
         var pedalMarker = false
+        var setupShell = false
         var takeMarker = false
         var channelMask = 0
         var noteMask = 0
@@ -64,7 +68,7 @@ data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>
                 }
                 is MidiMessage.Meta -> when(m.type){
                     0x20 -> if(prefix==null)prefix=m.data.singleOrNull()?.takeIf{it in 0..15}
-                    0x04 -> {if(m.data==PEDAL_INSTRUMENT)pedalMarker=true;if(m.data==RECORDED_TAKE_INSTRUMENT)takeMarker=true}
+                    0x04 -> {if(m.data==CHANNEL_SETUP_MARKER)setupShell=true;if(m.data==PEDAL_INSTRUMENT)pedalMarker=true;if(m.data==RECORDED_TAKE_INSTRUMENT)takeMarker=true}
                     else -> Unit
                 }
                 else -> Unit
@@ -77,8 +81,8 @@ data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>
         for (i in 1 until ids.size) require(ids[i] != ids[i - 1]) { "Duplicate MIDI event ID" }
         val channels = if (channelMask != 0) (0 until 16).filter { channelMask and (1 shl it) != 0 } else listOfNotNull(prefix)
         val playable = if(noteMask!=0)(0 until 16).filter { noteMask and (1 shl it)!=0 } else listOfNotNull(prefix)
-        TrackSummary(ids, ids.firstOrNull() ?: Long.MAX_VALUE, ids.lastOrNull() ?: -1L, end, channels, playable, patchMask, channelMask != 0, pedalMask, takeMarker,
-            channels.singleOrNull()?.takeIf{!takeMarker && (pedalMarker || (pedalOnly && channelMask!=0))})
+        TrackSummary(ids, ids.firstOrNull() ?: Long.MAX_VALUE, ids.lastOrNull() ?: -1L, end, channels, playable, patchMask, channelMask != 0, pedalMask, takeMarker, setupShell && noteMask==0,
+            channels.singleOrNull()?.takeIf{!setupShell && !takeMarker && (pedalMarker || (pedalOnly && channelMask!=0))})
     }
     private val byId by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { events.associateBy { it.id } }
     internal fun eventById(eventId: Long): MidiEvent? = byId[eventId]
@@ -129,9 +133,10 @@ data class MidiTrack(val id: Long, val name: String, val events: List<MidiEvent>
         NoteAnalysis(ordered, unmatched.sortedWith(compareBy<TrackEvent> { it.event.tick }.thenBy { it.event.id }))
     }
 }
+internal val CHANNEL_SETUP_MARKER=midiText("MiniDAW.ChannelSetup.v1")
 internal val PEDAL_INSTRUMENT=midiText("Sustain Pedal")
 internal val RECORDED_TAKE_INSTRUMENT=midiText("Recorded Take")
-internal data class TrackSummary(val ids: LongArray, val minId: Long, val maxId: Long, val endTick: Long, val channels: List<Int>, val arrangementChannels: List<Int>, val patchMask:Int, val hasChannelEvents: Boolean,val pedalMask:Int,val recorded:Boolean,val pedalChannel:Int?)
+internal data class TrackSummary(val ids: LongArray, val minId: Long, val maxId: Long, val endTick: Long, val channels: List<Int>, val arrangementChannels: List<Int>, val patchMask:Int, val hasChannelEvents: Boolean,val pedalMask:Int,val recorded:Boolean,val setupShell:Boolean,val pedalChannel:Int?)
 data class TrackEvent(val trackId: Long, val event: MidiEvent)
 
 data class MidiNote(

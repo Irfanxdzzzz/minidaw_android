@@ -57,6 +57,7 @@ fun MidiProject.planPaste(clipboard:MidiClipboard,targetTrackId:Long,targetTick:
     require(clipboard.durationTicks<=0x0fffffffL-targetTick){"Copied selection exceeds supported MIDI time range"}
     val row=tracks.indexOfFirst{it.id==targetTrackId}
     require(row>=0){"Unknown paste track"}
+    require(!tracks[row].isChannelSetup){"Add a note track to this channel first"}
     val key=targetKey?:clipboard.originKey
     require(key in 0..127 && key+clipboard.maxKey-clipboard.originKey<=127){"Copied pitches do not fit at this destination"}
     require(row+clipboard.minTrackOffset>=0 && row+clipboard.maxTrackOffset<tracks.size){"Copied track rows do not fit at this destination"}
@@ -75,7 +76,9 @@ fun MidiProject.planPaste(clipboard:MidiClipboard,targetTrackId:Long,targetTick:
     val notes=clipboard.entries.map{e->
         val destStart=Math.addExact(targetTick,e.startOffset);val destEnd=Math.addExact(targetTick,e.endOffset)
         require(destEnd<=0x0fffffffL){"Paste exceeds supported MIDI time range"}
-        val onTrack=tracks[row+e.onTrackOffset].id;val offTrack=tracks[row+e.offTrackOffset].id
+        val onRow=tracks[row+e.onTrackOffset];val offRow=tracks[row+e.offTrackOffset]
+        require(!onRow.isChannelSetup&&!offRow.isChannelSetup){"Choose note tracks, not channel setup"}
+        val onTrack=onRow.id;val offTrack=offRow.id
         require(pedalLaneForTrack(onTrack)==null && pedalLaneForTrack(offTrack)==null){"Notes cannot be pasted on a Sustain Pedal row"}
         var start=destStart;var end=destEnd
         val clip=ownerAt(onTrack,destStart)
@@ -123,6 +126,7 @@ class MidiClipClipboard private constructor(val originTrackId:Long,val originTic
 internal data class NewClipLayout(val window:MidiClip,val row:List<MidiClip>)
 internal fun MidiProject.planNewClip(trackId:Long,startTick:Long,endTick:Long):NewClipLayout {
     val t=tracks.firstOrNull{it.id==trackId}?:throw IllegalArgumentException("Unknown MIDI track")
+    require(!t.isChannelSetup){"Add a note track to this channel first"}
     val owner=pedalLaneForTrack(trackId)
     require(owner==null || owner==trackId){"Edit the shared channel pedal lane instead of its imported source row"}
     require(startTick>=0 && endTick>startTick && endTick<=0x0fffffffL){"Enter a positive MIDI clip range within the supported tick limit"}
@@ -149,6 +153,7 @@ internal fun MidiProject.planNewClip(trackId:Long,startTick:Long,endTick:Long):N
 internal fun MidiProject.clipPasteChannel(clipboard:MidiClipClipboard,targetTrackId:Long):Int? {
     val dest=tracks.firstOrNull{it.id==targetTrackId}?:throw IllegalArgumentException("Unknown paste track")
     require(pedalLaneForTrack(targetTrackId)==null){"A note clip cannot be pasted on a sustain row"}
+    require(!dest.isChannelSetup){"Add a note track to this channel first"}
     val channels=dest.arrangementChannels
     require(channels.isNotEmpty()){"Choose a note track with a MIDI channel"}
     if(targetTrackId==clipboard.originTrackId || channels.containsAll(clipboard.channels))return null

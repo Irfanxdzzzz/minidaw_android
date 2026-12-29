@@ -222,6 +222,10 @@ private fun rememberSustainPreview(index:MidiControlIndex,channel:Int,viewport:S
 }
 private fun Paint.setColorAlpha(rgb:Int,alpha:Int){color=(rgb and 0x00FFFFFF) or (alpha.coerceIn(0,255) shl 24)}
 
+internal fun rollRulerPx(density:androidx.compose.ui.unit.Density,cutoutTop:Float):Float=with(density){
+    cutoutTop+max(25.dp.toPx(),10.sp.toPx()*1.45f+6.dp.toPx())
+}
+
 /** Static roll body and a separate gesture/playhead overlay. The transport never invalidates notes. */
 @Composable
 internal fun PianoRollCanvas(
@@ -240,9 +244,9 @@ internal fun PianoRollCanvas(
     val safeLeft=insets.getLeft(den,LocalLayoutDirection.current).toFloat()
     val safeTop=WindowInsets.displayCutout.getTop(den).toFloat()
     val gutter=with(den){RollGutterWidth.dp.toPx()}+safeLeft
-    val keyLeft=gutter-with(den){RollKeyWidth.dp.toPx()}
+    val keyLeft=safeLeft // logical/touchable width stays outside the system cutout
     val labelSize=with(den){10.sp.toPx()}
-    val ruler=safeTop+max(with(den){25.dp.toPx()},labelSize*1.45f+with(den){6.dp.toPx()})
+    val ruler=rollRulerPx(den,safeTop)
     val labelPaint=remember(den){Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply{textSize=labelSize}}
     val bodyPaint=remember{Paint()}
     // The reusable grid/body paint must retain Android's hairline stroke. Mutating
@@ -355,9 +359,9 @@ internal fun PianoRollCanvas(
             val nc=(now[0]+now[1])/2f
             val before=old[1]-old[0]
             val after=now[1]-now[0]
-            val zoom=(after.getDistance()/before.getDistance().coerceAtLeast(1f)).toDouble().coerceIn(.8,1.25)
-            val zx=if(axis==RollPinchAxis.PITCH)1.0 else zoom
-            val zy=if(axis==RollPinchAxis.TIME)1.0 else zoom
+            val minSeparation=with(den){6.dp.toPx()}
+            val zx=if(axis==RollPinchAxis.PITCH)1.0 else pinchAxisRatio(before.x,after.x,minSeparation)
+            val zy=if(axis==RollPinchAxis.TIME)1.0 else pinchAxisRatio(before.y,after.y,minSeparation)
             viewport.value=bounded(g.view.transform(g.fx(pc.x),g.fy(pc.y),g.fx(nc.x),g.fy(nc.y),zx,zy,ppq,duration,minimumLeft))
         }
         awaitEachGesture {
@@ -659,8 +663,8 @@ internal fun PianoRollCanvas(
                 ?.let{tick in it.startTick until it.endTick}==true
             val native=drawContext.canvas.nativeCanvas
             val limitY=size.height-if(!currentVelocityVisible)23.dp.toPx()else 0f
-            clipRect(keyLeft,ruler,gutter,size.height){
-                drawRect(Color(0xFFCED1D5),Offset(keyLeft,ruler),Size(gutter-keyLeft,size.height-ruler))
+            clipRect(0f,ruler,gutter,size.height){
+                drawRect(Color(0xFFCED1D5),Offset(0f,ruler),Size(gutter,size.height-ruler))
                 for(key in (v.highKey+1).coerceAtMost(127) downTo (v.lowKey-1).coerceAtLeast(0)){
                     if(isBlack(key))continue
                     val y=g.y(key)
@@ -668,8 +672,8 @@ internal fun PianoRollCanvas(
                     val bottom=y+row+if(key>0&&isBlack(key-1))row*.5f else 0f
                     val active=down(key)
                     val bevel=(gutter-keyLeft)*.10f
-                    drawRect(if(active)color else Color(0xFFE7E9EC),Offset(keyLeft,top+rule),
-                        Size(gutter-keyLeft,(bottom-top-rule).coerceAtLeast(0f)))
+                    drawRect(if(active)color else Color(0xFFE7E9EC),Offset(0f,top+rule),
+                        Size(gutter,(bottom-top-rule).coerceAtLeast(0f)))
                     drawRect(if(active)color.copy(alpha=.68f)else Color(0xFFC7CBD0),Offset(gutter-bevel,top+rule),
                         Size(bevel,(bottom-top-rule).coerceAtLeast(0f)))
                     if(key%12==0){
@@ -690,8 +694,8 @@ internal fun PianoRollCanvas(
                     if(!isBlack(key))continue
                     val y=g.y(key)
                     val active=down(key)
-                    drawRect(if(active)color else Color(0xFF242629),Offset(keyLeft,y),
-                        Size(blackEnd-keyLeft,row))
+                    drawRect(if(active)color else Color(0xFF242629),Offset(0f,y),
+                        Size(blackEnd,row))
                     drawRect(if(active)color.copy(alpha=.70f)else Color(0xFF3D4148),Offset(blackEnd-2*rule,y),
                         Size(2*rule,row))
                 }
@@ -762,10 +766,6 @@ internal fun PianoRollCanvas(
                     bodyPaint.setColorAlpha(if(other)0xFFAAAAAA.toInt()else rgb,if(other)48 else if(chosen)255 else 145+n.velocity*110/127)
                     native.drawRect(r.left,r.top,r.right,r.bottom,bodyPaint)
                     if(chosen&&!other)native.drawRect(r.left,r.top,r.right,r.bottom,selectedOutlinePaint)
-                    if(!other&&notes.size<200&&r.width>with(den){32.dp.toPx()}&&r.height>labelSize+3f){
-                        labelPaint.color=android.graphics.Color.BLACK
-                        native.drawText(midiKeyName(n.key),r.left+3,r.top+r.height*.77f,labelPaint)
-                    }
                 }
                 if(ghost&&otherTrackPlayback!=null)ghostSample.value?.takeIf{it.index===otherTrackPlayback}?.list.orEmpty().forEach{if(it.trackId!=trackId)render(it,true)}
                 notes.forEach{if(masked?.contains(it.onEventId)!=true)render(it,false)}

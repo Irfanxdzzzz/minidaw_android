@@ -148,7 +148,7 @@ class ImportContractTest {
         val output = document("$stem-out.mid", byteArrayOf())
         home()
         openDocument(input)
-        rule.waitUntil(15_000) { rule.onAllNodesWithContentDescription("Back to projects").fetchSemanticsNodes().isNotEmpty() }
+        rule.waitUntil(15_000) { rule.onAllNodesWithContentDescription("MIDI arrangement.", substring = true).fetchSemanticsNodes().isNotEmpty() }
         rule.onNodeWithContentDescription("Project menu").performClick()
         dispatch(Intent.ACTION_CREATE_DOCUMENT, output) {
             rule.onNodeWithText("Export MIDI").performScrollTo().performClick()
@@ -200,7 +200,7 @@ class ImportContractTest {
         // Fully readable bytes do not guarantee finishExport() has released its operation.
         // Use Back once when the app can actually honor it; do not retry while rotating.
         rule.waitUntil(10_000){rule.runOnIdle{!androidx.lifecycle.ViewModelProvider(rule.activity)[AppModel::class.java].busy}}
-        rule.onNodeWithContentDescription("Back to projects").assertIsEnabled().performClick()
+        rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() }
         home()
         // A matching project title in the editor is not evidence of a finished return.
         val libraryRow=rule.onNodeWithContentDescription("Options for $stem",substring=true)
@@ -251,7 +251,7 @@ class ImportContractTest {
         fun checkedReturn() {
             waitDesc("Piano roll.")
             assertEquals("Opening a row must not materialize clips or notes", before, snapshot())
-            action("Back to arrangement").performClick()
+            rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() }
             waitDesc("MIDI arrangement.")
         }
         // Import keeps the single long-rest clip editable. Rail options must not
@@ -349,7 +349,7 @@ class ImportContractTest {
         shell("input tap ${button.centerX()} ${button.centerY()}")
         rule.waitUntil(10_000) { rule.onAllNodesWithText("Channel 1 • sustain CC64").fetchSemanticsNodes().isEmpty() }
         rule.waitUntil(10_000) { snapshot().channelStateAt(0,240L).sustain == 93 }
-        action("Back to arrangement").performClick()
+        rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() }
         waitDesc("MIDI arrangement.")
         action("Project menu").performClick()
         dispatch(Intent.ACTION_CREATE_DOCUMENT, output) {

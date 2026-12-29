@@ -240,7 +240,7 @@ class DenseProjectInteractionTest {
                     doubleClick(Offset(x,y))
                 }
                 waitFor("Piano roll.")
-                waitFor("Back to arrangement")
+                ui.onNodeWithContentDescription("Back to arrangement").assertDoesNotExist()
             }
             val worstByAction = linkedMapOf<String, MutableList<Long>>()
             fun timed(label: String, i: Int, block: () -> Unit) {
@@ -283,8 +283,8 @@ class DenseProjectInteractionTest {
                     samples.count { it > 700_000_000L } < 2)
             }
             sample("return-to-arrangement") {
-                ui.onNodeWithContentDescription("Back to arrangement").performClick()
-                waitFor("Back to projects")
+                ui.runOnUiThread { ui.activity.onBackPressedDispatcher.onBackPressed() }
+                waitFor("MIDI arrangement.")
             }
             val out = document("export")
             // MediaStore.insert can reserve a row before it creates any backing bytes.

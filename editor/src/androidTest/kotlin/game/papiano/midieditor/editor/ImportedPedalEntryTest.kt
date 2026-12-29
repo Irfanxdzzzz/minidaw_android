@@ -33,7 +33,7 @@ class ImportedPedalEntryTest {
             }
             rule.onNodeWithContentDescription("Track 2: Pedal source").performClick()
             graph()
-            rule.onNodeWithContentDescription("Back to arrangement").performClick()
+            rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() }
             rule.onNodeWithContentDescription("Editing tools").performClick()
             rule.onNode(hasText("Tracks") and hasAnyAncestor(isDialog())).assertDoesNotExist()
             rule.onNodeWithContentDescription("Close menu").performClick()

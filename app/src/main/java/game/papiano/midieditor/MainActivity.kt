@@ -98,7 +98,8 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = AppColors) {
                 // The fullscreen root paints its own background, so it must also provide the
                 // matching foreground for project titles and other unstyled Material text.
-                CompositionLocalProvider(LocalContentColor provides AppColors.onBackground) {
+                CompositionLocalProvider(LocalContentColor provides AppColors.onBackground,
+                    androidx.compose.foundation.LocalIndication provides game.papiano.midieditor.editor.DawPress) {
                     MiniDawApp(model, ::presentEditor, { multiWindowState })
                 }
             }
@@ -467,17 +468,28 @@ private fun ProjectRow(info: ProjectInfo, busy: Boolean, open: () -> Unit, renam
             }
         }
         Box {
-            IconButton(onClick = { menu = true }, enabled = !busy,
-                modifier = Modifier.size(48.dp).semantics { contentDescription = "Options for ${info.name}" }.dawFocusOutline()
-            ) { MenuDots() }
+            Box(Modifier.size(48.dp).semantics { contentDescription = "Options for ${info.name}" }
+                .dawFocusOutline().clickable(enabled=!busy,role=Role.Button){menu=true},
+                contentAlignment=Alignment.Center){MenuDots()}
             DropdownMenu(expanded=menu,onDismissRequest={menu=false},shape=DawChrome.ActionShape,
                 containerColor=SurfacePanel,tonalElevation=0.dp,border=BorderStroke(1.dp,SurfaceLine)){
-                DropdownMenuItem(text={Text("Rename")},leadingIcon={DawIcon(DawGlyph.PENCIL)},onClick={menu=false;rename()})
-                DropdownMenuItem(text={Text("Delete",color=DawChrome.Danger)},leadingIcon={DawIcon(DawGlyph.TRASH,tint=DawChrome.Danger)},onClick={menu=false;delete()})
+                ProjectMenuAction("Rename",DawGlyph.PENCIL,White){menu=false;rename()}
+                ProjectMenuAction("Delete",DawGlyph.TRASH,DawChrome.Danger){menu=false;delete()}
             }
         }
     }
     HorizontalDivider(Modifier.padding(start = 64.dp, end = 20.dp), color = SurfaceLine)
+}
+
+@Composable
+private fun ProjectMenuAction(label:String,icon:DawGlyph,ink:Color,onClick:()->Unit){
+    Row(Modifier.fillMaxWidth().heightIn(min=48.dp).dawFocusOutline()
+        .clickable(role=Role.Button,onClick=onClick).padding(horizontal=16.dp),
+        verticalAlignment=Alignment.CenterVertically){
+        DawIcon(icon,Modifier.size(20.dp),ink)
+        Spacer(Modifier.width(12.dp))
+        Text(label,color=ink)
+    }
 }
 
 @Composable

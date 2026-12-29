@@ -27,11 +27,22 @@ import org.junit.runner.RunWith
  * navigation, actual immersive system bars, and local project lifecycle. */
 @RunWith(AndroidJUnit4::class)
 class ProjectFlowTest {
+    private fun pianoRowPoint(tick: Long): Offset {
+        val surface = compose.onNodeWithContentDescription("MIDI arrangement.", substring = true).fetchSemanticsNode()
+        val track = compose.onNodeWithContentDescription("Track 1: Piano").assertIsDisplayed().fetchSemanticsNode()
+        val view = surface.config[EditorViewportKey]
+        val y = track.boundsInRoot.center.y - surface.boundsInRoot.top
+        val x = ((tick - view.left) / view.span * surface.boundsInRoot.width).toFloat()
+        check(x >= 0 && x < surface.boundsInRoot.width && y >= 0 && y < surface.boundsInRoot.height) {
+            "First track point at $tick not in viewport: $x, $y / ${surface.boundsInRoot}"
+        }
+        return Offset(x, y)
+    }
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
 
     private fun awaitWorkspace() {
         compose.waitUntil(15_000) {
-            compose.onAllNodesWithContentDescription("Back to projects").fetchSemanticsNodes().isNotEmpty()
+            compose.onAllNodesWithContentDescription("MIDI arrangement.", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
         compose.waitUntil(10_000) {
             compose.runOnIdle {
@@ -166,14 +177,44 @@ class ProjectFlowTest {
         compose.onNode(hasSetTextAction()).performTextInput(first)
         compose.onNodeWithText("Create").performClick()
         awaitWorkspace()
+        // Use the actual app theme and transport (not a mocked indication). A
+        // held Stop must not paint the surrounding 48dp square, and cancelling
+        // that pointer must restore the exact idle appearance without dispatching.
+        val stop = compose.onNodeWithContentDescription("Stop and rewind")
+        val before = stop.assertIsDisplayed().captureToImage().toPixelMap()
+        stop.performTouchInput { down(center) }
+        try {
+            compose.mainClock.advanceTimeBy(300)
+            val during = stop.captureToImage().toPixelMap()
+            // The glyph is at most 20dp; probe well outside it but inside the touch target.
+            for (fy in listOf(.25f, .5f, .75f)) for (fx in listOf(.12f, .88f)) {
+                val x=(before.width*fx).toInt(); val y=(before.height*fy).toInt()
+                assertEquals("Stop press painted outside its glyph: ($x,$y)",before[x,y],during[x,y])
+            }
+        } finally { stop.performTouchInput { cancel() } }
+        compose.mainClock.advanceTimeBy(300)
+        val after=stop.captureToImage().toPixelMap()
+        for(y in 0 until before.height step 2) for(x in 0 until before.width step 2){
+            assertEquals("Stuck press after CANCEL ($x,$y)",before[x,y],after[x,y])
+        }
+        val controls=listOf("Undo","Redo","Play project").map { label ->
+            compose.onAllNodesWithContentDescription(label).assertCountEquals(1)
+            compose.onNodeWithContentDescription(label).assertHasClickAction().assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        }
+        assertTrue("Expected adjacent Undo, Redo, Play controls from left to right: $controls",
+            controls.zipWithNext().all{(a,b)->kotlin.math.abs(a.right-b.left)<=2f && kotlin.math.abs(a.center.y-b.center.y)<=2f})
+        compose.onNodeWithContentDescription("Back to projects").assertDoesNotExist()
+        assertReadableTitle(first)
         compose.onNodeWithContentDescription("Project menu").performClick()
+        for(label in listOf("Undo","Redo"))
+            compose.onNode(hasText(label) and hasAnyAncestor(isDialog())).assertDoesNotExist()
         compose.onNodeWithText("SoundFont",substring=true).assertDoesNotExist()
         compose.onNodeWithText("Export MIDI").performScrollTo().assertIsDisplayed().assertHasClickAction()
         compose.onNodeWithContentDescription("Close menu").performClick()
         awaitWorkspace()
         // The first project screen is arrangement, not the note editor.
         fun timeline() = compose.onNodeWithContentDescription("MIDI arrangement.", substring = true)
-        timeline().performTouchInput { click(Offset(width*.502f, with(compose.density){35.dp.toPx()})) }
+        pianoRowPoint(7710L).let { at -> timeline().performTouchInput { click(at) } }
         compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("+ New clip").fetchSemanticsNodes().isNotEmpty()}
         compose.onNodeWithContentDescription("+ New clip").performClick()
         val model=compose.runOnIdle { ViewModelProvider(compose.activity)[AppModel::class.java] }
@@ -188,14 +229,14 @@ class ProjectFlowTest {
             assertTrue("empty clip creation must not create a note",snapshot.notes().isEmpty())
         }
         awaitWorkspace()
-        compose.onNodeWithContentDescription("Back to projects").performClick()
+        compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
         awaitHome()
         assertReadableTitle(first)
         compose.onNodeWithText(first).performClick()
         awaitWorkspace()
         // A genuinely empty clip must still exist after close/reopen. Select its body,
         // then inspect its actual range rather than trusting the visual placeholder.
-        timeline().performTouchInput { click(Offset(width*.5625f,with(compose.density){35.dp.toPx()})) }
+        pianoRowPoint(8640L).let { at -> timeline().performTouchInput { click(at) } }
         compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("Resize clip").fetchSemanticsNodes().isNotEmpty()}
         compose.onNodeWithContentDescription("Resize clip").performScrollTo().performClick()
         compose.onNode(hasSetTextAction() and hasText("Start tick")).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText,AnnotatedString("7680")))
@@ -207,7 +248,7 @@ class ProjectFlowTest {
             assertEquals(7680L,snapshot.clipsForTrack(snapshot.tracks.first().id).single().startTick)
             assertEquals(9600L,snapshot.clipsForTrack(snapshot.tracks.first().id).single().endTick)
         }
-        compose.onNodeWithContentDescription("Back to projects").performClick()
+        compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
         awaitHome()
 
         // The library keeps project operations behind a per-row overflow menu.
@@ -261,9 +302,7 @@ class ProjectFlowTest {
         compose.onAllNodes(isDialog()).assertCountEquals(0)
         compose.onNodeWithContentDescription("Piano roll.",substring=true).assertDoesNotExist()
         awaitWorkspace()
-        compose.onNodeWithContentDescription("MIDI arrangement.",substring=true).performTouchInput{
-            doubleClick(Offset(width/16f,with(compose.density){35.dp.toPx()}))
-        }
+        pianoRowPoint(960L).let { at -> compose.onNodeWithContentDescription("MIDI arrangement.",substring=true).performTouchInput { doubleClick(at) } }
         try {
             compose.waitUntil(10_000){compose.onAllNodesWithContentDescription("Piano roll.",substring=true).fetchSemanticsNodes().isNotEmpty()}
         }catch(e:AssertionError){
@@ -311,7 +350,7 @@ class ProjectFlowTest {
             assertEquals(expected.clipLayout,actual.clipLayout)
             assertArrayEquals(expectedMidi,MidiCodec.write(actual))
         }
-        compose.onNodeWithContentDescription("Back to projects").performClick()
+        compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
         awaitHome()
         compose.onNodeWithContentDescription("Options for $name").performClick()
         compose.onNodeWithText("Delete").performClick()

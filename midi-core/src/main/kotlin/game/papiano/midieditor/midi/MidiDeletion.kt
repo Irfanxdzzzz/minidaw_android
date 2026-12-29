@@ -73,6 +73,27 @@ private fun neutralRow(id:Long,carry:List<MidiEvent>,fresh:()->Long):MidiTrack {
 }
 internal fun MidiProject.withoutTrack(id:Long,newTrack:()->Long,fresh:()->Long):MidiProject {
     val removed=tracks.firstOrNull{it.id==id}?:error("Track no longer exists")
+    // Tracks carry sound on behalf of their MIDI channel, not the other way around.
+    // When removing its final child, keep a routing-only row. Let the normal
+    // checked migration below preserve bank/program, CCs, timing and ordering.
+    // A separate Delete Channel action removes this shell, even if it has no clips.
+    val shellChannels=removed.arrangementChannels.filter { ch ->
+        !removed.isChannelSetup && sustainChannelForTrack(id)==null &&
+        tracks.none{it.id!=id && (it.isChannelSetup || it.arrangementChannels.isNotEmpty() ||
+            sustainChannelForTrack(it.id)!=null) && ch in it.channelNumbers}
+    }
+    if(shellChannels.isNotEmpty()){
+        require(tracks.size+shellChannels.size<=MidiCodec.MAX_TRACKS){"No room to retain channel setup; no track was deleted"}
+        val shells=shellChannels.map {ch ->
+            val name="Channel ${ch+1}"
+            MidiTrack(newTrack(),name,listOf(
+                MidiEvent(0,fresh(),MidiMessage.Meta(0x03,midiText(name))),
+                MidiEvent(0,fresh(),MidiMessage.Meta(0x20,listOf(ch))),
+                MidiEvent(0,fresh(),MidiMessage.Meta(0x04,CHANNEL_SETUP_MARKER))))
+        }
+        val at=tracks.indexOf(removed)
+        return copy(tracks=tracks.toMutableList().also{it.addAll(at+1,shells)}).withoutTrack(id,newTrack,fresh)
+    }
     val remaining=tracks.filterNot{it.id==id}
     require(remaining.isNotEmpty() || removed.channelNumbers.isNotEmpty() || ownedNotes.isNotEmpty() || clipLayout.any{!it.deleted}){
         "The empty conductor keeps the project timing. There is no musical track to delete."

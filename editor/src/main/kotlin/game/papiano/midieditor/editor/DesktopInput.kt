@@ -20,10 +20,11 @@ import androidx.compose.ui.unit.dp
 /** Non-layout-changing focus indication for keyboard, remote, and switch access.
  * Place before the existing clickable/focusable modifier; touch remains unchanged. */
 @Composable fun Modifier.dawFocusOutline():Modifier {
+    val mode=androidx.compose.ui.platform.LocalInputModeManager.current
     var focused by remember{mutableStateOf(false)}
     return onFocusChanged{focused=it.isFocused}.drawWithContent{
         drawContent()
-        if(focused){
+        if(focused && mode.inputMode==androidx.compose.ui.input.InputMode.Keyboard){
             val stroke=2.dp.toPx()
             if(size.width>stroke&&size.height>stroke)drawRoundRect(
                 color=Color.White,topLeft=Offset(stroke*.5f,stroke*.5f),

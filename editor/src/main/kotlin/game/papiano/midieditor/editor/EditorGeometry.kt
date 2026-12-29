@@ -74,6 +74,13 @@ internal fun rollPinchAxis(dx:Float,dy:Float):RollPinchAxis = when {
     kotlin.math.abs(dy)>kotlin.math.abs(dx)*1.6f -> RollPinchAxis.PITCH
     else -> RollPinchAxis.BOTH
 }
+/** A diagonal pinch is not a uniform magnifier: moving fingers sideways must
+ * not inflate pitch. Ignore a crossed or nearly coincident component. */
+internal fun pinchAxisRatio(before:Float,after:Float,minSeparation:Float):Double =
+    if(!before.isFinite() || !after.isFinite() || before*after<=0f ||
+        abs(before)<minSeparation || abs(after)<minSeparation)1.0
+    else (after/before).toDouble().coerceIn(.5,2.0)
+
 internal fun railPitch(rowKey:Int, fractionDown:Float, fractionAcross:Float):Int =
     if(!isBlack(rowKey)||fractionAcross<=RailBlackEnd)rowKey
     else if(fractionDown<.5f)rowKey+1 else rowKey-1
@@ -97,27 +104,45 @@ internal val gmInstruments = listOf(
     "Guitar Fret Noise","Breath Noise","Seashore","Bird Tweet","Telephone Ring","Helicopter","Applause","Gunshot"
 )
 
+/** View density is measured in dp, never physical display pixels. At the outer
+ * limit a beat still occupies 12 dp and a pitch 11 dp (up to 64 pitches).
+ * Keep navigation extent separate: long projects remain freely pannable. */
+internal data class ZoomWindow(val widthDp:Float,val heightDp:Float){
+    fun maxSpan(ppq:Int)=ppq.coerceAtLeast(1)*((widthDp/12f).toDouble().coerceIn(4.0,256.0))
+    fun minSpan(ppq:Int)=ppq.coerceAtLeast(1)*((widthDp/260f).toDouble().coerceIn(.5,8.0))
+    val maxPitches get()=(heightDp/11f).toDouble().coerceIn(1.0,64.0)
+    val minPitches get()=minOf(maxPitches,(heightDp/64f).toDouble().coerceIn(1.0,16.0))
+    fun horizontalSpan(request:Double,ppq:Int)=request.coerceIn(minSpan(ppq).coerceAtLeast(1.0),maxSpan(ppq))
+}
+
 /** Fractional viewport lives in draw state, so pan and pinch are continuous, not quarter jumps. */
 internal data class RollViewport(
-    val left:Double,val span:Double,val top:Double,val pitches:Double
+    val left:Double,val span:Double,val top:Double,val pitches:Double,val window:ZoomWindow?=null
 ){
+    /** Preserve px-per-pitch when the velocity panel opens or closes. Retaining
+     * the center pitch avoids a jump to an unrelated octave in a narrow lane. */
+    fun withWindow(next:ZoomWindow):RollViewport {
+        val old=window?:return copy(window=next)
+        val rows=(pitches*next.heightDp/old.heightDp.coerceAtLeast(1f)).coerceIn(next.minPitches,next.maxPitches)
+        return copy(top=top+(rows-pitches)*.5,pitches=rows,window=next)
+    }
     fun clamped(ppq:Int,duration:Long,minimumLeft:Double=0.0):RollViewport{
         val extent=maxOf(ppq*4096.0,duration.toDouble()+ppq*16.0)
-        val time=span.coerceIn((ppq/2.0).coerceAtLeast(1.0),extent)
-        val pitch=pitches.coerceIn(8.0,64.0)
-        return RollViewport(left.coerceIn(minimumLeft,(extent-time).coerceAtLeast(minimumLeft)),
-            time,top.coerceIn(pitch-1.0,127.0),pitch)
+        val time=span.coerceIn((window?.minSpan(ppq)?: (ppq/2.0)).coerceAtLeast(1.0),minOf(extent,window?.maxSpan(ppq)?:extent))
+        val pitch=pitches.coerceIn(window?.minPitches?:8.0,window?.maxPitches?:64.0)
+        return copy(left=left.coerceIn(minimumLeft,(extent-time).coerceAtLeast(minimumLeft)),
+            span=time,top=top.coerceIn(pitch-1.0,127.0),pitches=pitch)
     }
     fun transform(previousX:Double,previousY:Double,currentX:Double,currentY:Double,
                   zoomX:Double,zoomY:Double,ppq:Int,duration:Long,minimumLeft:Double=0.0):RollViewport {
         val extent=maxOf(ppq*4096.0,duration.toDouble()+ppq*16.0)
-        val newSpan=(span/zoomX.coerceIn(.25,4.0)).coerceIn((ppq/2.0).coerceAtLeast(1.0),extent)
-        val newPitches=(pitches/zoomY.coerceIn(.25,4.0)).coerceIn(8.0,64.0)
+        val newSpan=(span/zoomX.coerceIn(.25,4.0)).coerceIn((window?.minSpan(ppq)?: (ppq/2.0)).coerceAtLeast(1.0),minOf(extent,window?.maxSpan(ppq)?:extent))
+        val newPitches=(pitches/zoomY.coerceIn(.25,4.0)).coerceIn(window?.minPitches?:8.0,window?.maxPitches?:64.0)
         // Time increases right. Pitch decreases downward. Preserve both coordinates beneath
         // the centroid, including centroid translation (two-finger pan).
         val tick=left+previousX*span
         val pitch=top-previousY*pitches
-        return RollViewport(tick-currentX*newSpan,newSpan,pitch+currentY*newPitches,newPitches)
+        return copy(left=tick-currentX*newSpan,span=newSpan,top=pitch+currentY*newPitches,pitches=newPitches)
             .clamped(ppq,duration,minimumLeft)
     }
     val startTick:Long get()=kotlin.math.floor(left).toLong().coerceAtLeast(0)

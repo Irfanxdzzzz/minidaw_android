@@ -134,13 +134,14 @@ class ResponsiveEditorWindowTest {
             val scrollable=transport.fetchSemanticsNode().config.contains(SemanticsActions.ScrollBy)
             // Compact windows scroll the same full-sized controls horizontally;
             // don't merely assert existence of an offscreen Project/Record button.
-            for(action in listOf("Back to arrangement","Play project","Stop and rewind","Live record MIDI","Editing tools","Project menu")){
-                val control=node(action).assertHasClickAction().assertIsEnabled()
+            for(action in listOf("Undo","Redo","Play project","Stop and rewind","Live record MIDI","Editing tools","Project menu")){
+                val control=node(action).assertHasClickAction()
+                if(action!="Undo" && action!="Redo")control.assertIsEnabled() else control.assertIsNotEnabled()
                 if(scrollable)control.performScrollTo()
                 val r=control.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
                 assertTrue("${p.label} control $action clipped: $r",inside(frame,r)&&r.width>=47f*pxPerDp-2&&r.height>=47f*pxPerDp-2)
             }
-            if(scrollable)node("Back to arrangement").performScrollTo()
+            if(scrollable)node("Undo").performScrollTo()
             val viewport=node("Piano roll.").fetchSemanticsNode().config[EditorViewportKey]
             assertEquals("${p.label}: resize changed selected clip time offset",origin.offset,viewport.offset)
             assertEquals("${p.label}: resize created a MIDI edit",initial,changed.get())
@@ -154,7 +155,7 @@ class ResponsiveEditorWindowTest {
         node("Velocity options").performClick()
         rule.onNodeWithText("Hide velocity lane").performScrollTo().performClick()
         node("Velocity lane.").assertDoesNotExist()
-        node("Back to arrangement").performClick();await("MIDI arrangement.")
+        rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() };await("MIDI arrangement.")
         assertArrayEquals(bytes,MidiCodec.write(changed.get()))
         openRoll()
         node("Piano roll.").assertIsDisplayed()
@@ -232,20 +233,13 @@ class ResponsiveEditorWindowTest {
         focus("Swipe up to show velocity lane")
         dpad(KeyEvent.KEYCODE_DPAD_CENTER);await("Velocity lane.")
         node("Velocity lane.").assertIsDisplayed()
-        focus("Back to arrangement")
-        // Bare D-pad arrows must use normal spatial focus navigation instead of
-        // being consumed as piano-roll movement. Traverse to a neighbouring
-        // transport action using only a real DPAD event, then return via Back.
+        focus("Play project")
+        // Directional input traverses the transport; unmodified DPAD must not edit notes.
         dpad(KeyEvent.KEYCODE_DPAD_RIGHT)
-        rule.waitUntil(10_000){
-            listOf("Back to arrangement","Play project").any{label->
-                rule.onAllNodes(hasContentDescription(label) and isFocused()).fetchSemanticsNodes().isNotEmpty()
-            }
-        }
-        node("Back to arrangement").assertIsNotFocused()
+        node("Stop and rewind").assertIsFocused()
         dpad(KeyEvent.KEYCODE_DPAD_LEFT)
-        node("Back to arrangement").assertIsFocused()
-        dpad(KeyEvent.KEYCODE_DPAD_CENTER);await("MIDI arrangement.")
+        node("Play project").assertIsFocused()
+        dpad(KeyEvent.KEYCODE_BACK);await("MIDI arrangement.")
         assertArrayEquals(original,MidiCodec.write(changed.get()))
     }
 }

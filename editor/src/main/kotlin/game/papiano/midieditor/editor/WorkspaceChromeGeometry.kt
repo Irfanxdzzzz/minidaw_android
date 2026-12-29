@@ -41,8 +41,8 @@ internal fun arrangementRowDp(height:Float,fontScale:Float):Float {
 }
 
 /** Leave every transport action at least 48 dp wide. */
-internal fun transportNeedsScroll(usable:Float,backWidth:Float):Boolean =
-    usable < maxOf(48f,backWidth)+5f*48f+60f+12f
+internal fun transportNeedsScroll(usable:Float,titleWidth:Float=84f):Boolean =
+    usable < 7f*48f+60f+titleWidth
 
 /** Inspector content fits the available window, preserving room for the actual
  * roll/grid. Insets are accounted for separately by the caller. */

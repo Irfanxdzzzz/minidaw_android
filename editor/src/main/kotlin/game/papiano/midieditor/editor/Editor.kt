@@ -37,9 +37,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -61,8 +58,8 @@ import kotlin.math.roundToLong
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-private enum class EditorDialog { TRACK, NEW_TRACK, NEW_CHANNEL_TRACK, PROGRAM, VOLUME, PAN, TEMPO, NOTES, CC_LIST, SNAP, RENAME, PLAY_NOTE, RECORD_TARGET, RECORD_VELOCITY, TAKE_RECOVERY, MIDI_INPUT, SELECT_LIST, SEEK, PROJECT_MENU, TRACK_MENU, TRACK_CHANNELS, TOOLS_MENU, VIEW_MENU, KEYBOARD_MENU, VELOCITY_MENU, LENGTH, CLIP_SPLIT, CLIP_RESIZE, CLIP_MOVE, PASTE_POSITION, REMOVE_TARGET }
-private data class RemoveTarget(val snapshot:MidiProject,val row:Long,val channel:Int?,val title:String,val affected:Int)
+private enum class EditorDialog { TRACK, NEW_TRACK, NEW_CHANNEL_TRACK, PROGRAM, VOLUME, PAN, TEMPO, NOTES, CC_LIST, SNAP, RENAME, PLAY_NOTE, RECORD_TARGET, RECORD_VELOCITY, TAKE_RECOVERY, MIDI_INPUT, SELECT_LIST, SEEK, PROJECT_MENU, TRACK_MENU, CHANNEL_MENU, TRACK_CHANNELS, TOOLS_MENU, VIEW_MENU, KEYBOARD_MENU, VELOCITY_MENU, LENGTH, CLIP_SPLIT, CLIP_RESIZE, CLIP_MOVE, PASTE_POSITION, REMOVE_TARGET }
+private data class RemoveTarget(val snapshot:MidiProject,val row:Long,val channel:Int?,val title:String,val affected:Int,val hasPedal:Boolean)
 private data class PastePlacement(val snapshot:MidiProject,val clip:MidiClipClipboard?,val notes:MidiClipboard?,
     val timeline:Boolean,val targetTrackId:Long,val tick:Long,val key:Int,val geometry:List<GhostNote>,
     val duration:Long,val originTick:Long,val originTrack:Long,val originKey:Int,val sameOriginOccupied:Boolean,val ownerClipId:Long?,val requestId:Long){
@@ -73,7 +70,7 @@ private data class EditorContext(val trackId:Long,val tick:Long,val key:Int?,val
 private data class MenuAction(val label:String,val detail:String?=null,val enabled:Boolean=true,val action:()->Unit)
 private val Chrome=Color(0xFF1C1E20)
 private val ChromeBorder=Color(0xFF333538)
-private enum class TransportIcon { BACK, PLAY, PAUSE, STOP, RECORD, TOOLS, MORE, CLOSE }
+private enum class TransportIcon { UNDO, REDO, PLAY, PAUSE, STOP, RECORD, TOOLS, MORE, CLOSE }
 private data class EditorCommand(val action:()->Unit,val after:(Boolean)->Unit)
 private data class PreparedEdit(val project:MidiProject,val undo:Boolean,val redo:Boolean,val error:String?=null,val selection:Set<Long>?=null)
 private sealed interface InputSource {
@@ -122,19 +119,23 @@ fun EditorScreen(
     val noteIndex=model.noteIndex
     val controlIndex=model.controlIndex
     val arranged=remember(modelPublication){arrangementLanes(model)}
+    val visibleChannels=remember(modelPublication){arrangementChannels(model,arranged)}
+    fun representativeRow(ch:Int):MidiTrack? =
+        arranged.firstOrNull{it.inlinePedal==null && it.pedalChannel==null && ch in it.channelNumbers}?.let{lane->model.tracks.firstOrNull{it.id==lane.id}}
+        ?: model.tracks.firstOrNull{ch in it.channelNumbers}
     val channelsByRow=remember(arranged){arranged.filter{it.inlinePedal==null}.associate{it.id to it.channelNumbers}}
     val noteRows=remember(arranged){arranged.filter{it.pedalChannel==null&&it.channelNumbers.isNotEmpty()}}
     fun initialTrack(project:MidiProject,lanes:List<ArrangementLane> = arrangementLanes(project)):MidiTrack {
         val id=lanes.firstOrNull{it.pedalChannel==null&&it.channelNumbers.isNotEmpty()}?.id
             ?:lanes.firstOrNull{it.inlinePedal==null}?.id
-        return project.tracks.firstOrNull{it.id==id}?:project.tracks.first()
+        return project.tracks.firstOrNull{it.id==id}?:project.tracks.firstOrNull{it.isChannelSetup}?:project.tracks.first()
     }
     var trackId by remember {mutableLongStateOf(initialTrack(model,arranged).id)}
     var revealTrackId by remember{mutableStateOf<Long?>(null)}
     var mutedTrackIds by remember{mutableStateOf<Set<Long>>(emptySet())}
-    var channel by remember {mutableIntStateOf(channelsByRow[trackId]?.firstOrNull()?:0)}
+    var channel by remember {mutableIntStateOf(channelsByRow[trackId]?.firstOrNull()?:visibleChannels.firstOrNull()?:0)}
     val track=model.tracks.firstOrNull{it.id==trackId}?:model.tracks.first()
-    val trackChannels=channelsByRow[track.id].orEmpty()
+    val trackChannels=channelsByRow[track.id]?:track.channelNumbers.filter{it in visibleChannels}
     val trackIndex=model.tracks.indexOf(track)
     val color = trackColor(trackChannels.singleOrNull()?:trackIndex)
     val trackNotes=noteIndex.notesForTrack(track.id)
@@ -161,6 +162,8 @@ fun EditorScreen(
     val savedRolls=remember{mutableMapOf<Long,RollViewport>()}
     val savedClipPitches=remember{mutableMapOf<Pair<Long,Long>,RollViewport>()}
     var arrangementGridWidth by remember{mutableFloatStateOf(0f)}
+    var arrangementZoom by remember{mutableStateOf<ZoomWindow?>(null)}
+    var rollZoom by remember{mutableStateOf<ZoomWindow?>(null)}
     var rollGridWidth by remember{mutableFloatStateOf(0f)}
     var selectedArrangementClip by remember{mutableStateOf<Pair<Long,Long>?>(null)}
     var removeTarget by remember{mutableStateOf<RemoveTarget?>(null,referentialEqualityPolicy())}
@@ -240,10 +243,10 @@ fun EditorScreen(
     fun clipBounds():LongRange?=activeClip()?.let{c->
         (c.startTick-c.offset)..(c.endTick-c.offset)
     }
-    fun clampRoll(v:RollViewport)=sourceWorkspaceViewport(v,activeClip()?.offset?:0L,model.ppq,model.durationTicks)
+    fun clampRoll(v:RollViewport)=sourceWorkspaceViewport(v.copy(window=rollZoom),activeClip()?.offset?:0L,model.ppq,model.durationTicks)
     fun changeRoll(v:RollViewport){rollViewport.value=clampRoll(v)}
     fun changeAutomation(v:RollViewport){
-        automationViewport.value=boundClipViewport(v,clipBounds(),activeClip()?.offset?:0L,model.ppq,model.geometryEndTicks)
+        automationViewport.value=boundClipViewport(v.copy(window=rollZoom),clipBounds(),activeClip()?.offset?:0L,model.ppq,model.geometryEndTicks)
     }
     fun cancelPaste(){copyGeneration[0]++;pastePending=null;pasteCheck=null;contextTarget=null}
     fun selectedTimelineClip():MidiClip?=selectedArrangementClip?.let{(row,id)->model.clipsForTrack(row).firstOrNull{it.id==id}}
@@ -268,7 +271,7 @@ fun EditorScreen(
     }
     fun changeArrangement(left:Long,span:Long){
         val extent=arrangementExtent(model)
-        arrangementSpan=span.coerceIn((model.ppq/2L).coerceAtLeast(1),extent)
+        arrangementSpan=(arrangementZoom?.horizontalSpan(span.toDouble(),model.ppq)?.roundToLong()?:span).coerceIn((model.ppq/2L).coerceAtLeast(1),extent)
         arrangementLeft=left.coerceIn(0,(extent-arrangementSpan).coerceAtLeast(0))
     }
 
@@ -589,7 +592,7 @@ fun EditorScreen(
         }
         if(!createIfMissing){
             noteRows.firstOrNull{ch in it.channelNumbers}?.let{choose(it.id)}
-            message="Tap + Pedal under channel ${ch+1} to add sustain."
+            message="Tap CH ${ch+1} and choose Add sustain pedal."
             return
         }
         var created=-1L
@@ -661,7 +664,7 @@ fun EditorScreen(
         val factor=if(direction<0)1.55 else 1/1.55
         if(songView){
             val center=arrangementLeft+arrangementSpan*.5
-            val span=(arrangementSpan/factor).roundToLong().coerceAtLeast(1)
+            val span=(arrangementZoom?.horizontalSpan(arrangementSpan/factor,model.ppq)?: (arrangementSpan/factor)).roundToLong().coerceAtLeast(1)
             changeArrangement((center-span*.5).roundToLong(),span)
         }else if(automationView)changeAutomation(automationViewport.value.transform(.5,.5,.5,.5,factor,1.0,model.ppq,model.geometryEndTicks,activeClip()?.let{-it.offset.toDouble()}?:0.0))
         else changeRoll(rollViewport.value.transform(.5,.5,.5,.5,factor,1.0,model.ppq,model.durationTicks,activeClip()?.let{-it.offset.toDouble()}?:0.0))
@@ -706,7 +709,7 @@ fun EditorScreen(
             }
         }
     }
-    val hasRecordTarget=noteRows.isNotEmpty()
+    val hasRecordTarget=visibleChannels.isNotEmpty()
     fun startRecord(){
         cancelPaste()
         if(!hasRecordTarget){message="Add a MIDI channel before recording.";return}
@@ -720,7 +723,7 @@ fun EditorScreen(
         stop()
         if(takeNotes.isNotEmpty()||takeControls.isNotEmpty()){message="Save the previous recording first.";return}
         val ch=target.channel
-        val representative=noteRows.firstOrNull{ch in it.channelNumbers}
+        val representative=representativeRow(ch)
         if(representative==null){message="Choose an existing MIDI channel.";return}
         selectTrack(representative.id);channel=ch
         selectedClipId=null;automationView=false;velocityOpen=false;songView=true;selection=emptySet()
@@ -1040,8 +1043,6 @@ fun EditorScreen(
     val safeLeftDp=with(density){controlInsets.getLeft(density,layoutDirection).toDp().value}
     val safeRightDp=with(density){controlInsets.getRight(density,layoutDirection).toDp().value}
     val usableWidth=usableWorkspaceDp(workspaceWidth.value,safeLeftDp,safeRightDp)
-    val backMeasurer=rememberTextMeasurer()
-    val backWidth=with(density){backMeasurer.measure(AnnotatedString("Back"),style=TextStyle(fontSize=13.sp,fontWeight=FontWeight.SemiBold),maxLines=1).size.width.toDp().value+12f}
     val bottomCutout=with(density){WindowInsets.displayCutout.getBottom(density).toDp()}
     val transportHeight=48.dp
     val keyboardRange=(maxHeight-bottomCutout-transportHeight).value.coerceAtLeast(1f)
@@ -1069,7 +1070,21 @@ fun EditorScreen(
                     val available=usableWorkspaceDp(maxWidth.value,with(density){safeLeft.toDp().value},with(density){safeRight.toDp().value})
                     val arrWidth=(widthPx-with(density){arrangementRailDp(available,density.fontScale).dp.toPx()}-leading).coerceAtLeast(1f)
                     val noteWidth=(widthPx-with(density){RollGutterWidth.dp.toPx()}-safeLeft).coerceAtLeast(1f)
-                    SideEffect{arrangementGridWidth=arrWidth;rollGridWidth=noteWidth}
+                    val arrWindow=ZoomWindow(with(density){arrWidth.toDp().value},maxHeight.value)
+                    val rollWindow=ZoomWindow(with(density){noteWidth.toDp().value},
+                        (maxHeight.value-with(density){rollRulerPx(this,WindowInsets.displayCutout.getTop(this).toFloat()).toDp().value}).coerceAtLeast(1f))
+                    SideEffect{
+                        arrangementGridWidth=arrWidth;rollGridWidth=noteWidth
+                        if(arrangementZoom!=arrWindow){
+                            arrangementZoom=arrWindow
+                            changeArrangement(arrangementLeft,arrangementSpan)
+                        }
+                        if(rollZoom!=rollWindow){
+                            rollZoom=rollWindow
+                            changeRoll(rollViewport.value.withWindow(rollWindow))
+                            changeAutomation(automationViewport.value)
+                        }
+                    }
                     val pasteVisual=pastePending?.let{p->PasteVisual(p.targetTrackId,p.tick,p.key,p.geometry,p.duration,p.clip!=null,
                         pasteCheck?.takeIf{it.request===p}?.let{it.error==null},p.notes?.bounds!=null,(p.notes?.maxKey?:p.originKey)-p.originKey,p.notes?.maxTrackOffset?:0)}
                     if(songView){
@@ -1091,9 +1106,11 @@ fun EditorScreen(
                             onSeek={tick->contextTarget=null;if(!recording)seek(tick)},
                             onPan={delta->contextTarget=null;follow=false;changeArrangement(arrangementLeft+delta,arrangementSpan)},
                             onZoom={follow=false;zoomTime(it)},onAddTrack={dialog=EditorDialog.NEW_TRACK},
-                            onAddChannelTrack={ch->if(!recording&&!transportPending&&!takeFailure){channel=ch;dialog=EditorDialog.NEW_CHANNEL_TRACK}},
+                            onChannelOptions={ch->if(!recording&&!editBusy&&!transportPending&&!takeFailure&&ch in visibleChannels){
+                                representativeRow(ch)?.let{selectTrack(it.id)}
+                                channel=ch;contextTarget=null;dialog=EditorDialog.CHANNEL_MENU
+                            }},
                             onOpenSustain={ch->if(!recording&&!transportPending&&!takeFailure){channel=ch;openSustainChannel()}},
-                            onAddSustain={ch->if(!recording&&!transportPending&&!takeFailure){channel=ch;openSustainChannel(createIfMissing=true)}},
                             selectedChannel=channel,onTrackOptions={id->selectTrack(id);contextTarget=null;dialog=EditorDialog.TRACK_MENU},onDismissContext={contextTarget=null},accessibleMarker={slowTick.longValue},
                             onClipChange=::editClip,onCopyClip=::copyTimelineClip,
                             onCreateClip={id,tick->
@@ -1289,29 +1306,18 @@ fun EditorScreen(
         Box(Modifier.fillMaxWidth().background(SurfaceDark).height(transportHeight)){
             Box(Modifier.align(Alignment.Center).fillMaxWidth().height(34.dp).background(Chrome))
             HorizontalDivider(Modifier.align(Alignment.TopCenter),color=ChromeBorder,thickness=.5.dp)
-            val compactTransport=transportNeedsScroll(usableWidth,backWidth)
+            val compactTransport=transportNeedsScroll(usableWidth)
             // When too narrow, scroll the actual transport rather than squeezing or
             // dropping buttons. The same controls and project state remain mounted.
             Row(Modifier.fillMaxSize().windowInsetsPadding(controlInsets.only(WindowInsetsSides.Horizontal))
                 .semantics{contentDescription="Transport controls"}
                 .then(if(compactTransport)Modifier.horizontalScroll(rememberScrollState()) else Modifier),verticalAlignment=Alignment.CenterVertically){
-                TransportAction(TransportIcon.BACK,if(songView)"Back to projects" else "Back to arrangement",onClick=::backWorkspace)
-                val status=when{
-                    transportPending->"Preparing…"
-                    recording->"Recording"
-                    songView->model.name
-                    automationView->"Sustain Pedal · Ch ${channel+1}"
-                    else->null
-                }
-                if(compactTransport){
-                    if(transportPending||recording)Text(status.orEmpty(),Modifier.padding(horizontal=4.dp),
-                        fontSize=12.sp,color=Color.White,maxLines=1)
-                }else{
-                    Box(Modifier.weight(1f).padding(horizontal=4.dp)){
-                        if(status!=null)Text(status,fontSize=12.sp,color=Color.White,fontWeight=FontWeight.Medium,
-                            maxLines=1,overflow=TextOverflow.Ellipsis)
-                    }
-                }
+                Text(model.name, (if(compactTransport)Modifier.widthIn(max=84.dp) else Modifier.weight(1f))
+                    .padding(horizontal=8.dp),color=DawChrome.Ink,fontSize=12.sp,fontWeight=FontWeight.Medium,
+                    maxLines=1,overflow=TextOverflow.Ellipsis)
+                val historyEnabled=!recording&&!editBusy&&!transportPending&&!takeCommitPending
+                TransportAction(TransportIcon.UNDO,"Undo",enabled=historyEnabled&&canUndo,onClick={update{editor.undo()}})
+                TransportAction(TransportIcon.REDO,"Redo",enabled=historyEnabled&&canRedo,onClick={update{editor.redo()}})
                 TransportAction(if(playing&&!recording)TransportIcon.PAUSE else TransportIcon.PLAY,
                     if(playing&&!recording)"Pause playback" else "Play project",active=playing&&!recording,enabled=!recording&&!transportPending&&!editBusy,
                     status=transportError,
@@ -1339,15 +1345,14 @@ fun EditorScreen(
     val channelState=if(dialog!=null)remember(model,channel,dialogTick){model.playbackView().channelStateAt(channel,dialogTick)}else null
     fun askRemove(ch:Int?){
         if(recording||editBusy||transportPending||takeCommitPending||takeFailure)return
-        if(ch!=null&&ch !in track.channelNumbers || ch==null&&model.tracks.size==1&&track.channelNumbers.isEmpty())return
+        if(ch!=null&&ch !in visibleChannels || ch==null&&arranged.none{it.id==track.id && it.inlinePedal==null})return
         removeTarget=RemoveTarget(model,track.id,ch,track.name.ifBlank{"Track ${trackIndex+1}"},
-            if(ch==null)1 else model.tracks.count{ch in it.channelNumbers})
+            if(ch==null)1 else arranged.count{it.headerChannel==null&&it.pedalChannel==null&&ch in it.channelNumbers},
+            ch!=null&&(arranged.any{it.pedalChannel==ch}||model.controlIndex.hasController(ch,64)))
         dialog=EditorDialog.REMOVE_TARGET
     }
     when(dialog){
         EditorDialog.PROJECT_MENU -> ActionMenu("Project",listOf(
-            MenuAction("Undo",enabled=canUndo&&!recording){update{editor.undo()};dialog=null},
-            MenuAction("Redo",enabled=canRedo&&!recording){update{editor.redo()};dialog=null},
             MenuAction("Export MIDI","Save a .mid file"){dialog=null;resolveTakeThen(onExport)},
             MenuAction("Rename project",enabled=!recording){dialog=EditorDialog.RENAME},
             MenuAction(if(metronome)"Metronome on" else "Metronome off"){metronome=!metronome;transport.setMetronome(metronome);dialog=null}
@@ -1373,7 +1378,7 @@ fun EditorScreen(
                     add(MenuAction("Delete selection",enabled=!recording){deleteSelected();dialog=null})
                 }
             }
-            if(hasClipboard && track.channelNumbers.isNotEmpty() && model.pedalLaneForTrack(track.id)==null){
+            if(hasClipboard && hasChannel(track.id) && model.pedalLaneForTrack(track.id)==null){
                 add(MenuAction("Paste at cursor",enabled=!recording){beginPaste(track.id,cursorTick()-(if(songView)0L else activeClip()?.offset?:0L));dialog=null})
             }
             if(songView)selectedTimelineClip()?.takeIf{model.pedalLaneForTrack(it.trackId)==null}?.let{c->add(MenuAction("Copy clip",enabled=!recording){copyTimelineClip(c);dialog=null})}
@@ -1392,7 +1397,6 @@ fun EditorScreen(
             if(trackChannels.size>1)add(MenuAction("MIDI channel","Channel ${channel+1}"){dialog=EditorDialog.TRACK_CHANNELS})
             if(channel in trackChannels){
                 add(MenuAction("Volume","CH ${channel+1} · CC7 ${channelState!!.volume} · shared"){dialog=EditorDialog.VOLUME})
-                add(MenuAction("Delete channel ${channel+1}",enabled=!recording&&!editBusy){askRemove(channel)})
             }
             if(trackChannels.isNotEmpty()&&model.sustainChannelForTrack(track.id)==null){
                 val muted=track.id in mutedTrackIds
@@ -1403,6 +1407,13 @@ fun EditorScreen(
                 })
             }
             add(MenuAction("Delete track",enabled=!recording&&!editBusy&&(model.tracks.size>1||track.channelNumbers.isNotEmpty())){askRemove(null)})
+        },{dialog=null})
+        EditorDialog.CHANNEL_MENU -> ActionMenu("CH ${channel+1}",buildList {
+            add(MenuAction("Add track to channel ${channel+1}",enabled=!recording&&!editBusy){dialog=EditorDialog.NEW_CHANNEL_TRACK})
+            if(model.sustainTrackForChannel(channel)==null&&!model.controlIndex.hasController(channel,64)){
+                add(MenuAction("Add sustain pedal",enabled=!recording&&!editBusy){dialog=null;openSustainChannel(createIfMissing=true)})
+            }
+            add(MenuAction("Delete channel ${channel+1}",enabled=!recording&&!editBusy){askRemove(channel)})
         },{dialog=null})
         EditorDialog.TRACK_CHANNELS -> ActionMenu("MIDI channel",trackChannels.map{ch->
             MenuAction("Channel ${ch+1}",if(ch==channel)"Selected" else null){
@@ -1457,16 +1468,14 @@ fun EditorScreen(
             }
         }
         EditorDialog.NEW_TRACK -> {
-            val used=remember(arranged){arranged.flatMap{it.channelNumbers}.toSet()}
+            val used=visibleChannels.toSet()
             val available=(0..15).filterTo(linkedSetOf()){it !in used}
             val free=available.firstOrNull{it!=9}?:available.firstOrNull()?:0
-            if(available.isEmpty())ActionMenu("All 16 MIDI channels are in use",used.sorted().map{ch->
-                MenuAction("Add track to channel ${ch+1}"){channel=ch;dialog=EditorDialog.NEW_CHANNEL_TRACK}
-            },{dialog=null})
+            if(available.isEmpty())LaunchedEffect(Unit){dialog=null;message="All 16 MIDI channels are in use."}
             else NewChannelDialog(free,available,{dialog=null}){name,ch,program->
                 var created=-1L
                 update(after={ok->if(ok){selectTrack(created);channel=ch;selection=emptySet();ccSelected=null;revealTrackId=created}}){
-                    require(arrangementLanes(editor.project).none{ch in it.channelNumbers}){"That MIDI channel already exists; add a track to it instead"}
+                    require(ch !in arrangementChannels(editor.project,arrangementLanes(editor.project))){"That MIDI channel already exists; add a track to it instead"}
                     created=editor.addTrack(name,ch,program)
                 }
                 dialog=null
@@ -1485,10 +1494,17 @@ fun EditorScreen(
                     val detail=when{
                         target.snapshot.sustainChannelForTrack(target.row)!=null->"Remove this channel’s backing pedal automation. Recorded takes stay."
                         target.snapshot.isRecordedTake(target.row)->"Remove the notes and pedal recorded in this take. Other tracks stay."
+                        (target.snapshot.tracks.firstOrNull{it.id==target.row}?.arrangementChannels?.size?:0)>1->
+                            "Remove this track’s notes and clips on every channel it contains. Other tracks stay."
                         else->"Remove this track’s notes and clips. Other tracks keep their shared instrument and pedal settings."
                     }
                     "“${target.title}” · $detail"
-                }else "Remove channel ${ch+1} from ${target.affected} ${if(target.affected==1)"track" else "tracks"}. Other channels and their notes stay in the project."
+                }else buildString{
+                    append("Remove channel ${ch+1} and its instrument settings.")
+                    if(target.affected>0)append(" Remove its events from ${target.affected} note ${if(target.affected==1)"track" else "tracks"}.")
+                    if(target.hasPedal)append(" Remove its sustain pedal automation.")
+                    append(" Other channels and their notes stay in the project.")
+                }
                 val dismiss={removeTarget=null;dialog=null}
                 DawModal(title,dismiss,if(ch==null)"Delete track" else "Delete channel",
                     enabled=!recording&&!editBusy&&!transportPending&&!takeCommitPending&&!takeFailure&&model===target.snapshot,
@@ -1497,15 +1513,17 @@ fun EditorScreen(
                             releaseHeld();dismiss()
                             update(after={ok->if(ok){
                                 val remaining=arrangementLanes(model)
-                                val surviving=remaining.firstOrNull{it.id==target.row&&it.channelNumbers.isNotEmpty()}
-                                    ?:remaining.firstOrNull{it.pedalChannel==null}?:remaining.first()
-                                trackId=if(surviving.inlinePedal==null)surviving.id else initialTrack(model,remaining).id
-                                channel=channel.takeIf{it in surviving.channelNumbers}?:surviving.channelNumbers.firstOrNull()?:0
+                                val surviving=remaining.firstOrNull{it.id==target.row&&it.inlinePedal==null}
+                                    ?:remaining.firstOrNull{it.pedalChannel==null}?:remaining.firstOrNull{it.inlinePedal==null}
+                                val next=surviving?.let{r->model.tracks.firstOrNull{it.id==r.id}}
+                                    ?:model.tracks.firstOrNull{it.isChannelSetup}?:initialTrack(model,remaining)
+                                trackId=next.id
+                                channel=channel.takeIf{it in next.channelNumbers}?:next.channelNumbers.firstOrNull()?:0
                                 songView=true;automationView=false;mixedPedalView=false;selectedClipId=null;selectedArrangementClip=null
                                 selection=emptySet();selectionFrame=null;ccSelected=null;clipTarget=null;contextTarget=null
                                 cancelPaste();clipboard=MidiClipboard.empty();clipClipboard=null;clipboardOwnerId=null;clipboardSourceIds=emptySet()
                                 velocityOpen=false;drawerExpanded=false
-                                message=if(ch==null)"Track deleted. Undo is in Project." else "Channel ${ch+1} deleted. Undo is in Project."
+                                message=if(ch==null)"Track deleted." else "Channel ${ch+1} deleted."
                             }}){
                                 require(editor.project===target.snapshot){"Project changed. Choose what to delete again."}
                                 if(ch==null)editor.deleteTrack(target.row) else editor.deleteChannel(ch)
@@ -1701,7 +1719,7 @@ fun EditorScreen(
         EditorDialog.RECORD_TARGET -> {
             val targets=remember(model,dialogTick){
                 val index=model.playbackView().controlIndex
-                noteRows.asSequence().flatMap{it.channelNumbers.asSequence()}.distinct().sorted().map{ch->
+                visibleChannels.map{ch->
                         val state=index.stateAt(ch,dialogTick)
                         RecordingTarget(ch,presetName(ch,state.program,index.soundingBankAt(ch,dialogTick)))
                     }.toList()
@@ -1736,19 +1754,12 @@ internal fun Control(text:String,description:String=text,active:Boolean=false,en
 @Composable
 private fun TransportAction(icon:TransportIcon,description:String,active:Boolean=false,enabled:Boolean=true,status:String?=null,onClick:()->Unit){
     val tint=if(enabled)Color.White else TextMuted.copy(alpha=.42f)
-    // A word, rather than a second anonymous left chevron near the drawer.
-    // Natural width lets a scaled font grow; all transport actions retain a 48dp target.
-    val breadth=if(icon==TransportIcon.BACK)Modifier.widthIn(min=48.dp)else Modifier.width(48.dp)
-    Box(breadth.height(48.dp)
+    Box(Modifier.size(48.dp)
         .semantics{contentDescription=description;if(status!=null)stateDescription=status else if(active)stateDescription="Active"}
         .dawFocusOutline().clickable(enabled=enabled,role=Role.Button,onClick=onClick),contentAlignment=Alignment.Center){
-        if(icon==TransportIcon.BACK){
-            Text("Back",Modifier.padding(horizontal=6.dp),color=tint,fontSize=13.sp,fontWeight=FontWeight.SemiBold,maxLines=1)
-            return@Box
-        }
-        if(active)Box(Modifier.size(30.dp).background(Color(0xFF28282A),RoundedCornerShape(6.dp)))
         val glyph=when(icon){
-            TransportIcon.BACK->DawGlyph.CHEVRON_LEFT
+            TransportIcon.UNDO->DawGlyph.UNDO
+            TransportIcon.REDO->DawGlyph.REDO
             TransportIcon.PLAY->DawGlyph.PLAY
             TransportIcon.PAUSE->DawGlyph.PAUSE
             TransportIcon.STOP->DawGlyph.STOP

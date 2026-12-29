@@ -59,7 +59,7 @@ class ResponsiveDisplaySmoke {
                 rule.runOnIdle{!model.busy&&model.current!=null}&&actualWindowReady() &&
                     rule.onAllNodes(hasContentDescription("Play project") and isEnabled()).fetchSemanticsNodes().size==1
             }
-            n("Back to projects").assertIsDisplayed().assertHasClickAction().assertIsEnabled()
+            n("Back to projects").assertDoesNotExist()
             for(action in listOf("Play project","Live record MIDI","Editing tools","Project menu")){
                 n(action).assertIsDisplayed().assertHasClickAction().assertIsEnabled()
             }
@@ -150,8 +150,8 @@ class ResponsiveDisplaySmoke {
             n("Close settings drawer").performClick()
             n("Swipe up to show velocity lane").performClick();await("Velocity lane.")
             assertTrue("Velocity editor overlaps piano roll",disjoint(bounds("Piano roll."),bounds("Velocity lane.")))
-            n("Back to arrangement").assertIsDisplayed().assertIsEnabled().performClick();workspace()
-            n("Back to projects").assertIsDisplayed().assertIsEnabled().performClick();waitHome()
+            rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() };workspace()
+            rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() };waitHome()
             rule.onNodeWithText(name).assertIsDisplayed().assertIsEnabled().performClick()
             workspace();measure("reopened")
             val after=rule.runOnIdle{checkNotNull(model.editorSnapshot())}
