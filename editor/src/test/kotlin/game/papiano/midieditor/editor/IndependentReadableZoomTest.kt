@@ -21,10 +21,16 @@ class IndependentReadableZoomTest {
                     val target=v.transform(.33,.42,.33,.42,factor,factor,ppq,9000000)
                     assertEquals(v.left+v.span*.33,target.left+target.span*.33,.0000001)
                     assertEquals(v.top-v.pitches*.42,target.top-target.pitches*.42,.0000001)
-                    assertTrue("Too many pitch rows for ${height}dp: ${target.pitches}", height/target.pitches>=11.0-.00001)
+                    assertTrue("Zoom beyond the overview",target.pitches in window.minPitches..64.0)
                     assertTrue("Sub-beat unreadable at ${width}dp: ${target.span}",width/(target.span/ppq)>=12.0-.00001)
                     assertTrue("More than 64 active keys",target.highKey-target.lowKey+1<=64)
                     v=target
+                }
+                if(factor<1.0) {
+                    assertEquals("64 pitches must fit any panel height",64.0,v.pitches,0.0)
+                    assertEquals(64,v.highKey-v.lowKey+1)
+                    assertEquals("Pan to lowest MIDI key",0,v.copy(top=-300.0).clamped(ppq,9000000).lowKey)
+                    assertEquals("Pan to highest MIDI key",127,v.copy(top=300.0).clamped(ppq,9000000).highKey)
                 }
             }
             val onlyTime=start.transform(.5,.5,.5,.5,1.7,1.0,ppq,9000000)

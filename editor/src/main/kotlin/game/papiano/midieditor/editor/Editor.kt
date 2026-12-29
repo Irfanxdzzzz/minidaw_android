@@ -171,7 +171,7 @@ fun EditorScreen(
     var selectedArrangementClip by remember{mutableStateOf<Pair<Long,Long>?>(null)}
     var removeTarget by remember{mutableStateOf<RemoveTarget?>(null,referentialEqualityPolicy())}
     var selectedClipId by remember{mutableStateOf<Long?>(null)}
-    val interaction=remember(trackId,songView){RollInteraction()}
+    val interaction=remember(trackId,selectedClipId,songView){RollInteraction()}
     val playheadState=remember{mutableLongStateOf(0L)}
     var playhead by playheadState
     val slowTick=remember{mutableLongStateOf(0L)}
@@ -353,17 +353,6 @@ fun EditorScreen(
         var changed=false
         update(after={ok->done(ok&&changed)}){val old=editor.project;action();changed=editor.project!==old}
     }
-    fun editClip(action:ClipEdit,done:(Boolean)->Unit={}){
-        if(recording||editBusy){done(false);return}
-        contextTarget=null;clipTarget=null
-        changed(done){
-            when(action){
-                is ClipEdit.Split->editor.splitClip(action.trackId,action.clipId,action.tick)
-                is ClipEdit.Resize->editor.resizeClip(action.trackId,action.clipId,action.start,action.end)
-                is ClipEdit.Move->editor.moveClip(action.trackId,action.clipId,action.start)
-            }
-        }
-    }
     fun clockTick(atNs:Long=System.nanoTime()):Long = if(recording){
         recordClock?.tickAt(atNs)?:recordOriginTick
     }else playhead
@@ -540,6 +529,23 @@ fun EditorScreen(
         val channels=channelsByRow[newTrack.id].orEmpty()
         if(channel !in channels&&channels.isNotEmpty())channel=channels.first()
         selection=emptySet();selectionFrame=null;ccSelected=null
+    }
+    fun editClip(action:ClipEdit,done:(Boolean)->Unit={}){
+        if(recording||editBusy){done(false);return}
+        contextTarget=null;clipTarget=null
+        var movedId=-1L
+        changed({ok->
+            if(ok && action is ClipEdit.Move && action.targetTrackId!=action.trackId){
+                selectTrack(action.targetTrackId);selectedArrangementClip=action.targetTrackId to movedId
+            }
+            done(ok)
+        }){
+            when(action){
+                is ClipEdit.Split->editor.splitClip(action.trackId,action.clipId,action.tick)
+                is ClipEdit.Resize->editor.resizeClip(action.trackId,action.clipId,action.start,action.end)
+                is ClipEdit.Move->movedId=editor.moveClipToTrack(action.trackId,action.clipId,action.targetTrackId,action.start)
+            }
+        }
     }
     fun hasChannel(id:Long)=channelsByRow[id].orEmpty().isNotEmpty()
     fun createAt(id:Long,tick:Long,onGridLine:Boolean=false){
@@ -1030,16 +1036,15 @@ fun EditorScreen(
     }
     val rollMeters=if(songView)emptyList() else {
         val projection=remember(modelPublication){arrangementCache.read(model)}
-        val loaded=remember(projection){mutableStateOf(projection.initialMeters(),referentialEqualityPolicy())}
+        val loaded=remember{mutableStateOf(projection.initialMeters(),referentialEqualityPolicy())}
         LaunchedEffect(projection){
-            if(loaded.value.isEmpty())loaded.value=withContext(Dispatchers.Default){projection.prepareMeters()}
+            loaded.value=projection.initialMeters().ifEmpty{withContext(Dispatchers.Default){projection.prepareMeters()}}
         }
         loaded.value
     }
     val rollIndex=if(!songView&&!automationView)activeClip()?.let{model.rollNoteIndex(track.id,it.id)}?:noteIndex else noteIndex
     val otherTrackPlayback by produceState<MidiNoteIndex?>(null,modelPublication,ghost,songView,automationView){
-        value=null
-        if(ghost&&!songView&&!automationView){val snapshot=model;value=withContext(Dispatchers.Default){snapshot.playbackView().noteIndex}}
+        if(ghost&&!songView&&!automationView){val snapshot=model;value=withContext(Dispatchers.Default){snapshot.playbackView().noteIndex}}else value=null
     }
     BackHandler {if(pastePending!=null)cancelPaste() else if(contextTarget!=null)contextTarget=null else if(drawerExpanded)drawerExpanded=false else backWorkspace()}
     BoxWithConstraints(Modifier.fillMaxSize().background(SurfaceDark)) {
@@ -1076,7 +1081,7 @@ fun EditorScreen(
                     val available=usableWorkspaceDp(maxWidth.value,with(density){safeLeft.toDp().value},with(density){safeRight.toDp().value})
                     val arrWidth=(widthPx-with(density){arrangementRailDp(available,density.fontScale).dp.toPx()}-leading).coerceAtLeast(1f)
                     val noteWidth=(widthPx-with(density){RollGutterWidth.dp.toPx()}-safeLeft).coerceAtLeast(1f)
-                    val arrWindow=ZoomWindow(with(density){arrWidth.toDp().value},maxHeight.value)
+                    val arrWindow=ZoomWindow(with(density){arrWidth.toDp().value},maxHeight.value,model.geometryEndTicks)
                     val rollWindow=ZoomWindow(with(density){noteWidth.toDp().value},
                         (maxHeight.value-with(density){rollRulerPx(this,WindowInsets.displayCutout.getTop(this).toFloat()).toDp().value}).coerceAtLeast(1f))
                     SideEffect{
@@ -1158,8 +1163,8 @@ fun EditorScreen(
                         val pedalChannel=channel
                         val mixedProjected=mixedHasTake
                         val laneIndex=if(mixedProjected){
-                            val prepared=remember(modelPublication){mutableStateOf<MidiControlIndex?>(null)}
-                            LaunchedEffect(modelPublication){prepared.value=withContext(Dispatchers.Default){snapshot.playbackView().controlIndex}}
+                            val prepared=remember(track.id,selectedClipId,channel){mutableStateOf<MidiControlIndex?>(null)}
+                            LaunchedEffect(modelPublication,prepared){prepared.value=withContext(Dispatchers.Default){snapshot.playbackView().controlIndex}}
                             prepared.value
                         }else controlIndex
                         if(laneIndex==null)Text("Loading pedal preview…",color=TextMuted,modifier=Modifier.align(Alignment.Center))
@@ -1251,7 +1256,7 @@ fun EditorScreen(
                         }
                         ContextStrip(target.x,target.y,items,songView,Modifier.fillMaxSize(),
                             if(songView)arrangementRailDp(available,density.fontScale)+with(density){leading.toDp().value}
-                            else RollGutterWidth+with(density){safeLeft.toDp().value})
+                            else RollGutterWidth+with(density){safeLeft.toDp().value},besideTap=songView && target.clip==null)
                     }
                     pastePending?.let{p->
                         val check=pasteCheck?.takeIf{it.request===p}
@@ -1274,9 +1279,9 @@ fun EditorScreen(
                 if(!songView&&!automationView&&velocityOpen){
                     Box(Modifier.fillMaxWidth().height(heights.velocity.dp)){
                         VelocityCanvas(Modifier.fillMaxSize(),rollIndex,track.id,selection,color,rollViewport,
-                            model.ppq,{interaction.scrub.value?:playheadState.longValue-(activeClip()?.offset?:0L)},interaction,!recording&&!editBusy&&!transportPending,onEdit={ids,v,done->if(!recording){val bounds=clipBounds();changed(done){
-                                checkClipNotes(editor.project,ids,bounds)
-                                editor.editNotes(ids.mapNotNull(editor.project.noteIndex::byId)){it.copy(velocity=v)}
+                            model.ppq,{interaction.scrub.value?:playheadState.longValue-(activeClip()?.offset?:0L)},interaction,!recording&&!editBusy&&!transportPending,onEdit={values,done->if(!recording){val bounds=clipBounds();changed(done){
+                                checkClipNotes(editor.project,values.keys,bounds)
+                                editor.editNotes(values.keys.mapNotNull(editor.project.noteIndex::byId)){it.copy(velocity=values.getValue(it.onEventId))}
                             }}else done(false)},onSelect={selection=it;selectionFrame=null},timelineOffset=activeClip()?.offset?:0L,timeBounds=clipBounds(),isOwnedCopy={ownedCopy(model,it)})
                         HorizontalDivider(Modifier.align(Alignment.TopCenter),color=Line)
                     }
@@ -1334,15 +1339,15 @@ fun EditorScreen(
                 Text(model.name, (if(compactTransport)Modifier.widthIn(max=84.dp) else Modifier.weight(1f))
                     .padding(horizontal=8.dp),color=DawChrome.Ink,fontSize=12.sp,fontWeight=FontWeight.Medium,
                     maxLines=1,overflow=TextOverflow.Ellipsis)
-                val historyEnabled=!recording&&!editBusy&&!transportPending&&!takeCommitPending
-                TransportAction(TransportIcon.UNDO,"Undo",enabled=historyEnabled&&canUndo,onClick={update{editor.undo()}})
-                TransportAction(TransportIcon.REDO,"Redo",enabled=historyEnabled&&canRedo,onClick={update{editor.redo()}})
+                val historyEnabled=!recording&&!transportPending&&!takeCommitPending
+                TransportAction(TransportIcon.UNDO,"Undo",enabled=historyEnabled&&canUndo,briefLock=editBusy,onClick={update{editor.undo()}})
+                TransportAction(TransportIcon.REDO,"Redo",enabled=historyEnabled&&canRedo,briefLock=editBusy,onClick={update{editor.redo()}})
                 TransportAction(if(playing&&!recording)TransportIcon.PAUSE else TransportIcon.PLAY,
-                    if(playing&&!recording)"Pause playback" else "Play project",active=playing&&!recording,enabled=!recording&&!transportPending&&!editBusy,
+                    if(playing&&!recording)"Pause playback" else "Play project",active=playing&&!recording,enabled=!recording&&!transportPending,briefLock=editBusy,
                     status=transportError,
                     onClick={if(playing)stop()else startPlay()})
                 TransportAction(TransportIcon.STOP,"Stop and rewind",onClick={stop(true)})
-                TransportAction(TransportIcon.RECORD,if(recording)"Stop live recording" else "Live record MIDI",active=recording,enabled=!transportPending&&!editBusy&&(recording||hasRecordTarget),onClick={if(recording)stop()else if(takeFailure)dialog=EditorDialog.TAKE_RECOVERY else startRecord()})
+                TransportAction(TransportIcon.RECORD,if(recording)"Stop live recording" else "Live record MIDI",active=recording,enabled=!transportPending&&(recording||hasRecordTarget),briefLock=editBusy,onClick={if(recording)stop()else if(takeFailure)dialog=EditorDialog.TAKE_RECOVERY else startRecord()})
                 TempoChip(model,slowTick,enabled=!recording,onClick={dialog=EditorDialog.TEMPO})
                 TransportAction(TransportIcon.TOOLS,"Editing tools",enabled=!transportPending&&!takeCommitPending,active=selectTool||(!songView&&(velocityOpen||recording)),onClick={contextTarget=null;dialog=EditorDialog.TOOLS_MENU})
                 TransportAction(TransportIcon.MORE,"Project menu",enabled=!transportPending&&!takeCommitPending,onClick={contextTarget=null;dialog=EditorDialog.PROJECT_MENU})
@@ -1589,12 +1594,14 @@ fun EditorScreen(
             val target=clipTarget;val clip=target?.clip
             if(clip!=null){
                 val mode=when(dialog){EditorDialog.CLIP_SPLIT->0;EditorDialog.CLIP_RESIZE->1;else->2}
+                val destinations=if(mode==2 && model.pedalLaneForTrack(clip.trackId)==null)noteRows else emptyList()
+                val names=destinations.mapIndexed{i,r->r.name.ifBlank{"Track "+(i+1)}+" · CH "+r.channelNumbers.joinToString(", "){(it+1).toString()}}
                 ClipEditDialog(when(mode){0->"Split clip";1->"Resize clip";else->"Move clip"},
-                    clip.startTick,clip.endTick,requireNotNull(target).tick,mode,{dialog=null;clipTarget=null}){a,b->
+                    clip.startTick,clip.endTick,requireNotNull(target).tick,mode,names,destinations.indexOfFirst{it.id==clip.trackId},{dialog=null;clipTarget=null}){a,b,row->
                     val action=when(mode){
                         0->ClipEdit.Split(clip.trackId,clip.id,a)
                         1->ClipEdit.Resize(clip.trackId,clip.id,a,b)
-                        else->ClipEdit.Move(clip.trackId,clip.id,a)
+                        else->ClipEdit.Move(clip.trackId,clip.id,a,destinations.getOrNull(row)?.id?:clip.trackId)
                     }
                     dialog=null;editClip(action)
                 }
@@ -1771,11 +1778,11 @@ internal fun Control(text:String,description:String=text,active:Boolean=false,en
 
 
 @Composable
-private fun TransportAction(icon:TransportIcon,description:String,active:Boolean=false,enabled:Boolean=true,status:String?=null,onClick:()->Unit){
+private fun TransportAction(icon:TransportIcon,description:String,active:Boolean=false,enabled:Boolean=true,briefLock:Boolean=false,status:String?=null,onClick:()->Unit){
     val tint=if(enabled)Color.White else TextMuted.copy(alpha=.42f)
     Box(Modifier.size(48.dp)
         .semantics{contentDescription=description;if(status!=null)stateDescription=status else if(active)stateDescription="Active"}
-        .dawFocusOutline().clickable(enabled=enabled,role=Role.Button,onClick=onClick),contentAlignment=Alignment.Center){
+        .dawFocusOutline().clickable(enabled=enabled&&!briefLock,role=Role.Button,onClick=onClick),contentAlignment=Alignment.Center){
         val glyph=when(icon){
             TransportIcon.UNDO->DawGlyph.UNDO
             TransportIcon.REDO->DawGlyph.REDO
@@ -1841,7 +1848,7 @@ private fun ActionMenu(title:String,items:List<MenuAction>,onDismiss:()->Unit){
 }
 
 @Composable
-private fun ContextStrip(x:Float,y:Float,items:List<MenuAction>,arrangement:Boolean,modifier:Modifier,railWidth:Float){
+private fun ContextStrip(x:Float,y:Float,items:List<MenuAction>,arrangement:Boolean,modifier:Modifier,railWidth:Float,besideTap:Boolean=false){
     if(items.isEmpty())return
     val safe=WindowInsets.displayCutout.union(WindowInsets.safeGestures)
     val density=LocalDensity.current
@@ -1858,10 +1865,11 @@ private fun ContextStrip(x:Float,y:Float,items:List<MenuAction>,arrangement:Bool
         val right=(if(railOnRight)max(safeRight,railWidth)else safeRight)+6f
         val width=minOf(requested,(maxWidth.value-minX-right).coerceAtLeast(1f).dp)
         val maxX=(maxWidth.value-width.value-right).coerceAtLeast(minX)
-        val anchor=(maxWidth.value*x-width.value/2f).coerceIn(minX,maxX)
+        val side=if(besideTap)besideCellMenu(maxWidth.value*x,maxHeight.value*y,minX,maxX,maxHeight.value,safeTop,safeBottom)else null
+        val anchor=side?.first?:(maxWidth.value*x-width.value/2f).coerceIn(minX,maxX)
         val yDp=maxHeight.value*y
         val keepClear=if(arrangement)arrangementRowDp(maxHeight.value-safeTop,density.fontScale)else 6f
-        val vertical=workspaceMenuTop(maxHeight.value,yDp,keepClear,safeTop,safeBottom)
+        val vertical=side?.second?:workspaceMenuTop(maxHeight.value,yDp,keepClear,safeTop,safeBottom)
         Row(Modifier.absoluteOffset(anchor.dp,vertical.dp).widthIn(max=width)
             .clip(DawChrome.ActionShape).background(DawChrome.Panel).border(1.dp,DawChrome.Border,DawChrome.ActionShape)
             .horizontalScroll(rememberScrollState()).padding(horizontal=3.dp),verticalAlignment=Alignment.CenterVertically){

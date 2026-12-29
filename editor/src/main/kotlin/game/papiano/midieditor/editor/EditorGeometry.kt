@@ -104,13 +104,17 @@ internal val gmInstruments = listOf(
     "Guitar Fret Noise","Breath Noise","Seashore","Bird Tweet","Telephone Ring","Helicopter","Applause","Gunshot"
 )
 
-/** View density is measured in dp, never physical display pixels. At the outer
- * limit a beat still occupies 12 dp and a pitch 11 dp (up to 64 pitches).
+/** View density is measured in dp. The roll spans at most 64 pitches. A song
+ * overview may fit the complete arrangement, beyond the ordinary 12 dp per beat.
  * Keep navigation extent separate: long projects remain freely pannable. */
-internal data class ZoomWindow(val widthDp:Float,val heightDp:Float){
-    fun maxSpan(ppq:Int)=ppq.coerceAtLeast(1)*((widthDp/12f).toDouble().coerceIn(4.0,256.0))
+internal data class ZoomWindow(val widthDp:Float,val heightDp:Float,val songEnd:Long?=null){
+    fun maxSpan(ppq:Int):Double {
+        val beat=ppq.coerceAtLeast(1).toDouble()
+        val ordinary=beat*(widthDp/12f).toDouble().coerceIn(4.0,256.0)
+        return songEnd?.let{maxOf(ordinary,beat*128.0,it.toDouble()+beat*4.0)}?:ordinary
+    }
     fun minSpan(ppq:Int)=ppq.coerceAtLeast(1)*((widthDp/260f).toDouble().coerceIn(.5,8.0))
-    val maxPitches get()=(heightDp/11f).toDouble().coerceIn(1.0,64.0)
+    val maxPitches get()=64.0
     val minPitches get()=minOf(maxPitches,(heightDp/64f).toDouble().coerceIn(1.0,16.0))
     fun horizontalSpan(request:Double,ppq:Int)=request.coerceIn(minSpan(ppq).coerceAtLeast(1.0),maxSpan(ppq))
 }

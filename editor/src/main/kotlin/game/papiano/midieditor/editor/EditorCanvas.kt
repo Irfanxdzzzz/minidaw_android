@@ -106,7 +106,7 @@ internal fun hitResizeBracket(rect:Rect,p:Offset,radius:Float):NoteTransform?{
     if(abs(p.y-center)>max(rect.height/2,radius*.42f))return null
     return horizontalResizePart(rect.left,rect.right,p.x,radius)
 }
-private class VelocityDraft(val ids:Set<Long>,val notes:List<MidiNote>,val value:Int)
+private class VelocityDraft(val stroke:VelocityStroke){var revision by mutableIntStateOf(0)}
 /** Roll + automation lanes observe the same playhead and note manipulation until commit. */
 internal class OptimisticInsert(val note:NewMidiNote){
     var committed by mutableStateOf<MidiNoteIndex?>(null,referentialEqualityPolicy())
@@ -174,7 +174,7 @@ private fun rememberNotePreview(index:MidiNoteIndex,trackId:Long?,viewport:State
         store.samples[slot]?.takeIf{it.trackId==trackId},
         referentialEqualityPolicy())}
     val currentIndex by rememberUpdatedState(index)
-    LaunchedEffect(index,trackId,viewport,pitches,enabled){
+    LaunchedEffect(index,trackId,viewport,pitches,store,slot,enabled){
         if(!enabled){sample.value=null;return@LaunchedEffect}
         snapshotFlow{viewport.value to budget.intValue}.conflate().collectLatest{
             val ready=prepareLatestPreview(
@@ -681,11 +681,8 @@ internal fun PianoRollCanvas(
                     val top=y-if(key<127&&isBlack(key+1))row*.5f else 0f
                     val bottom=y+row+if(key>0&&isBlack(key-1))row*.5f else 0f
                     val active=down(key)
-                    val bevel=(gutter-keyLeft)*.10f
                     drawRect(if(active)color else Color(0xFFE7E9EC),Offset(0f,top+rule),
                         Size(gutter,(bottom-top-rule).coerceAtLeast(0f)))
-                    drawRect(if(active)color.copy(alpha=.68f)else Color(0xFFC7CBD0),Offset(gutter-bevel,top+rule),
-                        Size(bevel,(bottom-top-rule).coerceAtLeast(0f)))
                     if(key%12==0){
                         val pad=1.dp.toPx()
                         val label=midiKeyName(key)
@@ -777,7 +774,7 @@ internal fun PianoRollCanvas(
                     native.drawRect(r.left,r.top,r.right,r.bottom,bodyPaint)
                     if(chosen&&!other)native.drawRect(r.left,r.top,r.right,r.bottom,selectedOutlinePaint)
                 }
-                if(ghost&&otherTrackPlayback!=null)ghostSample.value?.takeIf{it.index===otherTrackPlayback}?.list.orEmpty().forEach{if(it.trackId!=trackId)render(it,true)}
+                if(ghost&&otherTrackPlayback!=null)ghostSample.value?.list.orEmpty().forEach{if(it.trackId!=trackId)render(it,true)}
                 notes.forEach{if(masked?.contains(it.onEventId)!=true)render(it,false)}
                 if(timeBounds!=null){
                     val l=g.x(timeBounds.first).coerceIn(gutter,size.width);val r=g.x(timeBounds.last).coerceIn(gutter,size.width)
@@ -855,7 +852,7 @@ internal fun PianoRollCanvas(
 @Composable
 internal fun VelocityCanvas(
     modifier:Modifier,index:MidiNoteIndex,trackId:Long,selected:Set<Long>,color:Color,
-    viewport:State<RollViewport>,ppq:Int,playheadProvider:()->Long,interaction:RollInteraction,editable:Boolean,onEdit:(Set<Long>,Int,(Boolean)->Unit)->Unit,onSelect:(Set<Long>)->Unit,timelineOffset:Long=0L,timeBounds:LongRange?=null,isOwnedCopy:(MidiNote)->Boolean={false}
+    viewport:State<RollViewport>,ppq:Int,playheadProvider:()->Long,interaction:RollInteraction,editable:Boolean,onEdit:(Map<Long,Int>,(Boolean)->Unit)->Unit,onSelect:(Set<Long>)->Unit,timelineOffset:Long=0L,timeBounds:LongRange?=null,isOwnedCopy:(MidiNote)->Boolean={false}
 ){
     val den=LocalDensity.current
     val safeLeft=WindowInsets.displayCutout.union(WindowInsets.safeGestures).getLeft(den,LocalLayoutDirection.current).toFloat()
@@ -867,18 +864,18 @@ internal fun VelocityCanvas(
     val ownerPredicate by rememberUpdatedState(isOwnedCopy)
     val edit by rememberUpdatedState(onEdit);val select by rememberUpdatedState(onSelect);val cursor by rememberUpdatedState(playheadProvider)
     val writable by rememberUpdatedState(editable)
-    val draft=remember(trackId){mutableStateOf<VelocityDraft?>(null)}
-    val pending=remember(trackId){mutableStateOf<VelocityDraft?>(null)}
+    val draft=remember(trackId,interaction){mutableStateOf<VelocityDraft?>(null)}
+    val pending=remember(trackId,interaction){mutableStateOf<VelocityDraft?>(null)}
     val hidden=remember(trackId,interaction){derivedStateOf(referentialEqualityPolicy()){
-        (draft.value?:pending.value)?.ids?:(interaction.moving.value?:interaction.submitted.value)?.group?.ids
+        (interaction.moving.value?:interaction.submitted.value)?.group?.ids
     }}
-    var prev by remember(trackId){mutableStateOf(index,referentialEqualityPolicy())}
-    LaunchedEffect(index,trackId){
+    var prev by remember(trackId,interaction){mutableStateOf(index,referentialEqualityPolicy())}
+    LaunchedEffect(index,trackId,interaction){
         if(prev!==index){val old=pending.value;snapshotFlow{noteSample.value?.index===index}.first{it}
             if(old===pending.value)pending.value=null;prev=index}
     }
-    Box(modifier.background(SurfaceDark).onSizeChanged{budget.intValue=(it.width/2).coerceIn(160,1000)}.semantics{contentDescription="Velocity lane. Drag a note bar up or down; exact values in Edit notes."}
-        .pointerInput(index,trackId,gutter,timeBounds){
+    Box(modifier.background(SurfaceDark).onSizeChanged{budget.intValue=(it.width/2).coerceIn(160,1000)}.semantics{contentDescription="Velocity lane. Drag a bar vertically or draw across bars. Exact values in Edit notes."}
+        .pointerInput(index,trackId,interaction,gutter,timeBounds){
             awaitEachGesture {
                 val down=awaitFirstDown(requireUnconsumed=false)
                 if(!writable||down.position.x<gutter)return@awaitEachGesture
@@ -887,26 +884,53 @@ internal fun VelocityCanvas(
                 val a=g.sourceTickAt(down.position.x-radius,timelineOffset);val b=g.sourceTickAt(down.position.x+radius,timelineOffset).coerceAtLeast(a+1)
                 val tick=g.sourceTickAt(down.position.x,timelineOffset)
                 val selectedOne=if(selection.size==1)selection.firstOrNull()?.let(index::byId)else null
-                val n=selectedOne?.takeIf{it.trackId==trackId && abs(g.x(it.startTick)-down.position.x)<=radius}
-                    ?:index.nearestOnset(trackId,tick,max(tick-a,b-tick))?:return@awaitEachGesture
-                if(timeBounds!=null&&!ownerPredicate(n)&&(n.startTick<timeBounds.first||n.endTick>timeBounds.last))return@awaitEachGesture
-                val ids=if(n.onEventId in selection)selection else setOf(n.onEventId)
-                val affected=if(ids.size==1)listOf(n)else noteSample.value?.list.orEmpty().filter{it.onEventId in ids}
+                fun editableNote(n:MidiNote)=n.trackId==trackId &&
+                    (timeBounds==null||ownerPredicate(n)||(n.startTick>=timeBounds.first&&n.endTick<=timeBounds.last))
+                val hit=(selectedOne?.takeIf{editableNote(it)&&abs(g.x(it.startTick)-down.position.x)<=radius}
+                    ?:index.nearestOnset(trackId,tick,max(tick-a,b-tick))?.takeIf(::editableNote))
+                val selectedScope=selection.takeIf{hit!=null&&hit.onEventId in it}
+                val ids=selectedScope?.filterTo(linkedSetOf()){id->index.byId(id)?.let(::editableNote)==true}
+                    ?:hit?.let{setOf(it.onEventId)}?:emptySet()
                 fun value(y:Float)=((1f-y/size.height.coerceAtLeast(1))*127).roundToInt().coerceIn(1,127)
-                var last=down;var v=value(last.position.y);draft.value=VelocityDraft(ids,affected,v)
+                fun time(x:Float)=g.rawTickAt(x.coerceIn(gutter,size.width.toFloat().coerceAtLeast(gutter)))
+                val stroke=VelocityStroke(index.notesForTrack(trackId)){n->
+                    editableNote(n)&&(selectedScope==null||selectedScope.size==1||n.onEventId in selectedScope)
+                }
+                val live=VelocityDraft(stroke)
+                val initialV=value(down.position.y)
+                var lastX=time(down.position.x);var lastV=initialV;var painting=false
                 var cancelled=false
+                if(hit!=null){ids.forEach{stroke.values[it]=initialV};draft.value=live}
+                down.consume()
                 try{
-                    while(last.pressed){
+                    while(true){
                         val e=awaitPointerEvent()
                         if(e.changes.any{it.id!=down.id&&it.pressed}){cancelled=true;break}
                         val next=e.changes.firstOrNull{it.id==down.id}
-                        if(next==null){cancelled=true;break}
-                        last=next;v=value(last.position.y)
-                        if(draft.value?.value!=v)draft.value=VelocityDraft(ids,affected,v)
-                        last.consume()
+                        if(next==null||next.isConsumed){cancelled=true;break}
+                        val x=time(next.position.x);val v=value(next.position.y)
+                        if(!painting&&abs(next.position.x-down.position.x)>viewConfiguration.touchSlop){
+                            painting=true
+                            stroke.values.clear()
+                            lastX=if(hit==null)time(down.position.x) else hit.startTick.toDouble()
+                            lastV=initialV
+                        }
+                        if(painting){
+                            stroke.segment(lastX,lastV,x,v)
+                            lastX=x;lastV=v
+                        }else if(v!=lastV){ids.forEach{stroke.values[it]=v};lastV=v}
+                        live.revision++;draft.value=live
+                        next.consume()
+                        if(!next.pressed)break
                     }
-                    if(!cancelled){val submitted=draft.value;pending.value=submitted;select(ids)
-                        edit(ids,v){ok->if(!ok&&pending.value===submitted)pending.value=null}}
+                    if(!cancelled&&stroke.values.isNotEmpty()){
+                        val edits=stroke.values.filter{(id,v)->index.byId(id)?.velocity!=v}
+                        if(!painting&&ids.isNotEmpty())select(ids)
+                        if(edits.isNotEmpty()){
+                            pending.value=live
+                            edit(edits){ok->if(!ok&&pending.value===live)pending.value=null}
+                        }
+                    }
                 }finally{draft.value=null}
             }
         }
@@ -926,11 +950,14 @@ internal fun VelocityCanvas(
             }
             clipRect(gutter,0f,size.width,size.height){
                 val hiddenIds=hidden.value
+                val activeStroke=draft.value?:pending.value
+                activeStroke?.revision // Invalidate draw only, once per pointer sample.
                 noteSample.value?.list.orEmpty().forEach{n->
                     if(hiddenIds?.contains(n.onEventId)==true||timeBounds!=null&&!ownerPredicate(n)&&(n.startTick<timeBounds.first||n.startTick>=timeBounds.last))return@forEach
                     val x=g.x(n.startTick);if(x<gutter||x>size.width)return@forEach
-                    val y=size.height*(1f-n.velocity/127f)
-                    drawLine(if(n.onEventId in selected)Color.White else color,Offset(x,y),Offset(x,size.height),with(den){1.6.dp.toPx()})
+                    val painted=activeStroke?.stroke?.values?.get(n.onEventId)
+                    val y=size.height*(1f-(painted?:n.velocity)/127f)
+                    drawLine(if(painted!=null||n.onEventId in selected)Color.White else color,Offset(x,y),Offset(x,size.height),with(den){1.6.dp.toPx()})
                 }
                 if(timeBounds!=null){
                     val l=g.x(timeBounds.first).coerceIn(gutter,size.width);val r=g.x(timeBounds.last).coerceIn(gutter,size.width)
@@ -949,11 +976,7 @@ internal fun VelocityCanvas(
                     val x=g.x(n.startTick);if(x in gutter..size.width)drawLine(color,Offset(x,size.height*(1f-n.velocity/127f)),Offset(x,size.height),1.6.dp.toPx())
                 }
             }
-            val velocityDraft=draft.value?:pending.value
-            if(velocityDraft!=null){
-                val y=size.height*(1f-velocityDraft.value/127f)
-                velocityDraft.notes.forEach{n->val nx=g.x(n.startTick);if(nx in gutter..size.width)drawLine(Color.White,Offset(nx,y),Offset(nx,size.height),3f)}
-            }else (interaction.moving.value?:interaction.submitted.value)?.let{d->
+            (interaction.moving.value?:interaction.submitted.value)?.let{d->
                 d.group.preview.forEach{n->val nx=g.x(d.start(n))
                     if(nx in gutter..size.width){val y=size.height*(1f-n.velocity/127f);drawLine(Color.White,Offset(nx,y),Offset(nx,size.height),3f)}}
             }

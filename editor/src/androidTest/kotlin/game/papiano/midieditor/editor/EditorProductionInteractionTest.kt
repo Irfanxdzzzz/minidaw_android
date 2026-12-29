@@ -2188,6 +2188,49 @@ class EditorProductionInteractionTest {
         assertArrayEquals(bytes,MidiCodec.write(changed.get()));assertSame(original,changed.get())
     }
 
+    @Test fun velocityFreehandEditsCrossedOnsetsOnReleaseAndUndoIsAtomic(){
+        val seed=MidiEditor(MidiProject.blank("Velocity stroke"))
+        val track=seed.project.tracks.first().id
+        seed.createClip(track,0L,7680L)
+        val fixture=listOf(960L to 60,1440L to 62,1440L to 65,1920L to 67,2400L to 69,3000L to 70)
+        fixture.forEach{(t,k)->seed.insertNote(track,0,k,t,t+120L,88)}
+        val unrelated=seed.addChannelTrack("Other channel",1)
+        seed.insertNote(unrelated,1,62,1440L,1560L,75)
+        val before=seed.project.notes()
+        enter(initialFixture=seed.project)
+        pianoRowPoint(1075L).let{at->desc("MIDI arrangement.").performTouchInput{doubleClick(at)}}
+        awaitDesc("Piano roll.")
+        desc("Swipe up to show velocity lane").performClick()
+        val lane=desc("Velocity lane.").assertIsDisplayed()
+        val view=visible(roll)
+        val bounds=lane.fetchSemanticsNode().boundsInRoot
+        fun point(tick:Long,y:Float)=Offset(view.gutter+((tick-view.left)/view.span*(bounds.width-view.gutter)).toFloat(),bounds.height*y)
+        // Few input samples on purpose: the curve crosses an intermediate chord.
+        val a=point(950L,.8f);val b=point(1920L,.2f);val c=point(2410L,.7f)
+        assertTrue("Stroke fits the real canvas",a.x>=view.gutter && c.x<bounds.width)
+        lane.performTouchInput{down(a);advanceEventTime(600);moveTo(b);moveTo(c)}
+        try{assertEquals("Preview is non-destructive",before,changed.get().notes())}
+        finally{lane.performTouchInput{up()}}
+        rule.waitUntil(10_000){changed.get().notes()!=before}
+        val after=changed.get().notes().associateBy{it.onEventId}
+        val expected=mapOf(960L to 25,1440L to 64,1920L to 102,2400L to 39,3000L to 88)
+        assertEquals(before.size,after.size)
+        before.forEach{n->
+            val edited=after.getValue(n.onEventId)
+            if(n.trackId!=track){assertEquals("A matching onset in another channel/track must not be painted",n,edited);return@forEach}
+            assertEquals("Only the velocity may change",n,edited.copy(velocity=n.velocity))
+            assertEquals("Stroke interpolation at ${n.startTick}",expected.getValue(n.startTick).toDouble(),edited.velocity.toDouble(),3.0)
+        }
+        desc("Undo").assertIsEnabled().performClick()
+        rule.waitUntil(10_000){changed.get().notes()==before}
+        assertArrayEquals("One undo restores the complete original MIDI",MidiCodec.write(seed.project),MidiCodec.write(changed.get()))
+        // A second finger takes over the gesture: discard all intermediate values.
+        val saved=changed.get()
+        lane.performTouchInput{down(a);moveTo(b);down(1,c);moveTo(1,c+Offset(0f,-2f));up(1);up(0)}
+        rule.waitForIdle()
+        assertSame("Cancelled stroke must not publish a MIDI revision",saved,changed.get())
+    }
+
     @Test fun pianoRailHasShortBlackKeysWithoutBoxedOctaveBadgesAndTransportUsesSystemBack(){
         enter(fontScale=1.5f)
         val pane=roll.fetchSemanticsNode().boundsInRoot
@@ -2211,6 +2254,21 @@ class EditorProductionInteractionTest {
             a.red>.68f && a.green>.68f && b.red>.65f
         }
         assertTrue("White key faces leave a dead black strip at left: $whiteRows rows",whiteRows>=6)
+        // The reference defect is a second shade under C2, not a too-short black key.
+        // Sample real rendered scanlines. Ignore labels, dividers and strokes rather
+        // than hardcoding the current octave or assuming an mdpi physical device.
+        val endFace=(v.gutter-1.5f*pxPerDp).roundToInt().coerceIn(0,pm.width-1)
+        val keyLeft=v.gutter-RollGutterWidth*pxPerDp
+        val insideBlack=(keyLeft+RollGutterWidth*pxPerDp*.59f).roundToInt().coerceIn(0,pm.width-1)
+        val beyondBlack=(keyLeft+RollGutterWidth*pxPerDp*.75f).roundToInt().coerceIn(0,pm.width-1)
+        val scan=(maxOf(v.ruler+2f,pane.height*.18f).roundToInt() until (pane.height*.70f).roundToInt())
+        val white=scan.filter{y-> val a=pm[xa,y]; a.red>.88f && a.red<.93f && a.blue>.89f }
+        val flat=white.count{y->val a=pm[xa,y];val b=pm[endFace,y]
+            kotlin.math.abs(a.red-b.red)<.02f && kotlin.math.abs(a.blue-b.blue)<.02f}
+        assertTrue("White face ends in a different-colored strip: $flat of ${white.size}",white.size>=6 && flat>=white.size*.85)
+        val black=scan.filter{y->pm[xa,y].red<.30f}
+        val short=black.count{y-> pm[insideBlack,y].red<.40f && pm[beyondBlack,y].red>.65f }
+        assertTrue("Do not lengthen black keys to hide a white-key drawing defect",black.size>=6 && short>=black.size*.85)
         rule.onNodeWithText("Piano ·",substring=true,useUnmergedTree=true).assertDoesNotExist()
         rule.onNodeWithText("Back",useUnmergedTree=true).assertDoesNotExist()
         desc("Back to arrangement").assertDoesNotExist()
@@ -2724,6 +2782,125 @@ class EditorProductionInteractionTest {
         rule.waitUntil(10_000){changed.get().clipsForTrack(other).size==1}
         assertArrayEquals(MidiCodec.write(original),MidiCodec.write(changed.get()))
         assertEquals(original.clipsForTrack(id),changed.get().clipsForTrack(id))
+    }
+
+    @Test fun unrelatedClipInkRemainsPresentWhileArrangementMovesAndCommits() {
+        val seed=MidiEditor(MidiProject.blank("Retain neighbouring clip"))
+        val id=seed.project.tracks.first().id
+        seed.createClip(id,0,1920);seed.insertNote(id,0,60,240,1440,90)
+        seed.createClip(id,3840,5760);seed.insertNote(id,0,61,4000,4400,81)
+        enter(height=mutableIntStateOf(360),initialFixture=seed.project)
+        val t=desc("MIDI arrangement.")
+        val v=visible(t);val b=t.fetchSemanticsNode().boundsInRoot
+        val r=desc("Track 1: Piano").fetchSemanticsNode().boundsInRoot
+        fun x(tick:Long)=((tick-v.left)/v.span*b.width).toFloat()
+        fun visibleLandmark():Boolean {
+            val pixels=t.captureToImage().toPixelMap()
+            // An untouched note away from the moved clip/grip, ruler and playhead.
+            for(y in (r.top-b.top).toInt().coerceAtLeast(0) until (r.bottom-b.top).toInt().coerceAtMost(pixels.height)){
+                for(xx in x(480).toInt().coerceAtLeast(0)..x(1200).toInt().coerceAtMost(pixels.width-1))
+                    if(isNote(pixels[xx,y]))return true
+            }
+            return false
+        }
+        rule.waitUntil(10_000){visibleLandmark()}
+        val body=Offset(x(4800),r.center.y-b.top)
+        t.performTouchInput {down(body);moveBy(Offset(x(960)-x(0),0f));moveBy(Offset(x(960)-x(0),0f))}
+        try {assertTrue("Neighbouring clip disappeared during drag",visibleLandmark())}
+        finally { t.performTouchInput{up()} }
+        assertTrue("Neighbouring clip disappeared in first sampled release frame",visibleLandmark())
+        rule.waitUntil(10_000){changed.get().clipsForTrack(id).any{it.startTick>=5700}}
+        assertTrue(visibleLandmark())
+    }
+
+    @Test fun copiedClipTracksFingerOnReceivingRowWithoutOriginOffset() {
+        val seed=MidiEditor(MidiProject.blank("Copy under finger"))
+        val source=seed.project.tracks.first().id
+        seed.createClip(source,0,1920);seed.insertNote(source,0,67,480,960,80)
+        val receiver=seed.addTrack("Receiver",2,41)
+        val initial=seed.project
+        enter(height=mutableIntStateOf(360),initialFixture=initial)
+        val timeline=desc("MIDI arrangement.")
+        pianoRowPoint(960L).let{point->timeline.performTouchInput{click(point)}}
+        awaitDesc("Copy clip");desc("Copy clip").performTouchInput{click(center)}
+        awaitDesc("Cancel paste")
+        val row=railShow("Track 2: Receiver").fetchSemanticsNode().boundsInRoot
+        val box=timeline.fetchSemanticsNode().boundsInRoot;val v=visible(timeline)
+        fun at(tick:Long)=Offset(((tick-v.left)/v.span*box.width).toFloat(),row.center.y-box.top)
+        // Stay to the right of the floating bottom-center placement controls.
+        val from=at(10560);val to=at(12480)
+        require(from.x in 0f..box.width && to.x in 0f..box.width && to.y in 0f..box.height)
+        timeline.performTouchInput{down(from);moveTo(to);up()}
+        rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
+        // A failed second drop on a channel header must not leave the first valid
+        // destination silently confirmable. Neither gesture has committed MIDI yet.
+        val header=desc("Channel 3 settings").fetchSemanticsNode().boundsInRoot
+        timeline.performTouchInput{click(Offset(to.x,header.center.y-box.top))}
+        rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isNotEnabled()).fetchSemanticsNodes().size==1}
+        assertSame(initial,changed.get())
+        timeline.performTouchInput{click(to)}
+        rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
+        desc("Confirm paste").performTouchInput{click(center)}
+        rule.waitUntil(10000){changed.get().clipsForTrack(receiver).size==1}
+        val after=changed.get()
+        assertEquals(12480L,after.clipsForTrack(receiver).single().startTick)
+        assertEquals(initial.clipsForTrack(source),after.clipsForTrack(source))
+        val notes=MidiCodec.read(MidiCodec.write(after)).notes().sortedBy{it.startTick}
+        assertEquals(listOf(480L,12960L),notes.map{it.startTick})
+        assertEquals(listOf(0,2),notes.map{it.channel})
+    }
+
+    @Test fun heldClipBodyMovesVerticallyToAnotherTrackWithoutCopying() {
+        val seed=MidiEditor(MidiProject.blank("Vertical transfer"))
+        val source=seed.project.tracks.first().id
+        seed.createClip(source,0,3840);seed.insertNote(source,0,60,240,720,89)
+        val receiver=seed.addTrack("Receiver",2,41)
+        val original=seed.project
+        enter(height=mutableIntStateOf(360),initialFixture=original)
+        val t=desc("MIDI arrangement.")
+        // If the physical phone only shows three complete rows, expose the
+        // lower track. The source and receiving rows must both stay visible.
+        railShow("Track 2: Receiver")
+        val b=t.fetchSemanticsNode().boundsInRoot
+        val v=visible(t)
+        val x=((1920-v.left)/v.span*b.width).toFloat()
+        fun row(tag:String):Offset {
+            val y=desc(tag).assertIsDisplayed().fetchSemanticsNode().boundsInRoot.center.y-b.top
+            require(x in 0f..b.width && y in 0f..b.height)
+            return Offset(x,y)
+        }
+        val from=row("Track 1: Piano");val dest=row("Track 2: Receiver")
+        t.performTouchInput {
+            down(from);advanceEventTime(750)
+            moveTo(Offset(from.x,(from.y+dest.y)/2));moveTo(dest);up()
+        }
+        rule.waitUntil(10000){changed.get().clipsForTrack(source).isEmpty()&&changed.get().clipsForTrack(receiver).size==1}
+        val moved=changed.get()
+        assertEquals(0L,moved.clipsForTrack(receiver).single().startTick)
+        val note=MidiCodec.read(MidiCodec.write(moved)).notes().single()
+        assertEquals(2,note.channel);assertEquals(240L,note.startTick);assertEquals(720L,note.endTick)
+        assertEquals(89,note.velocity)
+        desc("Confirm paste").assertDoesNotExist()
+        desc("Undo").assertIsEnabled().performTouchInput{click(center)}
+        rule.waitUntil(10000){changed.get().clipsForTrack(source).size==1&&changed.get().clipsForTrack(receiver).isEmpty()}
+        assertArrayEquals(MidiCodec.write(original),MidiCodec.write(changed.get()))
+    }
+
+    @Test fun newClipActionOpensOnRightOfTappedCellAndDoesNotReflowTimeline() {
+        val seed=MidiEditor(MidiProject.blank("Popup location"));enter(initialFixture=seed.project)
+        val track=desc("Track 1: Piano");val timeline=desc("MIDI arrangement.")
+        val before=timeline.fetchSemanticsNode().boundsInRoot
+        val row=track.fetchSemanticsNode().boundsInRoot
+        val tap=Offset(before.width*.30f,row.center.y-before.top)
+        timeline.performTouchInput{click(tap)}
+        val action=desc("+ New clip");awaitDesc("+ New clip")
+        val box=action.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue("New clip must open on the right of the pointer",box.left>=before.left+tap.x-1f)
+        assertTrue("New clip must occupy the touched row, not the ruler",box.center.y in row.top..row.bottom)
+        assertEquals(before,timeline.fetchSemanticsNode().boundsInRoot)
+        assertTrue(changed.get().clipsForTrack(seed.project.tracks.first().id).isEmpty())
+        action.performTouchInput{click(center)}
+        rule.waitUntil(10000){changed.get().clipsForTrack(seed.project.tracks.first().id).size==1}
     }
 
     @Test fun copiedArrangementClipNeverOffersNotePasteInFreshRoll(){

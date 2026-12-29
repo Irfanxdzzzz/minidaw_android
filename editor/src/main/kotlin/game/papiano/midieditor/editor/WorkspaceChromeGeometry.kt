@@ -49,8 +49,14 @@ internal fun transportNeedsScroll(usable:Float,titleWidth:Float=84f):Boolean =
 internal fun inspectorContentDp(usable:Float,fontScale:Float):Float {
     val available=usable.coerceAtLeast(1f)
     val expanded=available>=840f
-    val preferred=if(fontScale>1.3f)(available*.34f).coerceIn(168f,if(expanded)284f else 224f)
-        else (available*.30f).coerceIn(152f,if(expanded)252f else 208f)
+    val preferred=if(fontScale>1.3f)(available*.24f).coerceIn(160f,if(expanded)220f else 184f)
+        else (available*.20f).coerceIn(144f,if(expanded)192f else 160f)
     val spaceForGrid=if(available>=360f)192f else 132f
     return minOf(preferred,(available-spaceForGrid).coerceAtLeast(48f),available)
 }
+
+/** The new clip action belongs beside the tapped cell, never on top of the ruler.
+ * Clamp each axis independently to remain reachable by touch in small/RTL windows. */
+internal fun besideCellMenu(x:Float,y:Float,minX:Float,maxX:Float,height:Float,safeTop:Float,safeBottom:Float):Pair<Float,Float> =
+    (x+8f).coerceIn(minX,maxX.coerceAtLeast(minX)) to
+        (y-24f).coerceIn(safeTop,(height-safeBottom-48f).coerceAtLeast(safeTop))
