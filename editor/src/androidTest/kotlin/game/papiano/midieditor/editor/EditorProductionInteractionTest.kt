@@ -158,13 +158,25 @@ class EditorProductionInteractionTest {
             // modal, not a Compose node still attached to another window. Its
             // visible label must lie in the calculated physical button bounds.
             val verified=measured?.takeIf { geometry ->
-                native!=null&&native.packageName?.toString()==rule.activity.packageName &&
-                    native.findAccessibilityNodeInfosByText(label).any { child ->
+                // Compose virtual accessibility providers need not implement
+                // findAccessibilityNodeInfosByText. Walk the real native tree
+                // as the CI failure diagnostics do, with a bounded budget.
+                var budget=256
+                fun containsTarget(child:android.view.accessibility.AccessibilityNodeInfo?,depth:Int):Boolean{
+                    if(child==null||depth>24||budget--<=0)return false
+                    if(child.isEnabled&&child.isVisibleToUser&&(child.text?.toString()==label||child.contentDescription?.toString()==label)){
                         val r=android.graphics.Rect();child.getBoundsInScreen(r)
-                        child.isVisibleToUser&&(child.text?.toString()==label||child.contentDescription?.toString()==label)&&
+                        if(!r.isEmpty&&
                             (r.exactCenterX()-geometry.shift.x) in geometry.bounds.left..geometry.bounds.right&&
-                            (r.exactCenterY()-geometry.shift.y) in geometry.bounds.top..geometry.bounds.bottom
+                            (r.exactCenterY()-geometry.shift.y) in geometry.bounds.top..geometry.bounds.bottom)return true
                     }
+                    for(i in 0 until child.childCount){
+                        if(budget<=0)break
+                        if(containsTarget(child.getChild(i),depth+1))return true
+                    }
+                    return false
+                }
+                native!=null&&native.packageName?.toString()==rule.activity.packageName&&containsTarget(native,0)
             }
             val ready=verified!=null&&verified==stable
             stable=verified
