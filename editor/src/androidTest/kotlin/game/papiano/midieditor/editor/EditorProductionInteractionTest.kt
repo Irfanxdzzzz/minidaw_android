@@ -126,12 +126,54 @@ class EditorProductionInteractionTest {
     }
     // Editor fixtures override LocalDensity in the 640dp stage; an Android Dialog
     // is a separate native window and measures in its actual display density.
-    private fun dialogDensity():Float=rule.runOnIdle{
-        val window=checkNotNull(android.view.inspector.WindowInspector.getGlobalWindowViews().singleOrNull{it.hasWindowFocus()}){"No focused dialog window for touch-target measurement"}
-        window.resources.displayMetrics.density.also{
-            check(it.isFinite()&&it>0f)
-            android.util.Log.i("MiniDawFrame","Actual dialog density=$it nativeFontScale=${window.resources.configuration.fontScale}, syntheticStageDensity=$pxPerDp")
+    private data class DialogTargetGeometry(val bounds:androidx.compose.ui.geometry.Rect,val shift:Offset,val density:Float){
+        val screenPoint get()=bounds.center+shift
+    }
+    private fun focusedDialogGeometry(label:String):DialogTargetGeometry{
+        val automation=InstrumentationRegistry.getInstrumentation().uiAutomation
+        var stable:DialogTargetGeometry?=null
+        // Compose can expose laid-out dialog semantics before Android finishes
+        // transferring native WindowManager focus (#68). Do not measure the
+        // outgoing Activity, previous modal or keyboard, or re-tap the action.
+        rule.waitUntil(10_000){
+            val target=rule.onAllNodes(hasText(label) and hasClickAction() and hasAnyAncestor(isDialog()))
+                .fetchSemanticsNodes().singleOrNull()
+            val bounds=target?.boundsInWindow
+            val measured=if(bounds!=null&&bounds.width>0f&&bounds.height>0f)rule.runOnIdle{
+                val decor=rule.activity.window.decorView
+                val focused=android.view.inspector.WindowInspector.getGlobalWindowViews().singleOrNull{
+                    it.hasWindowFocus()&&it.isAttachedToWindow&&it.isShown
+                }
+                if(focused==null||focused===decor||decor.hasWindowFocus())null else {
+                    val screen=IntArray(2);val window=IntArray(2)
+                    focused.getLocationOnScreen(screen);focused.getLocationInWindow(window)
+                    val density=focused.resources.displayMetrics.density
+                    if(density.isFinite()&&density>0f)
+                        DialogTargetGeometry(bounds,Offset((screen[0]-window[0]).toFloat(),(screen[1]-window[1]).toFloat()),density)
+                    else null
+                }
+            }else null
+            val native=if(measured!=null)automation.rootInActiveWindow else null
+            // Ensure that Android's active accessibility window is this actual
+            // modal, not a Compose node still attached to another window. Its
+            // visible label must lie in the calculated physical button bounds.
+            val verified=measured?.takeIf { geometry ->
+                native!=null&&native.packageName?.toString()==rule.activity.packageName &&
+                    native.findAccessibilityNodeInfosByText(label).any { child ->
+                        val r=android.graphics.Rect();child.getBoundsInScreen(r)
+                        child.isVisibleToUser&&(child.text?.toString()==label||child.contentDescription?.toString()==label)&&
+                            (r.exactCenterX()-geometry.shift.x) in geometry.bounds.left..geometry.bounds.right&&
+                            (r.exactCenterY()-geometry.shift.y) in geometry.bounds.top..geometry.bounds.bottom
+                    }
+            }
+            val ready=verified!=null&&verified==stable
+            stable=verified
+            ready
         }
+        val geometry=checkNotNull(stable){"No stable focused dialog for $label"}
+        dialogAction(label).assertIsDisplayed().assertIsEnabled()
+        android.util.Log.i("MiniDawFrame","Focused dialog target $label: native density=${geometry.density}, synthetic stage density=$pxPerDp, physical point=${geometry.screenPoint}")
+        return geometry
     }
     private fun saveEvidence(label:String,image:Bitmap) {
         val resolver = InstrumentationRegistry.getInstrumentation().targetContext.contentResolver
@@ -1151,17 +1193,11 @@ class EditorProductionInteractionTest {
                 rule.runOnIdle{rule.activity.window.decorView.hasWindowFocus()}}
             mark("activate Add sustain pedal once in its channel menu")
             openChannel(1)
-            val add=dialogAction("Add sustain pedal").performScrollTo().assertIsDisplayed().assertIsEnabled()
-            val addBounds=add.fetchSemanticsNode().boundsInWindow
-            assertTrue("Pedal menu target must retain a 48dp hit area", addBounds.height>=48f*dialogDensity()-1f)
-            val addShift=rule.runOnIdle{
-                val root=android.view.inspector.WindowInspector.getGlobalWindowViews().single{it.hasWindowFocus()}
-                val screen=IntArray(2);val window=IntArray(2)
-                root.getLocationOnScreen(screen);root.getLocationInWindow(window)
-                Offset((screen[0]-window[0]).toFloat(),(screen[1]-window[1]).toFloat())
-            }
+            dialogAction("Add sustain pedal").performScrollTo().assertIsDisplayed().assertIsEnabled()
             dialogEvidence("shared-pedal-before-add-touch")
-            val addPoint=addBounds.center+addShift
+            val addGeometry=focusedDialogGeometry("Add sustain pedal")
+            assertTrue("Pedal menu target must retain a 48dp hit area", addGeometry.bounds.height>=48f*addGeometry.density-1f)
+            val addPoint=addGeometry.screenPoint
             mark("physical Add pedal tap at $addPoint")
             val addDown=android.os.SystemClock.uptimeMillis()
             fun addTouch(action:Int,time:Long){
@@ -1330,9 +1366,9 @@ class EditorProductionInteractionTest {
         optionalName.performScrollTo().assertIsDisplayed()
         val channelCreate=rule.onNodeWithText("Create channel").assertIsDisplayed()
         val channelCancel=rule.onNodeWithText("Cancel").assertIsDisplayed()
+        val channelMin=48f*focusedDialogGeometry("Create channel").density
         val createBounds=channelCreate.fetchSemanticsNode().boundsInRoot
         val cancelBounds=channelCancel.fetchSemanticsNode().boundsInRoot
-        val channelMin=48f*dialogDensity()
         dialogEvidence("channel-chooser-visible-fields-and-footer")
         assertTrue("Channel footer actions must have separate 48dp targets ($channelMin real px): $createBounds / $cancelBounds",
             createBounds.height>=channelMin-1f&&cancelBounds.height>=channelMin-1f&&
@@ -1543,9 +1579,9 @@ class EditorProductionInteractionTest {
         volumeField.assertTextContains(changedValue.roundToInt().toString())
         val applyPreview=rule.onNodeWithText("Apply").assertIsDisplayed()
         val cancelPreview=rule.onNodeWithText("Cancel").assertIsDisplayed()
+        val footerMin=48f*focusedDialogGeometry("Apply").density
         val applyBounds=applyPreview.fetchSemanticsNode().boundsInRoot
         val cancelBounds=cancelPreview.fetchSemanticsNode().boundsInRoot
-        val footerMin=48f*dialogDensity()
         dialogEvidence("neutral-slider-physical-preview-large-text")
         assertTrue("Large-text short dialog footer must fit separate 48dp controls ($footerMin actual px): $applyBounds / $cancelBounds",
             applyBounds.height>=footerMin-1f&&cancelBounds.height>=footerMin-1f&&
