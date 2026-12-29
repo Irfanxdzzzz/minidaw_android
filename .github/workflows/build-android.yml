@@ -1,4 +1,4 @@
-# Verify responsive display matrix without skipped profiles and editor regression gates [minidaw-ci]. Recheck exact actionable accessibility selectors. Verify fixed footer after IME dismissal. Verify real IME state and clip release diagnostics. Reveal newly created sustain rows. Verify gesture boundaries and stationary ruler seam.
+# Verify responsive display matrix without skipped profiles and editor regression gates [minidaw-ci]. Recheck exact actionable accessibility selectors. Verify fixed footer after IME dismissal. Verify real IME state and clip release diagnostics. Reveal newly created sustain rows. Verify gesture boundaries and stationary ruler seam. Preserve zoom intent and verify system Back routing on installed builds.
 name: Verify Android editor and build APKs
 
 on:

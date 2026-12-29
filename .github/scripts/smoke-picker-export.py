@@ -195,7 +195,10 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
             new_pid=await_pid(lambda p:p.isdecimal() and
                               ((p!=old_pid) if kill_process else (p==old_pid)),
                               'Result did not launch expected process')
-            node('New project' if kill_process else 'Back to projects')
+            if kill_process:
+                node('New project')
+            else:
+                node('MIDI arrangement.', prefix=True)
         except AssertionError:
             capture_state(f'export-picker-{label}-result-failure')
             media_metadata(stem,label)
@@ -235,9 +238,9 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
 
     # Existing R8 smoke already returned to the home screen and saved one synthetic note.
     command('shell','input','tap',*(str(x) for x in node('Untitled',prefix=True)))
-    node('Back to projects')
+    node('MIDI arrangement.', prefix=True)
     reference,_=save('normal',False)
-    node('Back to projects')
+    node('MIDI arrangement.', prefix=True)
     recovered,new_pid=save('recovered',True)
     node('New project')   # cold model starts at Home, must nevertheless handle restored result
     evidence('export-after-real-process-restart')

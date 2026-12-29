@@ -164,6 +164,9 @@ fun EditorScreen(
     var arrangementGridWidth by remember{mutableFloatStateOf(0f)}
     var arrangementZoom by remember{mutableStateOf<ZoomWindow?>(null)}
     var rollZoom by remember{mutableStateOf<ZoomWindow?>(null)}
+    val arrangementResize=remember{ViewportResizeIntent()}
+    val rollResize=remember{ViewportResizeIntent()}
+    val automationResize=remember{ViewportResizeIntent()}
     var rollGridWidth by remember{mutableFloatStateOf(0f)}
     var selectedArrangementClip by remember{mutableStateOf<Pair<Long,Long>?>(null)}
     var removeTarget by remember{mutableStateOf<RemoveTarget?>(null,referentialEqualityPolicy())}
@@ -556,6 +559,7 @@ fun EditorScreen(
         cancelPaste()
         selectTrack(id);channel=ch;selectedClipId=clip.id;automationView=true;mixedPedalView=false;songView=false
         selection=emptySet();ccSelected=null;contextTarget=null;selectTool=false
+        automationResize.reset()
         changeAutomation(sourceView(clip,focusProjectTick,RollViewport(0.0,1.0,74.0,24.0)))
     }
     fun openSustainChannel(createIfMissing:Boolean=false){
@@ -587,6 +591,7 @@ fun EditorScreen(
             val head=cursorTick().toDouble();val focus=if(head in previous.left..(previous.left+previous.span))head else previous.left+previous.span/2
             val fraction=((focus-previous.left)/previous.span).coerceIn(0.0,1.0)
             selectTrack(representative.id);channel=ch;selectedClipId=null;automationView=true;mixedPedalView=true;songView=false
+            automationResize.reset()
             changeAutomation(previous.copy(left=focus-fraction*span,span=span));selection=emptySet();ccSelected=null;dialog=null
             return
         }
@@ -624,6 +629,7 @@ fun EditorScreen(
         songView=false;contextTarget=null;selectTool=false
         if(debugUi)android.util.Log.d("MiniDawClipTarget","openRoll accepted track=$trackId clip=$selectedClipId songView=$songView automation=$automationView")
         selection=if(preserveSelection)previousSelection.filterTo(linkedSetOf()){model.noteIndex.byId(it)?.trackId==id}else emptySet()
+        rollResize.reset()
         val focus=atTick?:previous?.startTick?:arrangementLeft
         if(clip!=null){
             val a=clip.startTick-clip.offset;val b=clip.endTick-clip.offset
@@ -1074,15 +1080,28 @@ fun EditorScreen(
                     val rollWindow=ZoomWindow(with(density){noteWidth.toDp().value},
                         (maxHeight.value-with(density){rollRulerPx(this,WindowInsets.displayCutout.getTop(this).toFloat()).toDp().value}).coerceAtLeast(1f))
                     SideEffect{
-                        arrangementGridWidth=arrWidth;rollGridWidth=noteWidth
-                        if(arrangementZoom!=arrWindow){
+                        if(songView)arrangementGridWidth=arrWidth
+                        rollGridWidth=noteWidth
+                        if(songView&&arrangementZoom!=arrWindow){
+                            val arrangementCurrent=RollViewport(arrangementLeft.toDouble(),arrangementSpan.toDouble(),74.0,24.0,arrangementZoom)
                             arrangementZoom=arrWindow
-                            changeArrangement(arrangementLeft,arrangementSpan)
+                            arrangementResize.fit(arrangementCurrent,arrWindow){candidate->
+                                changeArrangement(candidate.left.roundToLong(),candidate.span.roundToLong())
+                                // The actual published arrangement uses integral ticks.
+                                candidate.copy(left=arrangementLeft.toDouble(),span=arrangementSpan.toDouble(),top=74.0,pitches=24.0)
+                            }
                         }
-                        if(rollZoom!=rollWindow){
-                            rollZoom=rollWindow
-                            changeRoll(rollViewport.value.withWindow(rollWindow))
-                            changeAutomation(automationViewport.value)
+                        if(rollZoom!=rollWindow)rollZoom=rollWindow
+                        // Only the visible source owns activeClip/offset. Do not project
+                        // an inactive editor against another editor's bounds.
+                        if(!songView){
+                            if(automationView&&automationViewport.value.window!=rollWindow){
+                                automationViewport.value=automationResize.fit(automationViewport.value,rollWindow){candidate->
+                                    boundClipViewport(candidate,clipBounds(),activeClip()?.offset?:0L,model.ppq,model.geometryEndTicks)
+                                }
+                            }else if(!automationView&&rollViewport.value.window!=rollWindow){
+                                rollViewport.value=rollResize.fit(rollViewport.value,rollWindow,::clampRoll)
+                            }
                         }
                     }
                     val pasteVisual=pastePending?.let{p->PasteVisual(p.targetTrackId,p.tick,p.key,p.geometry,p.duration,p.clip!=null,
