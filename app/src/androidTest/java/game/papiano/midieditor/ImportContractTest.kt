@@ -13,6 +13,8 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
 import game.papiano.midieditor.midi.MidiCodec
+import game.papiano.midieditor.editor.EditorViewportKey
+import androidx.compose.ui.geometry.Offset
 import game.papiano.midieditor.midi.MidiProject
 import org.junit.After
 import org.junit.Assert.*
@@ -252,18 +254,28 @@ class ImportContractTest {
             action("Back to arrangement").performClick()
             waitDesc("MIDI arrangement.")
         }
-        // Open an imported track explicitly from inside its silent introduction; not a blank clip.
-        action("Editing tools").performClick()
-        dialogText("Tracks").performScrollTo().performClick()
-        rule.onAllNodes(hasText("Setup", substring = true) and hasAnyAncestor(isDialog())).assertCountEquals(0)
-        dialogText("Intro notes", partial = true).performScrollTo().performClick()
-        checkedReturn()
+        // Import keeps the single long-rest clip editable. Rail options must not
+        // silently open the piano roll from the project's intro gap.
         val rail = desc("Track 1: Intro notes")
-        rail.performTouchInput { doubleClick(center) }
-        checkedReturn()
-        val open = desc("MIDI arrangement.", partial = true).fetchSemanticsNode().config[
+        rail.performTouchInput { click(center) }
+        dialogText("Volume").assertExists()
+        desc("Piano roll.",partial=true).assertDoesNotExist()
+        desc("Close menu").performClick()
+        rule.waitUntil(10_000){rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty()}
+        val arrangement=desc("MIDI arrangement.",partial=true)
+        fun tapClip(twice:Boolean){
+            val view=arrangement.fetchSemanticsNode().config[EditorViewportKey]
+            val y=rail.fetchSemanticsNode().boundsInRoot.center.y-arrangement.fetchSemanticsNode().boundsInRoot.top
+            arrangement.performTouchInput {
+                val p=Offset(((2400L-view.left)/view.span*width).toFloat(),y)
+                if(twice)doubleClick(p)else click(p)
+            }
+        }
+        tapClip(true);checkedReturn()
+        tapClip(false);waitDesc("Edit")
+        val open=arrangement.fetchSemanticsNode().config[
             androidx.compose.ui.semantics.SemanticsActions.CustomActions
-        ].single { it.label == "Open selected track" }
+        ].single { it.label=="Edit clip at playhead" }
         rule.runOnIdle { assertTrue(open.action()) }
         checkedReturn()
 

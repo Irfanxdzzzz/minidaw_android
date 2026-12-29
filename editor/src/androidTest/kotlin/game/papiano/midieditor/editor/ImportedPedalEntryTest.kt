@@ -13,7 +13,7 @@ import org.junit.Test
 class ImportedPedalEntryTest {
     @get:Rule val rule=createAndroidComposeRule<EditorTestActivity>()
 
-    @Test fun dedicatedHeaderAndPickerOpenActualCC64AcrossAnIntroGapWithoutCreatingAnything(){
+    @Test fun dedicatedHeaderAloneOpensCanonicalCC64AcrossAnIntroGapWithoutCreatingAnything(){
         val editor=MidiEditor(MidiProject.blank("Pedal entry"))
         editor.insertNote(editor.project.tracks.first().id,0,64,960,1200,90)
         val on=MidiTrack(90,"Pedal source",listOf(MidiEvent(1440,900,MidiMessage.Channel(0xb0,64,104))))
@@ -35,9 +35,10 @@ class ImportedPedalEntryTest {
             graph()
             rule.onNodeWithContentDescription("Back to arrangement").performClick()
             rule.onNodeWithContentDescription("Editing tools").performClick()
-            rule.onNode(hasText("Tracks") and hasAnyAncestor(isDialog())).performScrollTo().performClick()
-            rule.onNode(hasText("Pedal alias") and hasAnyAncestor(isDialog())).assertDoesNotExist()
-            rule.onNode(hasText("Sustain · CC64") and hasAnyAncestor(isDialog())).performScrollTo().performClick()
+            rule.onNode(hasText("Tracks") and hasAnyAncestor(isDialog())).assertDoesNotExist()
+            rule.onNodeWithContentDescription("Close menu").performClick()
+            rule.onNodeWithContentDescription("Track 3: Pedal alias").assertDoesNotExist()
+            rule.onNodeWithContentDescription("Track 2: Pedal source").performClick()
             graph()
             assertSame(initial,changed.get())
             assertArrayEquals(original,MidiCodec.write(changed.get()))

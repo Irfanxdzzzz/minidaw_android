@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [main, fix/arrangement-and-piano-roll]
+    branches: [main, fix/arrangement-and-piano-roll, fix/editor-context-ownership]
     paths:
       - ".github/workflows/build-android.yml"
 

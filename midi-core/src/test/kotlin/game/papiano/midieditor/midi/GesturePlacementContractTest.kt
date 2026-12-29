@@ -65,6 +65,55 @@ class GesturePlacementContractTest {
         assertTrue(e.undo());assertTrue(e.undo());assertSame(before,e.project)
         assertFalse(e.project.clipsForTrack(0).any{it.id==pasted})
     }
+    @Test fun wholeClipDuplicateRoutesBothEndpointsToDestinationChannelAndKeepsControllerOwnership(){
+        val p=MidiProject("Separate release",480,listOf(
+            MidiTrack(0,"Piano",listOf(MidiEvent(0,1,MidiMessage.Channel(0xc0,0,0)),
+                MidiEvent(40,2,MidiMessage.Channel(0x90,60,93)),
+                MidiEvent(50,3,MidiMessage.Channel(0xb0,64,111)),
+                MidiEvent(160,4,MidiMessage.Channel(0xb0,64,0)))),
+            MidiTrack(1,"Piano release",listOf(MidiEvent(120,5,MidiMessage.Channel(0x80,60,37)))),
+            MidiTrack(2,"Viola",listOf(MidiEvent(0,6,MidiMessage.Meta(0x20,listOf(1))),
+                MidiEvent(0,7,MidiMessage.Channel(0xc1,41,0)),MidiEvent(10,8,MidiMessage.Channel(0xb1,7,90))))))
+        val e=MidiEditor(p)
+        val source=e.project.clipsForTrack(0).single()
+        val before=e.project
+        val clipboard=MidiClipClipboard.capture(before,0,source.id)
+        assertEquals(source.endTick-source.startTick,clipboard.durationTicks)
+        val target=960L
+        val created=e.pasteClip(clipboard,2,target)
+        val clip=e.project.clipsForTrack(2).single{it.id==created}
+        assertEquals(target to target+clipboard.durationTicks,clip.startTick to clip.endTick)
+        val original=exported(before)
+        val rendered=exported(e.project)
+        assertEquals(original.filter{it.status and 0xf0 != 0x90 && it.status and 0xf0 != 0x80},
+            rendered.filter{it.status and 0xf0 != 0x90 && it.status and 0xf0 != 0x80})
+        val copiedStart=target+40-source.startTick
+        assertTrue(rendered.contains(Event(copiedStart,0x91,60,93)))
+        assertTrue(rendered.contains(Event(copiedStart+80,0x81,60,37)))
+        assertTrue(rendered.contains(Event(40,0x90,60,93)))
+        assertTrue(rendered.contains(Event(120,0x80,60,37)))
+        assertEquals(before.tracks[0],e.project.tracks[0])
+        assertEquals(before.tracks[1],e.project.tracks[1])
+        assertTrue(e.undo());assertSame(before,e.project)
+    }
+    @Test fun clipCopyToAmbiguousMixedDestinationIsAtomic(){
+        val e=MidiEditor(MidiProject.blank("Mixed destinations"))
+        val src=e.project.tracks.first().id
+        val clip=e.createClip(src,0,480)
+        e.insertNote(src,0,60,40,120,91)
+        val dest=e.addChannelTrack("Mixed destination",1)
+        val raw=e.project
+        var id=raw.maxEventId
+        e.transact{p->p.copy(tracks=p.tracks.map{t->if(t.id!=dest)t else t.copy(events=t.events+listOf(
+            MidiEvent(10,++id,MidiMessage.Channel(0x91,65,91)),
+            MidiEvent(20,++id,MidiMessage.Channel(0x81,65,0)),
+            MidiEvent(30,++id,MidiMessage.Channel(0x92,67,90)),
+            MidiEvent(40,++id,MidiMessage.Channel(0x82,67,0))))})}
+        val before=e.project;val copied=MidiClipClipboard.capture(before,src,clip)
+        assertThrows(IllegalArgumentException::class.java){e.pasteClip(copied,dest,960)}
+        assertSame(before,e.project)
+        assertArrayEquals(MidiCodec.write(before),MidiCodec.write(e.project))
+    }
     @Test fun zeroContentClipIsRealAndUndoableButAutomationIsNeverPretendedToBeANoteCopy(){
         val e=MidiEditor(MidiProject.blank("Silence"));val id=e.createClip(0,0,240)
         val clip=MidiClipClipboard.capture(e.project,0,id)

@@ -110,6 +110,13 @@ class MidiClipboard private constructor(
         val releaseVelocity: Int
     )
 
+    /** A whole clip routes both endpoints to one destination SMF track.
+     * Note selections keep their existing independent raw-row offset semantics. */
+    internal fun forClipDestination(channel:Int?):MidiClipboard =
+        MidiClipboard(originTrackId,originTick,originKey,maxKey,entries.map{
+            it.copy(onTrackOffset=0,offTrackOffset=0,channel=channel?:it.channel)
+        },bounds)
+
     companion object {
         fun empty(): MidiClipboard = MidiClipboard(-1L, 0L, 0, 0, emptyList())
 

@@ -305,18 +305,40 @@ internal fun SeekDialog(initial:Long,onDismiss:()->Unit,onSeek:(Long)->Unit) {
     }
 }
 @Composable
-internal fun PastePositionDialog(initialTick:Long,initialKey:Int,initialRow:Int,rowCount:Int,
+internal fun PastePositionDialog(initialTick:Long,initialKey:Int,initialRow:Int,rowNames:List<String>,
     showRow:Boolean,showKey:Boolean,onDismiss:()->Unit,onSet:(Long,Int,Int)->Unit){
     var tick by remember(initialTick){mutableStateOf(initialTick.coerceAtLeast(0).toString())}
     var key by remember(initialKey){mutableStateOf(initialKey.toString())}
-    var row by remember(initialRow){mutableStateOf(initialRow.coerceAtLeast(1).toString())}
-    val t=tick.toLongOrNull();val k=key.toIntOrNull();val r=row.toIntOrNull()
-    val valid=t!=null&&t in 0L..0x0fffffffL&&k!=null&&k in 0..127&&r!=null&&r in 1..rowCount
-    Modal("Position copy",onDismiss,"Preview",valid,{onSet(t!!,k!!,r!!)}){
+    var row by remember(initialRow){mutableIntStateOf(initialRow.takeIf{it in 1..rowNames.size}?:1)}
+    val t=tick.toLongOrNull();val k=key.toIntOrNull()
+    val valid=t!=null&&t in 0L..0x0fffffffL&&k!=null&&k in 0..127&&(!showRow||row in 1..rowNames.size)
+    Modal("Position copy",onDismiss,"Preview",valid,{onSet(t!!,k!!,row)}){
         Text("Move the preview only. Place confirms the copy.",fontSize=12.sp,color=TextMuted)
         NumberField(tick,{tick=it},"Project tick",Modifier.fillMaxWidth(),t==null||t !in 0L..0x0fffffffL)
         if(showKey)NumberField(key,{key=it},"Pitch (0–127)",Modifier.fillMaxWidth(),k==null||k !in 0..127)
-        if(showRow)NumberField(row,{row=it},"Track row (1–$rowCount)",Modifier.fillMaxWidth(),r==null||r !in 1..rowCount)
+        if(showRow){
+            var search by remember{mutableStateOf("")}
+            val query=search.trim()
+            val matches=remember(rowNames,query){
+                if(query.isEmpty())rowNames.indices.toList()
+                else rowNames.indices.filter{rowNames[it].contains(query,ignoreCase=true)}
+            }
+            val selectedIndex=matches.indexOf(row-1).coerceAtLeast(0)
+            val list=rememberLazyListState(initialFirstVisibleItemIndex=selectedIndex)
+            // Re-anchor only on filter changes. Selecting a row must not scroll
+            // the choice list beneath the user's finger.
+            LaunchedEffect(query){if(matches.isNotEmpty())list.scrollToItem(selectedIndex)}
+            if(rowNames.size>12)DawTextField(search,{search=it.take(100)},"Find destination track",modifier=Modifier.fillMaxWidth())
+            if(row-1 !in matches && row in 1..rowNames.size)
+                Text("Selected: "+rowNames[row-1],fontSize=12.sp,color=TextMuted)
+            if(matches.isEmpty())Text("No matching note tracks",fontSize=12.sp,color=TextMuted)
+            else LazyColumn(Modifier.fillMaxWidth().heightIn(max=192.dp).selectableGroup(),state=list){
+                items(matches.size,key={matches[it]}){i->
+                    val source=matches[i]
+                    ChoiceRow(rowNames[source],row==source+1){row=source+1}
+                }
+            }
+        }
     }
 }
 /** One selectable source voice can have several sounding ranges on the arrangement. */
