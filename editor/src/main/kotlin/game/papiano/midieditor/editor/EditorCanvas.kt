@@ -176,18 +176,28 @@ private fun rememberNotePreview(index:MidiNoteIndex,trackId:Long?,viewport:State
     val currentIndex by rememberUpdatedState(index)
     LaunchedEffect(index,trackId,viewport,pitches,enabled){
         if(!enabled){sample.value=null;return@LaunchedEffect}
-        snapshotFlow{viewport.value to budget.intValue}.conflate().collectLatest{(v,maxItems)->
-            val cached=store.samples[slot]
-            if(cached!=null && cached.index===index && cached.trackId==trackId && cached.view==v && cached.budget==maxItems){
-                sample.value=cached;if(slot==2)store.velocityRevision.value=index;return@collectLatest
+        snapshotFlow{viewport.value to budget.intValue}.conflate().collectLatest{
+            val ready=prepareLatestPreview(
+                request={viewport.value to budget.intValue},
+                isCurrentRevision={currentIndex===index}
+            ){(v,maxItems)->
+                val cached=store.samples[slot]
+                if(cached!=null&&cached.index===index&&cached.trackId==trackId&&cached.view==v&&cached.budget==maxItems)cached
+                else{
+                    val prepared=withContext(Dispatchers.Default){
+                        // A moved clip can own a note before the raw source origin.
+                        index.preview(trackId,floor(v.left).toLong(),ceil(v.left+v.span).toLong(),
+                            if(pitches)v.lowKey else 0,if(pitches)v.highKey else 127,maxItems.coerceAtLeast(1))
+                    }
+                    RollInteraction.Sample(index,trackId,v,maxItems,prepared)
+                }
+            }?.second
+            if(ready!=null){
+                // Publish only the settled request on the UI dispatcher. Unlike returning
+                // on a mismatch, the retry loop cannot strand an initially blank preview.
+                store.samples[slot]=ready;sample.value=ready
+                if(slot==2)store.velocityRevision.value=index
             }
-            val prepared=withContext(Dispatchers.Default){
-                // Cc/SMF remain nonnegative; a moved clip's owned source can begin before its
-                // raw origin while the actual project tick is still entirely valid.
-                index.preview(trackId,floor(v.left).toLong(),ceil(v.left+v.span).toLong(),if(pitches)v.lowKey else 0,
-                    if(pitches)v.highKey else 127,maxItems.coerceAtLeast(1))
-            }
-            if(currentIndex===index&&viewport.value==v&&budget.intValue==maxItems){val next=RollInteraction.Sample(index,trackId,v,maxItems,prepared);store.samples[slot]=next;sample.value=next;if(slot==2)store.velocityRevision.value=index}
         }
     }
     return sample

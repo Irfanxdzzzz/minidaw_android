@@ -225,7 +225,13 @@ class EditorProductionInteractionTest {
 
     private fun waitForInk(): Ink {
         var found: Ink? = null
-        rule.waitUntil(10_000) { found = ink(); found != null }
+        try {
+            rule.waitUntil(10_000) { found = ink(); found != null }
+        }catch(e:Throwable){
+            runCatching{visualEvidence("missing-note-ink-"+java.lang.System.nanoTime())}
+            runCatching{android.util.Log.e("MiniDawFrame","Missing rendered note: viewport=${visible(roll)} bounds=${roll.fetchSemanticsNode().boundsInRoot} notes=${changed.get().notes().take(5)}",e)}
+            throw e
+        }
         return checkNotNull(found)
     }
 
