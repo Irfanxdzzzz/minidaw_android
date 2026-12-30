@@ -519,6 +519,7 @@ data class MidiProject(
      */
     fun seekMessages(tick: Long): List<MidiMessage.Channel> {
         require(tick >= 0)
+        if (tick == 0L) return emptyList() // No state precedes the first event.
         data class Voice(val onset: MidiMessage.Channel, val patch:Int, var held: Boolean = true)
         // A bank select is pending until a Program Change. Existing voices keep the
         // preset with which they started even when later keys change instrument.
@@ -526,6 +527,10 @@ data class MidiProject(
         val sounding=IntArray(16) // packed (latched bank << 7) | program
         val active = Array(16) { mutableListOf<Voice>() }
         val pedal = IntArray(16)
+        // While the pedal is held, released voices stay in onset order until pedal-up.
+        // Each pitch can resume its FIFO search instead of rescanning that whole prefix.
+        // Small/no-pedal projects do not pay for per-key cursor tables.
+        val releaseCursor = arrayOfNulls<IntArray>(16)
         val setup = mutableListOf<MidiMessage.Channel>()
         for (e in timeline()) {
             if (e.event.tick >= tick) break
@@ -534,9 +539,20 @@ data class MidiProject(
             if (m.isNoteOn) {
                 voices.add(Voice(m,sounding[m.channel]))
             } else if (m.isNoteOff) {
-                val i = voices.indexOfFirst { it.held && it.onset.data1 == m.data1 }
-                if (i >= 0) {
-                    if (pedal[m.channel] >= 64) voices[i].held = false else voices.removeAt(i)
+                val sustaining = pedal[m.channel] >= 64
+                if (sustaining && voices.size > 512) {
+                    val cursor = releaseCursor[m.channel] ?: IntArray(128).also { releaseCursor[m.channel] = it }
+                    var i = cursor[m.data1]
+                    while (i < voices.size) {
+                        val v = voices[i++]
+                        if (v.held && v.onset.data1 == m.data1) { v.held = false; break }
+                    }
+                    cursor[m.data1] = i
+                } else {
+                    val i = voices.indexOfFirst { it.held && it.onset.data1 == m.data1 }
+                    if (i >= 0) {
+                        if (sustaining) voices[i].held = false else voices.removeAt(i)
+                    }
                 }
             } else {
                 setup.add(m)
@@ -546,11 +562,14 @@ data class MidiProject(
                         0 -> pendingBank[m.channel]=(m.data2 shl 7) or (pendingBank[m.channel] and 127)
                         32 -> pendingBank[m.channel]=(pendingBank[m.channel] and (127 shl 7)) or m.data2
                         64 -> {
+                            if (m.data2 < 64 && pedal[m.channel] >= 64) {
+                                voices.removeAll { !it.held }
+                                releaseCursor[m.channel]?.fill(0)
+                            }
                             pedal[m.channel] = m.data2
-                            if (m.data2 < 64) voices.removeAll { !it.held }
                         }
-                        120 -> voices.clear()
-                        121 -> { pedal[m.channel] = 0; voices.removeAll { !it.held } }
+                        120 -> { voices.clear(); releaseCursor[m.channel]?.fill(0) }
+                        121 -> { pedal[m.channel] = 0; voices.removeAll { !it.held }; releaseCursor[m.channel]?.fill(0) }
                         123, 124, 125, 126, 127 -> {
                             if (pedal[m.channel] >= 64) voices.forEach { it.held = false } else voices.clear()
                         }

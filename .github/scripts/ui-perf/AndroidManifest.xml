@@ -1,0 +1,4 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="qa.minidaw.input">
+  <application android:label="Disposable MiniDAW input test" />
+  <instrumentation android:name=".Gesture" android:targetPackage="qa.minidaw.input" />
+</manifest>

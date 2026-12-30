@@ -12,6 +12,10 @@ on:
         required: false
         type: boolean
         default: false
+      run_current_perf_ab:
+        description: "Measure this candidate against verified #80 on the same emulator"
+        type: boolean
+        default: false
   push:
     branches: [main, fix/arrangement-and-piano-roll, fix/editor-context-ownership, fix/compact-channel-workspace-dec30, fix/auto-expression-mp3-dec30, fix/wav-and-zoom-dec30]
     paths:
@@ -407,72 +411,7 @@ jobs:
         shell: bash
         timeout-minutes: 34
         run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/matched-evidence"
-          mkdir -p "$out"
-          test -e /dev/kvm || { echo "::error::No KVM; no benchmark measurement"; exit 1; }
-          sudo chown "$(id -u):$(id -g)" /dev/kvm
-          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
-          adb="$ANDROID_HOME/platform-tools/adb"
-          image="system-images;android-35;google_apis;x86_64"
-          "$sdk/sdkmanager" --install emulator "$image"
-          export ANDROID_USER_HOME="$RUNNER_TEMP/minidaw-matched-user"
-          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
-          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
-          avd="minidaw_matched"
-          avd_dir="$ANDROID_AVD_HOME/$avd.avd"
-          mkdir -p "$ANDROID_AVD_HOME"
-          printf 'no\n' | "$sdk/avdmanager" create avd --force -n "$avd" -k "$image" -p "$avd_dir" -d pixel_4
-          test -s "$avd_dir/config.ini"
-          printf 'avd.ini.encoding=UTF-8\npath=%s\npath.rel=avd/%s.avd\ntarget=android-35\n' "$avd_dir" "$avd" > "$ANDROID_AVD_HOME/$avd.ini"
-          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx "$avd"
-          if ! command -v pulseaudio >/dev/null || ! command -v pactl >/dev/null; then
-            sudo apt-get -qq update
-            sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y pulseaudio pulseaudio-utils
-          fi
-          pulseaudio --start --exit-idle-time=-1
-          pactl load-module module-null-sink sink_name=minidaw_matched >/dev/null
-          pactl set-default-sink minidaw_matched
-          export ANDROID_SERIAL=emulator-5554
-          "$ANDROID_HOME/emulator/emulator" -accel-check
-          "$ANDROID_HOME/emulator/emulator" -avd "$avd" -port 5554 -accel on -no-window -no-boot-anim -no-snapshot -gpu swiftshader -cores 2 -memory 2048 -skin 1080x1920 > "$out/emulator.txt" 2>&1 &
-          emulator_pid=$!
-          collect() {
-            if [[ "$(timeout -k 2 4 "$adb" get-state 2>/dev/null || :)" == device ]]; then
-              timeout -k 2 8 "$adb" logcat -d -b crash -v brief > "$out/crashes.txt" 2>&1 || true
-              timeout -k 2 8 "$adb" logcat -d -b events -s am_anr:I > "$out/anrs.txt" 2>&1 || true
-              timeout -k 2 6 "$adb" emu kill >/dev/null 2>&1 || true
-            fi
-            kill "$emulator_pid" 2>/dev/null || true
-          }
-          trap collect EXIT
-          deadline=$((SECONDS + 240))
-          booted=0
-          while (( SECONDS < deadline )); do
-            kill -0 "$emulator_pid" 2>/dev/null
-            if [[ "$(timeout -k 1 3 "$adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || :)" == 1 ]]; then
-              booted=1; break
-            fi
-            sleep 2
-          done
-          [[ "$booted" == 1 ]]
-          "$adb" shell input keyevent 82
-          "$adb" shell wm size 1080x1920
-          "$adb" shell wm density 420
-          "$adb" shell settings put system accelerometer_rotation 0
-          "$adb" shell settings put system user_rotation 1
-          "$adb" shell settings put secure immersive_mode_confirmations confirmed
-          for scale in window_animation_scale transition_animation_scale animator_duration_scale; do
-            "$adb" shell settings put global "$scale" 0
-          done
-          python3 .github/scripts/benchmark-optimized.py "$adb" \
-            "$RUNNER_TEMP/matched-baseline/app-performance.apk" \
-            "$RUNNER_TEMP/matched-candidate/app-performance.apk" "$out"
-          timeout -k 2 12 "$adb" logcat -d -b events -s am_anr:I > "$out/anrs.txt"
-          if grep -Eq 'am_anr[[:space:]]*:[[:space:]]*\[[0-9]+,[[:space:]]*[0-9]+,[[:space:]]*game\.papiano\.midieditor([.][A-Za-z0-9_]+)*(:[A-Za-z0-9_]+)?[[:space:]]*,' "$out/anrs.txt"; then
-            echo "::error::MiniDAW process ANR in matched benchmark"
-            exit 1
-          fi
+          bash .github/scripts/run-matched-emulator.sh
 
       - name: Retain matched benchmark evidence even on failure
         if: always()
@@ -480,5 +419,77 @@ jobs:
         with:
           name: MiniDAW-matched-performance-${{ github.run_number }}
           path: ${{ runner.temp }}/matched-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+
+  current-performance:
+    # Explicit opt-in on this batch; ordinary correctness and old #20 benchmark unchanged.
+    if: (github.event_name == 'workflow_dispatch' && inputs.run_current_perf_ab) || contains(github.event.head_commit.message, '[minidaw-perf-ab]')
+    needs: debug-apk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify archived #80 and the candidate from this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/current-perf"
+          mkdir -p "$out"
+          for variant in baseline candidate; do
+            dest="$RUNNER_TEMP/matched-$variant"
+            mkdir -p "$dest"
+            if [[ "$variant" == baseline ]]; then
+              artifact=18260815961
+              expected_sha=14cb43e927a13fe5c771d32e20fbd91bc754b628
+              expected_zip=9bbb099af9e79c046279b95f9cac570f809a0fc5f2a8d60ab750e11dbf9bf625
+            else
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" > "$out/run-artifacts.json"
+              artifact=$(jq -er --arg n "MiniDAW-performance-$GITHUB_RUN_NUMBER" '[.artifacts[] | select(.name == $n and (.expired | not))] | if length == 1 then .[0].id else error("ambiguous candidate") end' "$out/run-artifacts.json")
+              expected_sha="$GITHUB_SHA"
+              expected_zip=''
+            fi
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact" > "$out/$variant.json"
+            jq -e --argjson id "$artifact" --arg sha "$expected_sha" '.id==$id and .workflow_run.head_sha==$sha and (.expired|not)' "$out/$variant.json"
+            digest=$(jq -er '.digest | select(startswith("sha256:")) | sub("^sha256:";"")' "$out/$variant.json")
+            [[ "$digest" =~ ^[a-f0-9]{64}$ && ( -z "$expected_zip" || "$digest" == "$expected_zip" ) ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > "$dest/build.zip"
+            printf '%s  %s\n' "$digest" "$dest/build.zip" | sha256sum -c -
+            unzip -q "$dest/build.zip" -d "$dest"
+            (cd "$dest"; sha256sum -c app-performance.apk.sha256)
+            gzip -dc "$dest/minidaw-source.tar.gz" > "$dest/source.tar"
+            test "$(git get-tar-commit-id < "$dest/source.tar")" = "$expected_sha"
+          done
+          test "$(sha256sum "$RUNNER_TEMP/matched-baseline/app-performance.apk" | cut -d' ' -f1)" = f56dfa470be170e05e6cc06130f67e1451ce563a457d88ff6eb3fdea3541ce39
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-36' 'build-tools;36.0.0'
+          bash .github/scripts/ui-perf/build-driver.sh "$RUNNER_TEMP/ui-perf-driver"
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/perf-python"
+          if ! "$RUNNER_TEMP/perf-python/bin/python3" -c 'from PIL import Image'; then
+            "$RUNNER_TEMP/perf-python/bin/pip" install Pillow==12.2.0
+          fi
+          echo "$RUNNER_TEMP/perf-python/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/perf-python/bin/python3" .github/scripts/ui-perf/test_metrics.py
+      - name: ABBA gestures, frame deadlines and memory on fresh minified app installations
+        timeout-minutes: 35
+        env:
+          MATCHED_OUT: ${{ runner.temp }}/current-perf
+          MATCHED_HARNESS: .github/scripts/benchmark-current.py
+        run: bash .github/scripts/run-matched-emulator.sh
+      - name: Retain raw frame, memory and UI evidence, even after failure
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: MiniDAW-current-performance-${{ github.run_number }}
+          path: ${{ runner.temp }}/current-perf
           if-no-files-found: warn
           retention-days: 7

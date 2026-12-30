@@ -92,6 +92,9 @@ private class LiveNote(val track:Long,val channel:Int,val key:Int) {
 }
 private fun MidiTrack.channels():List<Int> = channelNumbers
 
+internal fun activeClipState(id:()->Long?,row:()->List<MidiClip>):State<MidiClip?> =
+    derivedStateOf(referentialEqualityPolicy()) { id()?.let { target -> row().firstOrNull { it.id==target } } }
+
 @Composable
 fun EditorScreen(
     project: MidiProject,
@@ -245,7 +248,10 @@ fun EditorScreen(
     fun cancelPending(){transportRequest[0]++;transportPending=false}
     fun viewLeft()=if(songView)arrangementLeft else if(automationView)automationViewport.value.startTick else rollViewport.value.startTick
     fun viewSpan()=if(songView)arrangementSpan else (if(automationView)automationViewport.value else rollViewport.value).span.roundToLong().coerceAtLeast(1)
-    fun activeClip()=selectedClipId?.let{id->model.clipsForTrack(trackId).firstOrNull{it.id==id}}
+    // These providers run on every playback/draw frame. Cache only the resolved selection,
+    // not the cursor: snapshot dependencies make synchronous edit/undo/track switches visible.
+    val currentClip=remember{activeClipState({selectedClipId}){model.clipsForTrack(trackId)}}
+    fun activeClip()=currentClip.value
     fun clipBounds():LongRange?=activeClip()?.let{c->
         (c.startTick-c.offset)..(c.endTick-c.offset)
     }

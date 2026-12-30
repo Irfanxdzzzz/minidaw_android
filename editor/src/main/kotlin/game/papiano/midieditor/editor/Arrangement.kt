@@ -431,6 +431,9 @@ internal fun ArrangementScreen(
     }
     val contentLanes=projectedLanes?:remember(projection){arrangementLanes(model)}
     val lanes=remember(model,contentLanes){arrangementDisplayRows(model,contentLanes)}
+    val overlayRows=remember(IdentityKey(lanes),IdentityKey(model.tracks)){
+        lazy(LazyThreadSafetyMode.NONE){ ArrangementRowPositions(model.tracks,lanes) }
+    }
     val trackNumbers=remember(contentLanes){contentLanes.filter{it.inlinePedal==null}.mapIndexed{i,track->track.id to i+1}.toMap()}
     val input by rememberUpdatedState(ArrangementInput(model,selected,trackId,leftTick.coerceAtLeast(0),visibleTicks.coerceAtLeast(1),selectionMode,canPaste,projection,lanes))
     val viewportChange by rememberUpdatedState(onViewportChange)
@@ -1341,7 +1344,7 @@ internal fun ArrangementScreen(
                         val exact=chosenClip
                         if(exact!=null&&pasteVisual==null&&floating==null){
                             val live=dragClip?.takeIf{it.clip.id==exact.id&&it.clip.trackId==exact.trackId}
-                            val row=lanes.indexOfFirst{it.id==(if(live!=null)live.target else exact.trackId)}
+                            val row=overlayRows.value.displayRow(if(live!=null)live.target else exact.trackId)
                             if(row>=0){
                                 val y=g.y(row);val r=Rect(g.x(live?.start?:exact.startTick),y+8.dp.toPx(),g.x(live?.end?:exact.endTick),y+g.row-8.dp.toPx())
                                 if(r.right>=0&&r.left<=size.width&&r.bottom>=0&&r.top<=size.height){
@@ -1352,15 +1355,13 @@ internal fun ArrangementScreen(
                         }
                         val copied=ghostDrag?:pasteVisual
                         if(copied!=null){
-                            val row=lanes.indexOfFirst{it.id==copied.trackId}
+                            val rows=overlayRows.value
+                            val row=rows.displayRow(copied.trackId)
                             val ink=if(copied.valid==false)Color(0xFFD58D83)else Color.White
                             val outline=Stroke(1.5.dp.toPx(),pathEffect=PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(),3.dp.toPx())))
                             if(row>=0){
-                                val sourceRow=model.tracks.indexOfFirst{it.id==copied.trackId}
-                                fun displayRow(offset:Int):Int {
-                                    val id=model.tracks.getOrNull(sourceRow+offset)?.id?:return -1
-                                    return lanes.indexOfFirst{it.id==id}
-                                }
+                                val sourceRow=rows.sourceRow(copied.trackId)
+                                fun displayRow(offset:Int)=rows.relativeRow(sourceRow,offset)
                                 if(copied.clip||copied.frame){
                                     for(offset in 0..copied.rowSpan){
                                         val r=displayRow(offset)

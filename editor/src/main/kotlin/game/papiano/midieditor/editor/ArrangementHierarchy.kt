@@ -4,6 +4,7 @@ import game.papiano.midieditor.midi.MidiClip
 import game.papiano.midieditor.midi.MidiMessage
 import game.papiano.midieditor.midi.MidiPastePlan
 import game.papiano.midieditor.midi.MidiProject
+import game.papiano.midieditor.midi.MidiTrack
 
 internal data class ArrangementLane(val id:Long,val name:String,val channelNumbers:List<Int>,
     val inlinePedal:Int?=null,val pedalChannel:Int?=inlinePedal,val headerChannel:Int?=null) {
@@ -13,6 +14,17 @@ internal data class ArrangementLane(val id:Long,val name:String,val channelNumbe
     // Note drops, however, must remain restricted to note tracks.
     val clipRow:Boolean get()=!channelOnly && inlinePedal==null && channelNumbers.isNotEmpty()
     val noteRow:Boolean get()=clipRow && pedalChannel==null
+}
+
+/** Source MTrk order and displayed channel/automation order differ. Build indices once for a
+ * visible selection/clipboard rather than scanning every lane for every ghost note and frame. */
+internal class ArrangementRowPositions(private val tracks:List<MidiTrack>, lanes:List<ArrangementLane>){
+    private val source=buildMap { tracks.forEachIndexed { i,t->putIfAbsent(t.id,i) } }
+    private val displayed=buildMap { lanes.forEachIndexed { i,t->putIfAbsent(t.id,i) } }
+    fun displayRow(id:Long?)=displayed[id]?:-1
+    fun sourceRow(id:Long)=source[id]?:-1
+    fun relativeRow(base:Int,offset:Int):Int =
+        if(base<0) -1 else tracks.getOrNull(base+offset)?.let{displayRow(it.id)}?:-1
 }
 
 /** A track-open command is navigation, not a timeline hit or a request to create a clip. */
