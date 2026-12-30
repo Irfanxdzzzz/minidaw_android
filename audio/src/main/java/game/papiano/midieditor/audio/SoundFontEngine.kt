@@ -28,7 +28,7 @@ internal object NativeAudio {
 /**
  * One real SF2 sample bank with independent channels, plus an internal drum click channel.
  * Native AAudio output is preferred; AudioTrack is the compatibility fallback.
- * MP3 export uses a separate offline instance of this same bank. Keep sound I/O off the UI thread.
+ * Audio export uses a separate offline instance of this same bank. Keep sound I/O off the UI thread.
  */
 class SoundFontEngine(context: Context) : Closeable {
     private val app = context.applicationContext
@@ -83,8 +83,13 @@ class SoundFontEngine(context: Context) : Closeable {
 
     fun renderMp3(project:game.papiano.midieditor.midi.MidiProject, muted:Set<Long>, target:File,
                   checkActive:()->Unit, report:(Int)->Unit) {
-        try { OfflineMp3.write(project,muted,bundledBankFile(),target,checkActive,report) }
-        catch(e:LinkageError){ throw IllegalStateException("MP3 encoder unavailable on this device",e) }
+        renderAudio(AudioExportFormat.MP3,project,muted,target,checkActive,report)
+    }
+
+    fun renderAudio(format:AudioExportFormat, project:game.papiano.midieditor.midi.MidiProject,
+                    muted:Set<Long>, target:File, checkActive:()->Unit, report:(Int)->Unit) {
+        try { OfflineAudio.write(format,project,muted,bundledBankFile(),target,checkActive,report) }
+        catch(e:LinkageError){ throw IllegalStateException("$format renderer unavailable on this device",e) }
     }
 
     /**

@@ -123,11 +123,11 @@ internal val gmInstruments = listOf(
 /** View density is measured in dp. The roll spans at most 64 pitches. A song
  * overview may fit the complete arrangement, beyond the ordinary 12 dp per beat.
  * Keep navigation extent separate: long projects remain freely pannable. */
-internal data class ZoomWindow(val widthDp:Float,val heightDp:Float,val songEnd:Long?=null){
+internal data class ZoomWindow(val widthDp:Float,val heightDp:Float,val songEnd:Long?=null,val clipLength:Long?=null){
     fun maxSpan(ppq:Int):Double {
         val beat=ppq.coerceAtLeast(1).toDouble()
         val ordinary=beat*(widthDp/12f).toDouble().coerceIn(4.0,256.0)
-        return songEnd?.let{maxOf(ordinary,beat*128.0,it.toDouble()+beat*4.0)}?:ordinary
+        return songEnd?.let{maxOf(ordinary,beat*128.0,it.toDouble()+beat*4.0)}?:maxOf(ordinary,clipLength?.toDouble()?:0.0)
     }
     fun minSpan(ppq:Int)=ppq.coerceAtLeast(1)*((widthDp/260f).toDouble().coerceIn(.5,8.0))
     val maxPitches get()=64.0
@@ -147,7 +147,7 @@ internal data class RollViewport(
         return copy(top=top+(rows-pitches)*.5,pitches=rows,window=next)
     }
     fun clamped(ppq:Int,duration:Long,minimumLeft:Double=0.0):RollViewport{
-        val extent=maxOf(ppq*4096.0,duration.toDouble()+ppq*16.0)
+        val extent=maxOf(ppq*4096.0,duration.toDouble()+ppq*16.0,window?.clipLength?.toDouble()?:0.0)
         val time=span.coerceIn((window?.minSpan(ppq)?: (ppq/2.0)).coerceAtLeast(1.0),minOf(extent,window?.maxSpan(ppq)?:extent))
         val pitch=pitches.coerceIn(window?.minPitches?:8.0,window?.maxPitches?:64.0)
         return copy(left=left.coerceIn(minimumLeft,(extent-time).coerceAtLeast(minimumLeft)),
@@ -155,7 +155,7 @@ internal data class RollViewport(
     }
     fun transform(previousX:Double,previousY:Double,currentX:Double,currentY:Double,
                   zoomX:Double,zoomY:Double,ppq:Int,duration:Long,minimumLeft:Double=0.0):RollViewport {
-        val extent=maxOf(ppq*4096.0,duration.toDouble()+ppq*16.0)
+        val extent=maxOf(ppq*4096.0,duration.toDouble()+ppq*16.0,window?.clipLength?.toDouble()?:0.0)
         val newSpan=(span/zoomX.coerceIn(.25,4.0)).coerceIn((window?.minSpan(ppq)?: (ppq/2.0)).coerceAtLeast(1.0),minOf(extent,window?.maxSpan(ppq)?:extent))
         val newPitches=(pitches/zoomY.coerceIn(.25,4.0)).coerceIn(window?.minPitches?:8.0,window?.maxPitches?:64.0)
         // Time increases right. Pitch decreases downward. Preserve both coordinates beneath
@@ -208,10 +208,34 @@ internal fun sourceWorkspaceViewport(v:RollViewport,offset:Long,ppq:Int,duration
     val limit=maxOf(minLeft,0x0fffffffL.toDouble()-offset-base.span)
     return base.copy(left=v.left.coerceIn(minLeft,limit))
 }
+/** A source editor may be looking well beyond the last event (or before source zero
+ * after moving a clip). Its navigation limits are project ticks, not audio duration. */
+internal fun RollViewport.sourceTransform(oldX:Double,oldY:Double,newX:Double,newY:Double,
+    scaleX:Double,scaleY:Double,ppq:Int,offset:Long):RollViewport {
+    val limit=(0x0fffffffL-offset).coerceAtLeast(0L)
+    return sourceWorkspaceViewport(transform(oldX,oldY,newX,newY,scaleX,scaleY,ppq,limit,-offset.toDouble()),offset,ppq,limit)
+}
+
+/** Explicit overview, never applied as an automatic side effect of entering a clip. */
+internal fun RollViewport.fitSourceClip(clip:MidiClip,ppq:Int):RollViewport {
+    val width=clip.endTick-clip.startTick
+    return sourceWorkspaceViewport(copy(left=clip.startTick.toDouble()-clip.offset,
+        span=width.toDouble(),window=window?.copy(clipLength=width)),clip.offset,ppq,width)
+}
+
 internal fun RollViewport.projectStart(offset:Long):Long =
     kotlin.math.floor(left+offset).toLong().coerceAtLeast(0L)
 internal fun RollViewport.projectEnd(offset:Long):Long =
     kotlin.math.ceil(left+span+offset).toLong().coerceAtLeast(projectStart(offset)+1L)
+
+/** Both endpoints are SOURCE coordinates. v.endTick clamps empty negative-time
+ * note queries to zero; using it for grid painting would traverse a moved clip's
+ * entire offset on every frame. Work here depends on visible width only. */
+internal fun RollViewport.sourceGridLines(offset:Long,step:Long):LongProgression {
+    require(step>0)
+    val first=projectStart(offset)/step*step-offset
+    return first..(projectEnd(offset)-offset) step step
+}
 
 /** Never draw sub-pixel grids/labels at very distant zoom. The step remains beat/subdivision aligned. */
 internal fun adaptiveGridStep(ppq:Int,grid:Long,span:Double,width:Float,minSpacing:Float):Long {

@@ -55,4 +55,30 @@ class StagedMidiExportsTest {
         assertEquals(listOf(success.token+".mp3"),dir.list()!!.toList())
         cold.discard(success.token);assertTrue(dir.listFiles()!!.isEmpty())
     }
+    @Test fun wavCancellationNeverPublishesPartialAndRepeatedExportWorks() {
+        val dir=temp.newFolder("wav")
+        val store=StagedMidiExports(dir)
+        val fmt=game.papiano.midieditor.audio.AudioExportFormat.WAV
+        val older=store.prepare(MidiProject.blank("Keep MIDI"))
+        val bytes=java.nio.ByteBuffer.allocate(124).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray());putInt(116);put("WAVEfmt ".toByteArray());putInt(16)
+            putShort(1);putShort(2);putInt(48000);putInt(192000);putShort(4);putShort(16)
+            put("data".toByteArray());putInt(80)
+        }.array()
+        assertTrue(runCatching { store.prepareAudio("cancel",fmt){
+            it.writeBytes(bytes);throw java.util.concurrent.CancellationException()
+        }}.exceptionOrNull() is java.util.concurrent.CancellationException)
+        assertTrue(runCatching { store.prepareAudio("bad",fmt){it.writeBytes(ByteArray(44))} }.isFailure)
+        assertEquals(listOf(older.token+".mid"),dir.list()!!.toList())
+        val wav=store.prepareAudio("Take.wav",fmt){it.writeBytes(bytes)}
+        assertEquals("Take.wav",wav.fileName); assertEquals(fmt,wav.audioFormat)
+        val cold=StagedMidiExports(dir)
+        assertArrayEquals(bytes,cold.open(wav.token).use { it.readBytes() })
+        assertTrue(runCatching{cold.open(wav.token,"mp3").close()}.isFailure)
+        dir.resolve(wav.token+".wav").appendBytes(byteArrayOf(1))
+        assertTrue(runCatching{cold.open(wav.token,"wav").close()}.isFailure)
+        cold.discard(wav.token)
+        assertTrue(runCatching{cold.open(wav.token).close()}.isFailure)
+        assertTrue(cold.open(older.token).use{it.read()>0})
+    }
 }

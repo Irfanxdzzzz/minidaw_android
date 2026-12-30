@@ -211,6 +211,7 @@ class ProjectFlowTest {
         compose.onNodeWithText("SoundFont",substring=true).assertDoesNotExist()
         compose.onNodeWithText("Export MIDI").performScrollTo().assertIsDisplayed().assertHasClickAction()
         compose.onNodeWithText("Export MP3").performScrollTo().assertIsDisplayed().assertHasClickAction()
+        compose.onNodeWithText("Export WAV").performScrollTo().assertIsDisplayed().assertHasClickAction()
         compose.onNodeWithContentDescription("Close menu").performClick()
         awaitWorkspace()
         // The first project screen is arrangement, not the note editor.

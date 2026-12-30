@@ -210,11 +210,18 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMult
     val exportMp3 = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/mpeg")) { uri ->
         model.finishExport(uri)
     }
+    val exportWav = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
+        model.finishExport(uri)
+    }
     val renderPercent by model.renderPercent.collectAsState()
     val readyExport = model.preparedExport
     LaunchedEffect(readyExport) {
         if (readyExport != null && model.markExportLaunched(readyExport)) {
-            try { (if(readyExport.fileName.endsWith(".mp3",true))exportMp3 else exportMidi).launch(readyExport.fileName) }
+            try { when {
+                readyExport.audioFormat == game.papiano.midieditor.audio.AudioExportFormat.WAV -> exportWav
+                readyExport.audioFormat == game.papiano.midieditor.audio.AudioExportFormat.MP3 -> exportMp3
+                else -> exportMidi
+            }.launch(readyExport.fileName) }
             catch (e: Exception) {
                 model.finishExport(null)
                 model.show("Cannot open the save picker. Your project is safe. Try exporting again.")
@@ -279,13 +286,14 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMult
                 onHome = model::home,
                 onExport = model::prepareExport,
                 onExportMp3 = model::prepareMp3,
+                onExportWav = model::prepareWav,
                 engine = model.engine
             )
         }
         }
         }
         renderPercent?.let { percent ->
-            DawModal("Rendering MP3", model::cancelRender, "Cancel", onConfirm=model::cancelRender,showCancel=false) {
+            DawModal("Rendering ${model.renderKind}", model::cancelRender, "Cancel", onConfirm=model::cancelRender,showCancel=false) {
                 Text("$percent%")
                 LinearProgressIndicator(progress={percent / 100f},modifier=Modifier.fillMaxWidth())
             }

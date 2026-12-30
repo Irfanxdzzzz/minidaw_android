@@ -1,5 +1,7 @@
 """Imported by the minified smoke only on its isolated CI emulator (no app test hooks)."""
 import hashlib
+import io
+import wave
 import json
 import pathlib
 import re
@@ -10,7 +12,7 @@ import uuid
 import xml.etree.ElementTree as ET
 
 def run(command, bounds, node, tap, evidence, out, package, device_xml):
-    """Two CreateDocument exports from the same edited project; only second loses its PID."""
+    """Open actual DocumentsUI; verify normal MIDI and recovered MIDI and WAV after process death."""
     stamp = uuid.uuid4().hex[:14]
     old_pid = command('shell','pidof','-s',package).strip()
     assert old_pid.isdecimal(), 'No MiniDAW PID before picker test'
@@ -139,12 +141,14 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
             value='Metadata unavailable: '+str(exc)
         (out/f'picker-{label}-media.txt').write_text(value+'\n')
 
-    def save(label, kill_process):
+    def save(label, kill_process, ext="mid"):
+        prior_pid=pid()
+        assert prior_pid.isdecimal()
         stem=f'MiniDAW-Picker-{stamp}-{label}'
-        name=f'{stem}.mid'
+        name=f'{stem}.{ext}'
         assert not matching_download_names(stem), 'Unexpected existing synthetic export destination'
         tap('Project menu')
-        command('shell','input','tap',*(str(x) for x in node('Export MIDI',prefix=True)))
+        command('shell','input','tap',*(str(x) for x in node('Export WAV' if ext=='wav' else 'Export MIDI',prefix=True)))
         field=os_control(name_field,'editable filename')
         # Resolve the known DocumentsUI Downloads root. Do not touch any unrelated file.
         click(os_control(lambda n: n.get('content-desc','').lower() in
@@ -171,7 +175,7 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
         dismiss_filename_ime(name,label)
         os_control(save_button,'unobscured Save button')
         resumed=foreground_picker(label+'-before-save')
-        assert pid()==old_pid, 'Baseline process unexpectedly changed before Save'
+        assert pid()==prior_pid, 'Baseline process unexpectedly changed before Save'
         if kill_process:
             # PID must actually disappear with DocumentsUI still the foreground surface.
             # am kill (not force-stop) keeps the task, ActivityResult and destination permission.
@@ -193,7 +197,7 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
         # A still-visible OS picker or unexpected process replacement is not success.
         try:
             new_pid=await_pid(lambda p:p.isdecimal() and
-                              ((p!=old_pid) if kill_process else (p==old_pid)),
+                              ((p!=prior_pid) if kill_process else (p==prior_pid)),
                               'Result did not launch expected process')
             if kill_process:
                 node('New project')
@@ -211,7 +215,14 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
         while time.monotonic()<end:
             try:
                 data=command('exec-out','cat',path,binary=True)
-                if len(data)>=22 and data[:4]==b'MThd' and int.from_bytes(data[4:8],'big')==6:
+                if ext=='wav' and len(data)>=48 and data[:4]==b'RIFF' and data[8:12]==b'WAVE' and int.from_bytes(data[4:8],'little')+8==len(data):
+                    with wave.open(io.BytesIO(data),'rb') as audio:
+                        assert (audio.getnchannels(),audio.getsampwidth(),audio.getframerate())==(2,2,48000)
+                        frames=audio.getnframes()
+                        pcm=audio.readframes(frames)
+                        assert len(pcm)==frames*4 and any(pcm), 'WAV did not preserve the edited note'
+                    break
+                if ext=='mid' and len(data)>=22 and data[:4]==b'MThd' and int.from_bytes(data[4:8],'big')==6:
                     tracks=int.from_bytes(data[10:12],'big');pos=14
                     for _ in range(tracks):
                         if data[pos:pos+4]!=b'MTrk' or pos+8>len(data): break
@@ -226,13 +237,13 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
             media_metadata(stem,label)
             (out/f'picker-{label}-filenames.json').write_text(json.dumps({
                 'required': name,'observed':observed},indent=2)+'\n')
-            raise AssertionError(f'No complete MIDI at exact Downloads path: {name}; matching names: {observed}')
+            raise AssertionError(f'No complete {ext} at exact Downloads path: {name}; matching names: {observed}')
         observed=matching_download_names(stem)
         media_metadata(stem,label)
         assert observed==[name], f'Unexpected destination filenames: {observed}; wanted {name}'
         (out/f'picker-{label}-filenames.json').write_text(json.dumps({
             'required':name,'observed':observed,'bytes':len(data)},indent=2)+'\n')
-        dest=out/f'picker-{label}.mid'
+        dest=out/f'picker-{label}.{ext}'
         dest.write_bytes(data)
         return dest,new_pid
 
@@ -252,3 +263,9 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
             'sha256':hashlib.sha256(recovered.read_bytes()).hexdigest(),'independent_decode':parsed.stdout.strip()}
     (out/'export-picker-process-result.json').write_text(json.dumps(result,indent=2)+'\n')
     print('Actual CreateDocument result survived background process death:',result,flush=True)
+
+    command('shell','input','tap',*(str(x) for x in node('Untitled',prefix=True)))
+    node('MIDI arrangement.', prefix=True)
+    wav,restored_pid=save('wav-recovered',True,'wav')
+    node('New project')
+    print('Actual CreateDocument WAV survived background process death:',wav.stat().st_size,'bytes; restored PID',restored_pid,flush=True)

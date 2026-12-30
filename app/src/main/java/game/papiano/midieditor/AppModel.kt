@@ -11,6 +11,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import game.papiano.midieditor.audio.SoundFontEngine
+import game.papiano.midieditor.audio.AudioExportFormat
 import game.papiano.midieditor.midi.MidiCodec
 import game.papiano.midieditor.midi.MidiProject
 import game.papiano.midieditor.midi.PendingChannelTake
@@ -110,34 +111,39 @@ class AppModel(application: Application, private val exportState: SavedStateHand
     internal var preparedExport by mutableStateOf<ExportRequest?>(null)
         private set
     private val pickerKindKey = "minidaw-created-document-kind"
-    private var mp3Job:Job? = null
+    private var renderJob:Job? = null
     internal val renderPercent = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
-    fun cancelRender(){ mp3Job?.cancel() }
-    fun prepareMp3(mutedTrackIds:Set<Long>) {
+    fun cancelRender(){ renderJob?.cancel() }
+    internal var renderKind by mutableStateOf(AudioExportFormat.MP3)
+        private set
+    fun prepareMp3(mutedTrackIds:Set<Long>) = prepareAudio(AudioExportFormat.MP3,mutedTrackIds)
+    fun prepareWav(mutedTrackIds:Set<Long>) = prepareAudio(AudioExportFormat.WAV,mutedTrackIds)
+    private fun prepareAudio(format:AudioExportFormat,mutedTrackIds:Set<Long>) {
         val snapshot=working?.project ?: return show("Open a project first.")
         if(busy || preparedExport!=null || exportState.get<String>(pickerTokenKey)!=null)
             return show("Finish the current operation first.")
         val muted=mutedTrackIds.toSet()
         operationBusy=true
+        renderKind=format
         renderPercent.value=0
-        mp3Job=viewModelScope.launch {
+        renderJob=viewModelScope.launch(start=kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             var pending:ExportRequest?=null
             try {
                 val result=withContext(Dispatchers.IO) {
                     val job=currentCoroutineContext()
-                    exportFiles.prepareMp3(snapshot.name) { file ->
-                        engine.renderMp3(snapshot,muted,file,{job.ensureActive()},{renderPercent.value=it})
+                    exportFiles.prepareAudio(snapshot.name,format) { file ->
+                        engine.renderAudio(format,snapshot,muted,file,{job.ensureActive()},{renderPercent.value=it})
                     }.also { pending=it }
                 }
                 preparedExport=result
                 pending=null
             } catch(e:CancellationException) { throw e }
-            catch(e:Exception){ show("MP3 export failed: "+(e.message ?: "Cannot render project")) }
+            catch(e:Exception){ show("$format export failed: "+(e.message ?: "Cannot render project")) }
             finally {
                 pending?.let { item -> withContext(NonCancellable+Dispatchers.IO){exportFiles.discard(item.token)} }
                 renderPercent.value=null
                 operationBusy=false
-                mp3Job=null
+                renderJob=null
             }
         }
     }
@@ -328,7 +334,7 @@ class AppModel(application: Application, private val exportState: SavedStateHand
      * The restored ActivityResultRegistry can deliver to a brand-new AppModel at Home. */
     internal fun markExportLaunched(request: ExportRequest): Boolean {
         if (preparedExport != request || exportState.get<String>(pickerTokenKey) != null) return false
-        exportState[pickerKindKey] = if(request.fileName.endsWith(".mp3",true))"MP3" else "MIDI"
+        exportState[pickerKindKey] = request.audioFormat?.name ?: "MIDI"
         exportState[pickerTokenKey] = request.token
         preparedExport = null
         return true
@@ -351,7 +357,7 @@ class AppModel(application: Application, private val exportState: SavedStateHand
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    exportFiles.open(token).use { input ->
+                    exportFiles.open(token,when(kind){"MIDI"->"mid";"MP3"->"mp3";"WAV"->"wav";else->"invalid"}).use { input ->
                         val output = resolver.openOutputStream(uri, "wt") ?: error("Cannot create output file")
                         output.use { input.copyTo(it); it.flush() }
                     }

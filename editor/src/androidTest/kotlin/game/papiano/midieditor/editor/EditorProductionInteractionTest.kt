@@ -3098,6 +3098,73 @@ class EditorProductionInteractionTest {
             samples[2]<samples.first()*.93 && samples.last()>samples[2]*1.08)
     }
 
+    @Test fun heldVelocityPinchAndRollPinchShareEveryFrameWithoutEditing(){
+        enter(secondNote=true)
+        desc("Swipe up to show velocity lane").performClick()
+        val lane=desc("Velocity lane.");awaitDesc("Velocity lane.")
+        val before=changed.get();val bytes=MidiCodec.write(before)
+        fun aligned(){
+            val a=visible(roll);val b=visible(lane)
+            assertEquals(a.left,b.left,1e-6);assertEquals(a.span,b.span,1e-6)
+            assertEquals(a.gutter,b.gutter,1f)
+            assertSame(before,changed.get())
+        }
+        livePinch(lane){aligned()}
+        livePinch(roll){aligned()}
+        assertArrayEquals(bytes,MidiCodec.write(changed.get()))
+        desc("Undo").assertIsNotEnabled()
+    }
+
+    @Test fun velocityStrokeThenSecondContactAcrossPanesCancelsUntilAllFingersUp(){
+        enter();desc("Swipe up to show velocity lane").performClick()
+        val lane=desc("Velocity lane.");awaitDesc("Velocity lane.")
+        val stage=rule.onNodeWithTag("evidence-stage")
+        val sb=stage.fetchSemanticsNode().boundsInRoot
+        val lb=lane.fetchSemanticsNode().boundsInRoot
+        val rb=roll.fetchSemanticsNode().boundsInRoot
+        val before=changed.get();val view=visible(lane)
+        val bar=lb.left-sb.left+view.gutter+((before.notes().single().startTick-view.left)/view.span*(lb.width-view.gutter)).toFloat()
+        val first=Offset(bar,lb.top-sb.top+lb.height*.6f)
+        val second=Offset(rb.left-sb.left+rb.width*.80f,rb.top-sb.top+rb.height*.55f)
+        stage.performTouchInput{
+            down(0,first);advanceEventTime(170)
+            moveTo(0,first+Offset(0f,lb.height*.19f));advanceEventTime(50)
+            down(1,second);moveTo(1,second-Offset(rb.width*.16f,0f))
+        }
+        val zoomed=visible(lane)
+        assertTrue("Pinch must move the shared camera before release",zoomed.span>view.span*1.03)
+        assertEquals(visible(roll).span,zoomed.span,0.0)
+        assertSame(before,changed.get())
+        stage.performTouchInput{up(1);moveTo(0,first+Offset(30f,-6f));up(0)}
+        rule.waitForIdle()
+        assertSame("No note or velocity committed on final UP",before,changed.get())
+        desc("Undo").assertIsNotEnabled()
+        val after=visible(lane)
+        val noteX=after.gutter+((before.notes().single().startTick-after.left)/after.span*(lb.width-after.gutter)).toFloat()
+        lane.performTouchInput{click(Offset(noteX,height*.83f))}
+        rule.waitUntil(5000){changed.get()!==before}
+        assertTrue(changed.get().notes().single().velocity in 1..35)
+        desc("Undo").performClick()
+        rule.waitUntil(5000){changed.get().notes().single().velocity==before.notes().single().velocity}
+    }
+
+    @Test fun explicitFitClipShowsWholeLongClipWithoutChangingSong(){
+        val seed=MidiEditor(MidiProject.blank("Long clip beyond playback"))
+        val id=seed.project.tracks.first().id
+        seed.createClip(id,0L,480L*8192)
+        seed.insertNote(id,0,60,960,1200,99)
+        enter(initialFixture=seed.project)
+        val p=pianoRowPoint(1000);desc("MIDI arrangement.").performTouchInput{doubleClick(p)}
+        awaitDesc("Piano roll.")
+        assertTrue("Opening does not impose full overview",visible(roll).span<480L*8192)
+        desc("Editing tools").performClick()
+        rule.onNodeWithText("View").performScrollTo().performClick()
+        rule.onNodeWithText("Fit clip").performScrollTo().performClick()
+        val fitted=visible(roll)
+        assertEquals(0.0,fitted.left,0.0);assertEquals((480L*8192).toDouble(),fitted.span,0.0)
+        assertSame(seed.project,changed.get())
+    }
+
     private fun dominantInk(node:SemanticsNodeInteraction, first:Long, last:Long, top:Float, bottom:Float,
                             strong:Boolean, label:String):Int {
         val frame=node.captureToImage().asAndroidBitmap()

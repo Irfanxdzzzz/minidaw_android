@@ -418,6 +418,7 @@ internal fun PianoRollCanvas(
                 try{
                     while(last.pressed||pinched){
                         val event=awaitPointerEvent()
+                        if(event.changes.any{it.isConsumed}){cancelled=true;break}
                         val fingers=event.changes.filter{it.pressed}
                         if(fingers.size>=2){
                             pinched=true;ghostDrag.value=null
@@ -471,6 +472,7 @@ internal fun PianoRollCanvas(
             val quick=withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis){
                 while(!released&&!moved&&pair==null){
                     val e=awaitPointerEvent()
+                    if(e.changes.any{it.isConsumed}){initialCancelled=true;break}
                     val fingers=e.changes.filter{it.pressed}
                     if(fingers.size>=2){pair=fingers.take(2).map{it.position};e.changes.forEach{it.consume()};break}
                     val c=e.changes.firstOrNull{it.id==first.id}
@@ -568,6 +570,7 @@ internal fun PianoRollCanvas(
                 }
                 while(last.pressed||pair!=null){
                     val e=awaitPointerEvent()
+                    if(e.changes.any{it.isConsumed}){cancelled=true;break}
                     val fingers=e.changes.filter{it.pressed}
                     if(fingers.size>=2){
                         val now=fingers.take(2).map{it.position}
@@ -727,15 +730,12 @@ internal fun PianoRollCanvas(
             }
             bodyPaint.color=0xFF101010.toInt();native.drawRect(0f,0f,size.width,ruler,bodyPaint)
             val step=adaptiveGridStep(ppq,grid,v.span,g.gridWidth,with(den){11.dp.toPx()})
-            var tick=tickGridStart(v.projectStart(timelineOffset),step)-timelineOffset
-            while(tick<=v.endTick){
+            for(tick in v.sourceGridLines(timelineOffset,step)){
                 val x=g.x(tick)
                 if(x>=gutter&&x<=size.width){
                     bodyPaint.color=0xFF222222.toInt()
                     native.drawLine(x,ruler,x,size.height,bodyPaint)
                 }
-                if(tick>Long.MAX_VALUE-step)break
-                tick+=step
             }
             // Shared meter-aware bar marks; no beat/subdivision text. Measure actual label
             // widths against available viewport and clip, so dense zoom can never pile text up.
@@ -880,12 +880,12 @@ internal fun VelocityCanvas(
             if(old===pending.value)pending.value=null;prev=index}
     }
     Box(modifier.background(SurfaceDark).onSizeChanged{budget.intValue=(it.width/2).coerceIn(160,1000)}.semantics{
-        contentDescription="Velocity lane. Drag a bar vertically or draw across bars. Exact values in Edit notes."
+        contentDescription="Velocity lane. Drag a bar or draw across bars. Pinch with two fingers to zoom time. Exact values in Edit notes."
         editorViewport=EditorViewportEvidence(viewport.value.left,viewport.value.span,gutter,offset=timelineOffset)
     }
         .pointerInput(index,trackId,interaction,gutter,timeBounds){
             awaitEachGesture {
-                val down=awaitFirstDown(requireUnconsumed=false)
+                val down=awaitFirstDown(requireUnconsumed=true)
                 if(!writable||down.position.x<gutter)return@awaitEachGesture
                 val g=Metrics(viewport.value,size.width.toFloat(),size.height.toFloat(),gutter,0f)
                 val radius=with(den){14.dp.toPx()}
@@ -913,7 +913,7 @@ internal fun VelocityCanvas(
                 try{
                     while(true){
                         val e=awaitPointerEvent()
-                        if(e.changes.any{it.id!=down.id&&it.pressed}){cancelled=true;break}
+                        if(e.changes.any{it.isConsumed||it.id!=down.id&&it.pressed}){cancelled=true;break}
                         val next=e.changes.firstOrNull{it.id==down.id}
                         if(next==null||next.isConsumed){cancelled=true;break}
                         val x=time(next.position.x);val v=value(next.position.y)
@@ -948,8 +948,7 @@ internal fun VelocityCanvas(
             drawRect(Panel,Offset.Zero,Size(gutter,size.height))
             drawLine(Line,Offset(gutter,size.height*.5f),Offset(size.width,size.height*.5f))
             val step=adaptiveGridStep(ppq,ppq.toLong(),v.span,g.gridWidth,with(den){15.dp.toPx()})
-            var tick=tickGridStart(v.projectStart(timelineOffset),step)-timelineOffset
-            while(tick<=v.endTick){val x=g.x(tick);if(x>=gutter)drawLine(Line,Offset(x,0f),Offset(x,size.height));if(tick>Long.MAX_VALUE-step)break;tick+=step}
+            for(tick in v.sourceGridLines(timelineOffset,step)){val x=g.x(tick);if(x>=gutter&&x<=size.width)drawLine(Line,Offset(x,0f),Offset(x,size.height))}
             // The resize thumb occupies the middle of the gutter; do not overlap it when
             // the lane is shallow or text is enlarged. Edit notes always has exact values.
             if(size.height>=(laneLabel.fontSpacing+4.dp.toPx())*2+18.dp.toPx()){

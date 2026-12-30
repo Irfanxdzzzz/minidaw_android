@@ -13,7 +13,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [main, fix/arrangement-and-piano-roll, fix/editor-context-ownership, fix/compact-channel-workspace-dec30, fix/auto-expression-mp3-dec30]
+    branches: [main, fix/arrangement-and-piano-roll, fix/editor-context-ownership, fix/compact-channel-workspace-dec30, fix/auto-expression-mp3-dec30, fix/wav-and-zoom-dec30]
     paths:
       - ".github/workflows/build-android.yml"
 
@@ -196,14 +196,16 @@ jobs:
           if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then
             sudo apt-get -qq update && sudo apt-get -qq install -y ffmpeg
           fi
-          if timeout -k 2 30 "$adb" pull /sdcard/Download/minidaw-ui-evidence/mp3-fixtures "$out/mp3-fixtures" &&
-              python3 .github/scripts/verify-mp3-fixtures.py "$out/mp3-fixtures" > "$out/mp3-independent.txt" 2>&1; then
-            cat "$out/mp3-independent.txt"
-          else
-            cat "$out/mp3-independent.txt" 2>/dev/null || true
-            echo "::error::Actual MP3 export failed independent audio verification"
-            status=1
-          fi
+          for fmt in mp3 wav; do
+            if timeout -k 2 30 "$adb" pull "/sdcard/Download/minidaw-ui-evidence/$fmt-fixtures" "$out/$fmt-fixtures" &&
+                python3 .github/scripts/verify-mp3-fixtures.py "$out/$fmt-fixtures" "$fmt" > "$out/$fmt-independent.txt" 2>&1; then
+              cat "$out/$fmt-independent.txt"
+            else
+              cat "$out/$fmt-independent.txt" 2>/dev/null || true
+              echo "::error::Actual $fmt export failed independent audio verification"
+              status=1
+            fi
+          done
           # Test the same app on real adjusted Android display configurations, not just
           # a desktop mockup. Use the lightweight Activity smoke only; no 4K screenshots.
           # A subshell EXIT handler restores the disposable emulator for the R8 gate.
