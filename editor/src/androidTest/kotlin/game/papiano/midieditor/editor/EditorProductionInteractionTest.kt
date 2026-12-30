@@ -2559,8 +2559,59 @@ class EditorProductionInteractionTest {
         desc("Resize clip").performScrollTo().performClick()
         exactField("End tick").performScrollTo().performTextClearance()
         exactField("End tick").performTextInput("3360")
-        rule.onNodeWithText("Apply").assertIsDisplayed().assertIsEnabled().performClick()
-        rule.waitUntil(10_000){changed.get().clipsForTrack(id).single().endTick==3360L}
+        try {
+            val endField=exactField("End tick")
+            val exact3360=SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.EditableText,
+                androidx.compose.ui.text.AnnotatedString("3360"))
+            endField.assert(exact3360)
+            val automation=InstrumentationRegistry.getInstrumentation().uiAutomation
+            fun shell(cmd:String):String=android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                automation.executeShellCommand(cmd)).bufferedReader().use{it.readText()}
+            fun imeShown():Boolean? {
+                val flags=Regex("""\bmInputShown\s*=\s*(true|false)\b""").findAll(shell("dumpsys input_method"))
+                    .map{it.groupValues[1]}.toSet()
+                return flags.singleOrNull()?.let{it=="true"}
+            }
+            // On #82 Gboard was actually shown and the short native window
+            // entered the modal's deliberate whole-scroll layout. Text entry
+            // is not a guarantee that the confirmation footer is in view.
+            // Send Back only while the real keyboard is showing in this focused
+            // dialog, and never send it twice (the next Back exits the modal).
+            var requestedHide=false
+            var hiddenSamples=0
+            rule.waitUntil(10_000) {
+                val systemIme=imeShown()
+                val dialogIme=rule.runOnIdle {
+                    val decor=rule.activity.window.decorView
+                    val focused=android.view.inspector.WindowInspector.getGlobalWindowViews().singleOrNull{
+                        it!==decor&&it.isAttachedToWindow&&it.hasWindowFocus()&&it.isShown
+                    }
+                    focused?.let{androidx.core.view.ViewCompat.getRootWindowInsets(it)
+                        ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime())}
+                }
+                if(!requestedHide&&systemIme==true&&dialogIme==true){
+                    shell("input keyevent KEYCODE_BACK")
+                    requestedHide=true
+                }
+                hiddenSamples=if(systemIme==false&&dialogIme==false)hiddenSamples+1 else 0
+                hiddenSamples>=2
+            }
+            rule.onNodeWithText("Resize clip").assertIsDisplayed()
+            endField.assert(exact3360)
+            val apply=dialogAction("Apply")
+            if(!apply.isDisplayed())apply.performScrollTo()
+            apply.assertIsDisplayed().assertIsEnabled()
+            dialogEvidence("parked-resize-before-physical-apply")
+            assertSame(parked,changed.get())
+            val target=focusedDialogGeometry("Apply")
+            check(imeShown()==false){"IME returned before physical clip resize Apply"}
+            shell("input tap "+target.screenPoint.x.roundToInt()+" "+target.screenPoint.y.roundToInt())
+            rule.waitUntil(10_000){changed.get().clipsForTrack(id).single().endTick==3360L}
+        } catch(t:Throwable) {
+            runCatching{dialogEvidence("parked-resize-apply-failure")}
+            runCatching{rule.onRoot().printToLog("MiniDawParkedResize")}
+            throw t
+        }
         assertEquals(listOf(960L,2880L),audible());assertEquals(audible(),exported())
         assertEquals(2 to 2,rawNoteCounts(MidiCodec.write(changed.get())))
         // Undo only the extension first: the parked note is still present, never

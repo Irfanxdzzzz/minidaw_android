@@ -1,3 +1,4 @@
+# Handle the real numeric IME in the unchanged parked-copy UI test; repeat all production and A/B gates.
 # Repeat identical app/test/benchmark snapshot after CI 81 emulator disconnected (ADB 255) during minified WAV picker smoke.
 # Repeat identical app/test snapshot after CI 74 emulator disconnected during minified export smoke; all gates unchanged.
 # Recheck dedicated CC64 clip creation, real held pointer timing, and synchronized piano/velocity camera coordinates.
