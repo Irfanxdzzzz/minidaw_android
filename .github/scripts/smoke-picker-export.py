@@ -140,16 +140,20 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
         except (subprocess.CalledProcessError,subprocess.TimeoutExpired) as exc:
             value='Metadata unavailable: '+str(exc)
         (out/f'picker-{label}-media.txt').write_text(value+'\n')
+        return value
 
-    def save(label, kill_process, ext="mid"):
+    def save(label, kill_process, ext="mid", untouched_default=False):
         prior_pid=pid()
         assert prior_pid.isdecimal()
-        stem=f'MiniDAW-Picker-{stamp}-{label}'
+        stem='Untitled' if untouched_default else f'MiniDAW-Picker-{stamp}-{label}'
         name=f'{stem}.{ext}'
         assert not matching_download_names(stem), 'Unexpected existing synthetic export destination'
         tap('Project menu')
         command('shell','input','tap',*(str(x) for x in node('Export WAV' if ext=='wav' else 'Export MIDI',prefix=True)))
         field=os_control(name_field,'editable filename')
+        if untouched_default:
+            assert field.get('text')==name, ('Invalid original suggested title',field.get('text'),name)
+            capture_state('untouched-project-native-suggested-filename')
         # Resolve the known DocumentsUI Downloads root. Do not touch any unrelated file.
         click(os_control(lambda n: n.get('content-desc','').lower() in
                          ('show roots','open navigation drawer','show navigation drawer'),
@@ -166,9 +170,12 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
         os_control(lambda n:n.get('text')=='Downloads' and
                    n.get('resource-id','').endswith(':id/breadcrumb_text'), 'Downloads breadcrumb')
         # The exported document name is fixture-owned; never replace an existing user file.
-        click(field)
-        command('shell','input','keycombination','KEYCODE_CTRL_LEFT','KEYCODE_A')
-        command('shell','input','text',name)
+        if untouched_default:
+            assert field.get('text')==name, ('Suggested filename changed navigating to Downloads',field.get('text'))
+        else:
+            click(field)
+            command('shell','input','keycombination','KEYCODE_CTRL_LEFT','KEYCODE_A')
+            command('shell','input','text',name)
         save_button=lambda n:(n.get('text','').strip().upper()=='SAVE' or
                               n.get('content-desc','').strip().upper()=='SAVE' or
                               n.get('resource-id','').endswith(':id/button_save'))
@@ -239,7 +246,15 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
                 'required': name,'observed':observed},indent=2)+'\n')
             raise AssertionError(f'No complete {ext} at exact Downloads path: {name}; matching names: {observed}')
         observed=matching_download_names(stem)
-        media_metadata(stem,label)
+        metadata=media_metadata(stem,label)
+        if ext=="mid":
+            # Native local Downloads provider must classify every MIDI output,
+            # untouched, renamed, recovered and reimported, not merely save bytes.
+            deadline=time.monotonic()+10
+            while time.monotonic()<deadline and f'_display_name={name}, mime_type=audio/midi,' not in metadata:
+                time.sleep(.25)
+                metadata=media_metadata(stem,label)
+            assert f'_display_name={name}, mime_type=audio/midi,' in metadata,metadata
         assert observed==[name], f'Unexpected destination filenames: {observed}; wanted {name}'
         (out/f'picker-{label}-filenames.json').write_text(json.dumps({
             'required':name,'observed':observed,'bytes':len(data)},indent=2)+'\n')
@@ -250,7 +265,10 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
     # Existing R8 smoke already returned to the home screen and saved one synthetic note.
     command('shell','input','tap',*(str(x) for x in node('Untitled',prefix=True)))
     node('MIDI arrangement.', prefix=True)
+    untouched,_=save('untouched-default',False,untouched_default=True)
+    node('MIDI arrangement.', prefix=True)
     reference,_=save('normal',False)
+    assert untouched.read_bytes()==reference.read_bytes(), 'Untouched default filename produced different SMF bytes than manually renamed output'
     node('MIDI arrangement.', prefix=True)
     recovered,new_pid=save('recovered',True)
     node('New project')   # cold model starts at Home, must nevertheless handle restored result
@@ -258,7 +276,7 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
     assert reference.read_bytes()==recovered.read_bytes(), 'Process death changed exported SMF bytes'
     # Independent JDK reader, not the app's encoder/decoder.
     oracle=pathlib.Path(__file__).with_name('VerifyPickerMidi.java')
-    parsed=subprocess.run(['java',str(oracle),str(reference),str(recovered)],check=True,capture_output=True,text=True)
+    parsed=subprocess.run(['java',str(oracle),str(untouched),str(reference),str(recovered)],check=True,capture_output=True,text=True)
     result={'old_pid':int(old_pid),'new_pid':int(new_pid),'bytes':recovered.stat().st_size,
             'sha256':hashlib.sha256(recovered.read_bytes()).hexdigest(),'independent_decode':parsed.stdout.strip()}
     (out/'export-picker-process-result.json').write_text(json.dumps(result,indent=2)+'\n')
@@ -269,3 +287,27 @@ def run(command, bounds, node, tap, evidence, out, package, device_xml):
     wav,restored_pid=save('wav-recovered',True,'wav')
     node('New project')
     print('Actual CreateDocument WAV survived background process death:',wav.stat().st_size,'bytes; restored PID',restored_pid,flush=True)
+
+    # Actual minified app importer must accept the untouched .mid through the
+    # real file-type-filtered OpenDocument picker, without any filesystem rename.
+    command('shell','input','tap',*(str(x) for x in node('Import MIDI',prefix=True)))
+    click(os_control(lambda n:n.get('content-desc','').lower() in
+        ('show roots','open navigation drawer','show navigation drawer'),'import navigation drawer'))
+    download_hits=[n for n in os_nodes() if n.get('text')=='Downloads' and center(n)]
+    if len(download_hits)==1:click(download_hits[0])
+    else:click(os_control(lambda n:n.get('text')=='Downloads' and
+        (n.get('resource-id','').endswith(':id/title') or n.get('resource-id','').endswith(':id/root_title')),'import Downloads'))
+    item=os_control(lambda n:n.get('text') in ('Untitled.mid','Untitled') and
+        n.get('resource-id','').endswith(':id/title'),'exact untouched exported file')
+    capture_state('untouched-default-import-picker')
+    click(item)
+    node('MIDI arrangement.',prefix=True)
+    node('Track 1: Piano')
+    evidence('untouched-default-reimported-arrangement')
+    roundtrip,_=save('untouched-import-roundtrip',False)
+    parsed=subprocess.run(['java',str(oracle),str(untouched),str(roundtrip)],check=True,capture_output=True,text=True)
+    records=parsed.stdout.strip().splitlines()
+    assert len(records)==2 and records[0]==records[1], ('Reimported note properties differ',records)
+    (out/'untouched-default-roundtrip.json').write_text(json.dumps({
+        'name':'Untitled.mid','same_default_vs_renamed_smf':True,'native_midi_mime':True,
+        'actual_filtered_open_document_reimport': True,'independent_decode':records},indent=2)+'\n')

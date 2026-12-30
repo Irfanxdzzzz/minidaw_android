@@ -89,6 +89,12 @@ internal data class PasteVisual(val trackId:Long,val tick:Long,val key:Int,val n
 data class EditorViewportEvidence(val left:Double,val span:Double,val gutter:Float=0f,val ruler:Float=0f,val offset:Long=0L)
 val EditorViewportKey=SemanticsPropertyKey<EditorViewportEvidence>("Timeline viewport")
 internal var SemanticsPropertyReceiver.editorViewport by EditorViewportKey
+internal data class CopyTargetEvidence(val trackId:Long,val tick:Long,val key:Int,val duration:Long)
+internal val CopyTargetKey=SemanticsPropertyKey<CopyTargetEvidence>("Copy preview target")
+internal var SemanticsPropertyReceiver.copyTarget by CopyTargetKey
+internal val CopyPitchViewportKey=SemanticsPropertyKey<Pair<Double,Double>>("Copy pitch viewport")
+internal var SemanticsPropertyReceiver.copyPitchViewport by CopyPitchViewportKey
+internal fun PasteVisual.evidence()=CopyTargetEvidence(trackId,tick,key,duration)
 /** Selection affordance only: a compact edge notch, without changing the hit target. */
 internal fun DrawScope.resizeGrips(rect:Rect,ink:Color=Color.White){
     if(rect.width<=0f||rect.height<=0f)return
@@ -239,6 +245,7 @@ internal fun PianoRollCanvas(
     onSeek:(Long)->Unit,onAdd:(Int,Long)->Unit,onSelect:(Set<Long>)->Unit,
     onTransform:(Set<Long>,Long,Int,NoteTransform,(Boolean)->Unit)->Unit,onManipulate:()->Unit,onHold:(Long,Int,Float,Float)->Unit,
     onKeyDown:(Int)->Unit,onKeyUp:(Int)->Unit,onPlayNote:()->Unit,playbackNotes:MidiNoteIndex?,
+    onMoveAudition:(MidiNote,Int)->Unit={_,_->},onStopMoveAudition:()->Unit={},
     onViewportChanged:()->Unit,meters:List<Meter>,recordedPreview:()->List<NewMidiNote>,timelineOffset:Long=0L,velocityVisible:Boolean=false,
     pasteVisual:PasteVisual?=null,onPlacePaste:(Long,Int)->Unit={_,_->},onCancelPlacement:()->Unit={},contextShowing:Boolean=false,
     onResizeExact:()->Unit={},onSelectionFrame:(MidiSelectionBounds?)->Unit={},sourceOwner:LongRange?=null,isOwnedCopy:(MidiNote)->Boolean={false},otherTrackPlayback:MidiNoteIndex?=null
@@ -283,6 +290,7 @@ internal fun PianoRollCanvas(
     val select by rememberUpdatedState(onSelect);val edit by rememberUpdatedState(onTransform);val beginManipulation by rememberUpdatedState(onManipulate);val hold by rememberUpdatedState(onHold)
     val keyDown by rememberUpdatedState(onKeyDown)
     val keyUp by rememberUpdatedState(onKeyUp)
+    val playMoved by rememberUpdatedState(onMoveAudition);val stopMoved by rememberUpdatedState(onStopMoveAudition)
     val rollKeys=remember(trackId){mutableStateOf(emptySet<Int>())}
     val viewportChanged by rememberUpdatedState(onViewportChanged)
     val cursor by rememberUpdatedState(playheadProvider)
@@ -314,6 +322,7 @@ internal fun PianoRollCanvas(
     Box(modifier.background(SurfaceDark).onSizeChanged{budget.intValue=limitPreview((it.width-gutter).coerceAtLeast(1f),(it.height-ruler).coerceAtLeast(1f))}.semantics{
         contentDescription="Piano roll. Hold and drag to select an area; Editing tools has accessible controls."
         editorViewport=EditorViewportEvidence(viewport.value.left,viewport.value.span,gutter,ruler,timelineOffset)
+        pasteVisual?.let{copyTarget=it.evidence();copyPitchViewport=viewport.value.top to viewport.value.pitches}
         if(timeBounds!=null)stateDescription="Project ticks ${timeBounds.first+timelineOffset} to ${timeBounds.last+timelineOffset}, end exclusive"
         customActions=buildList {
             add(CustomAccessibilityAction("Play a piano key"){onPlayNote();true})
@@ -415,6 +424,7 @@ internal fun PianoRollCanvas(
                 val minTick=-timelineOffset
                 val maxTick=0x0fffffffL-timelineOffset
                 var targetTick=paste.tick;var targetKey=paste.key
+                var mode=CopyDragMode.UNDECIDED
                 try{
                     while(last.pressed||pinched){
                         val event=awaitPointerEvent()
@@ -435,8 +445,14 @@ internal fun PianoRollCanvas(
                         val p=event.changes.firstOrNull{it.id==first.id}
                         if(p==null||p.isConsumed){cancelled=true;break}
                         last=p
-                        if((p.position-origin).getDistance()>viewConfiguration.touchSlop)moved=true
-                        if(moved){
+                        if((p.position-origin).getDistance()>viewConfiguration.touchSlop&&!moved){
+                            moved=true
+                            mode=resolveCopyDrag(onGhost,p.uptimeMillis-first.uptimeMillis,viewConfiguration.longPressTimeoutMillis)
+                        }
+                        if(mode==CopyDragMode.PAN){
+                            viewport.value=base.view.sourceTransform(base.fx(origin.x),base.fy(origin.y),
+                                base.fx(p.position.x),base.fy(p.position.y),1.0,1.0,ppq,timelineOffset)
+                        }else if(mode==CopyDragMode.MOVE){
                             targetTick=(if(onGhost)paste.tick+(base.rawTickAt(p.position.x)-anchorTick).roundToLong()
                                 else base.rawTickAt(p.position.x).roundToLong()).coerceIn(minTick,maxTick)
                             targetKey=(if(onGhost)paste.key+base.keyAt(p.position.y)-anchorKey else base.keyAt(p.position.y)).coerceIn(0,127)
@@ -444,9 +460,9 @@ internal fun PianoRollCanvas(
                         }
                         p.consume()
                     }
-                    if(pinched)viewportChanged()
+                    if(pinched||mode==CopyDragMode.PAN)viewportChanged()
                     else if(!cancelled){
-                        if(moved){
+                        if(mode==CopyDragMode.MOVE){
                             val at=if(onGhost)paste.tick+MidiFrame.snapDelta(targetTick-paste.tick,grid)
                                 else snapTo((targetTick+timelineOffset).coerceAtLeast(0L),grid)-timelineOffset
                             place(at.coerceIn(minTick,maxTick),targetKey)
@@ -529,6 +545,8 @@ internal fun PianoRollCanvas(
             val allOwned=group!=null&&(group.ids.size==1&&group.preview.singleOrNull()?.let(ownerPredicate)==true||
                     group.ids.size>1&&group.ids.all{id->index.byId(id)?.let(ownerPredicate)==true})
             val gestureBounds=if(allOwned)(-timelineOffset)..(0x0fffffffL-timelineOffset) else timeBounds
+            val auditionNote=group?.takeIf{it.part==NoteTransform.MOVE&&it.ids.size==1&&it.frame==null}?.preview?.singleOrNull()
+            val audition=MoveAudition({pitch->auditionNote?.let{playMoved(it,pitch)}},{stopMoved()})
             fun moveTo(p:Offset,snapDrop:Boolean=false){
                 val groupNow=group?:return
                 // Keep the initial grab offset and follow the finger continuously. Snap a
@@ -541,6 +559,7 @@ internal fun PianoRollCanvas(
                 val minDelta=if(groupNow.part==NoteTransform.RIGHT)-maxOf(0L,groupNow.minDuration-1L) else (bounds?.first?:0L)-groupNow.minTick
                 val maxDelta=if(groupNow.part==NoteTransform.LEFT)maxOf(0L,groupNow.minDuration-1L) else (bounds?.last?:Long.MAX_VALUE)-groupNow.maxTick
                 moveNote.value=DragDraft(groupNow,delta.coerceIn(minDelta,maxDelta),pitch)
+                if(!snapDrop&&auditionNote!=null)audition.update(auditionNote.key+pitch)
             }
             val onRuler=onRulerAtDown&&pair==null
             val seeking=ownsScrub&&pair==null
@@ -575,7 +594,7 @@ internal fun PianoRollCanvas(
                     if(fingers.size>=2){
                         val now=fingers.take(2).map{it.position}
                         val old=pair
-                        transformed=true;liveFrame.value=null;moveNote.value=null;draftSeek.value=null
+                        transformed=true;liveFrame.value=null;moveNote.value=null;draftSeek.value=null;audition.clear()
                         val delta=now[1]-now[0]
                         if(pinchAxis==null)pinchAxis=rollPinchAxis(delta.x,delta.y)
                         if(old!=null)pinch(old,now,checkNotNull(pinchAxis))
@@ -660,7 +679,7 @@ internal fun PianoRollCanvas(
                 }
             } finally{
                 if(cancelled&&onRuler&&panned&&!transformed)viewport.value=base.view
-                liveFrame.value=null;moveNote.value=null;draftSeek.value=null
+                audition.clear();liveFrame.value=null;moveNote.value=null;draftSeek.value=null
             }
         }
     }){

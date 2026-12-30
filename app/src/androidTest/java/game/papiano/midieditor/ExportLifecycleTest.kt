@@ -102,6 +102,51 @@ class ExportLifecycleTest {
         } finally {ui.runOnIdle{a.clear();b.clear();c.clear()};resolver.delete(target,null,null)}
     }
 
+    @Test fun unsupportedProviderTitleWarnsButKeepsExactWrittenMidiAndProject() {
+        val owner=ViewModelStore()
+        val state=SavedStateHandle()
+        val source=ui.runOnIdle{fresh(state,owner)}
+        val badName="Unsupported-"+System.nanoTime()+".txt"
+        val target=checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,ContentValues().apply{
+            put(MediaStore.MediaColumns.DISPLAY_NAME,badName)
+            put(MediaStore.MediaColumns.MIME_TYPE,"text/plain")
+            put(MediaStore.MediaColumns.RELATIVE_PATH,"Download/MiniDAW-instrumentation/")
+        }))
+        var projectId:String?=null
+        fun displayName():String=checkNotNull(resolver.query(target,arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),null,null,null)).use{
+            check(it.moveToFirst());it.getString(0)
+        }
+        try{
+            assertEquals(badName,displayName())
+            ui.runOnIdle{source.create("Untitled")}
+            ui.waitUntil(20_000){ui.runOnIdle{source.current!=null&&!source.busy}}
+            projectId=ui.runOnIdle{checkNotNull(source.current).id}
+            val edit=MidiEditor(MidiProject.blank("Untitled"))
+            edit.insertNote(edit.project.tracks.first().id,0,60,0,480,100)
+            val original=edit.project
+            ui.runOnIdle{source.update(original);source.prepareExport()}
+            ui.waitUntil(20_000){ui.runOnIdle{source.preparedExport!=null}}
+            ui.runOnIdle{
+                val request=checkNotNull(source.preparedExport)
+                assertEquals("Untitled.mid",request.fileName)
+                assertTrue(source.markExportLaunched(request))
+                source.finishExport(target)
+            }
+            ui.waitUntil(20_000){ui.runOnIdle{!source.busy&&source.message.orEmpty().contains("filename could not be confirmed as .mid")}}
+            assertEquals("Unsupported provider must not be blindly renamed",badName,displayName())
+            assertArrayEquals(MidiCodec.write(original),bytes(target))
+            ui.runOnIdle{assertEquals(original,source.editorSnapshot());source.home()}
+            ui.waitUntil(20_000){ui.runOnIdle{source.current==null&&!source.busy}}
+        }finally{
+            if(projectId!=null&&ui.runOnIdle{source.current==null&&!source.busy}){
+                ui.runOnIdle{source.delete(checkNotNull(projectId))}
+                ui.waitUntil(20_000){ui.runOnIdle{!source.busy}}
+            }
+            ui.runOnIdle{owner.clear()}
+            resolver.delete(target,null,null)
+        }
+    }
+
     @Test fun realMp3RendersToPrivateSnapshotThenSavesThroughColdOwner() = realAudioThroughColdOwner(false)
     @Test fun realWavRendersToPrivateSnapshotThenSavesThroughColdOwner() = realAudioThroughColdOwner(true)
     private fun realAudioThroughColdOwner(wav:Boolean) {

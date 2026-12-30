@@ -47,7 +47,7 @@ internal class StagedMidiExports(private val directory: File) {
             if(format==AudioExportFormat.WAV) validateWav(partial)
             Files.move(partial.toPath(),file(id,format.extension).toPath(),StandardCopyOption.ATOMIC_MOVE)
         } finally { partial.delete() }
-        val base=ProjectStore.exportFileName(name).dropLast(4)
+        val base=ProjectStore.exportFileName(name).replace(Regex("(?i)\\.midi?$"),"")
         return ExportRequest(id,if(base.endsWith("."+format.extension,true))base else "$base.${format.extension}",format)
     }
     /** Open and validate before touching (opening/truncating) the provider's destination. */

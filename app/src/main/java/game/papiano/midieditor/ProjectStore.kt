@@ -278,9 +278,14 @@ class ProjectStore(private val directory: File) {
             .also { require(it.isNotBlank()) { "Enter a project name" } }
 
         fun exportFileName(name: String): String {
-            val base = normalizeName(name).replace(Regex("[\\\\/:*?\"<>|]"), "_")
-                .trim().trimEnd('.').ifBlank { "Project" }
-            return if (base.endsWith(".mid", ignoreCase = true)) base else "$base.mid"
+            // Projects with valid names keep their spelling. Avoid hidden extension-only
+            // filenames, and ensure a missing/legacy project label still has a MIDI basename.
+            val safe = name.trim().replace(Regex("[\\p{Cntrl}]"), "").trim().take(80)
+                .replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().trimEnd('.').trim()
+            val extension = Regex("(?i)\\.midi?$").find(safe)
+            val base = (if (extension==null) safe else safe.substring(0,extension.range.first))
+                .trim('.',' ').ifBlank { "Project" }
+            return base + (extension?.value ?: ".mid")
         }
     }
 }

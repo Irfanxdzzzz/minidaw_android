@@ -31,6 +31,7 @@ import game.papiano.midieditor.midi.MidiCodec
 import game.papiano.midieditor.midi.MidiMessage
 import game.papiano.midieditor.midi.MidiEditor
 import game.papiano.midieditor.midi.MidiProject
+import game.papiano.midieditor.midi.NoteTransform
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 import org.junit.After
@@ -2446,7 +2447,7 @@ class EditorProductionInteractionTest {
         assertSame(original,changed.get())
         roll.performTouchInput{click(body.middle)}
         awaitDesc("Copy");desc("Copy").performClick();awaitDesc("Cancel paste")
-        roll.performTouchInput{down(outside-Offset(0f,28f*pxPerDp));moveTo(outside);up()}
+        roll.performTouchInput{down(outside-Offset(0f,28f*pxPerDp));advanceEventTime(750);moveTo(outside);up()}
         rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
         assertNormal(960);desc("Confirm paste").performClick()
         rule.waitUntil(10_000){changed.get().notes().size==2 && rule.onAllNodesWithContentDescription("Confirm paste").fetchSemanticsNodes().isEmpty()}
@@ -2473,16 +2474,21 @@ class EditorProductionInteractionTest {
             awaitDesc("Cancel paste")
             desc("Cancel paste").assertIsDisplayed()
             desc("Set paste position").assertIsDisplayed()
-            desc("Confirm paste").assertIsDisplayed().assertIsNotEnabled()
+            desc("Confirm paste").assertIsDisplayed()
+            val proposed=roll.fetchSemanticsNode().config[CopyTargetKey]
+            val source=original.notes().single()
+            assertTrue("Initial duplicate preview must propose a different location",
+                proposed.tick!=source.startTick||proposed.key!=source.key)
             assertEquals(original,changed.get())
             assertEquals(1 to 1,rawNoteCounts(MidiCodec.write(changed.get())))
-            roll.performTouchInput{down(Offset(x,body.middle.y-30f*pxPerDp));moveTo(Offset(x,body.middle.y));up()}
+            roll.performTouchInput{down(Offset(x,body.middle.y-30f*pxPerDp));advanceEventTime(750);moveTo(Offset(x,body.middle.y));up()}
             rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
             rule.onNodeWithText("notes copied",substring=true).assertDoesNotExist()
         }
         stage()
         val distance=(960/v.span*w).toFloat()
-        roll.performTouchInput{down(Offset(x,body.middle.y));moveBy(Offset(distance,0f));up()}
+        val ghostMiddle=x+(120/v.span*w).toFloat()
+        roll.performTouchInput{down(Offset(ghostMiddle,body.middle.y));moveBy(Offset(distance,0f));up()}
         rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
         assertEquals(original,changed.get())
         visualEvidence("movable-ghost-before-confirm")
@@ -2490,7 +2496,7 @@ class EditorProductionInteractionTest {
         desc("Confirm paste").assertDoesNotExist()
         assertEquals(original,changed.get())
         stage()
-        roll.performTouchInput{down(Offset(x,body.middle.y));moveBy(Offset(distance,0f));up()}
+        roll.performTouchInput{down(Offset(ghostMiddle,body.middle.y));moveBy(Offset(distance,0f));up()}
         rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().isNotEmpty()}
         visualEvidence("movable-ghost-visible-confirm-controls")
         desc("Confirm paste").performTouchInput{click(center)}
@@ -2504,6 +2510,86 @@ class EditorProductionInteractionTest {
         desc("Undo").assertIsEnabled().performClick()
         rule.waitUntil(10_000){changed.get().notes()==original.notes()}
         assertEquals(1 to 1,rawNoteCounts(MidiCodec.write(changed.get())))
+    }
+
+    @Test fun singleNoteDragAuditionsOnlyActualPitchChangesAndReleases(){
+        val seed=MidiEditor(MidiProject.blank("Move monitor"))
+        val id=seed.addTrack("Strings",4,40)
+        seed.insertNote(id,4,60,960L,1920L,83)
+        val project=seed.project
+        val camera=androidx.compose.runtime.mutableStateOf(RollViewport(0.0,3840.0,72.0,24.0))
+        val events=mutableListOf<String>()
+        var transforms=0
+        rule.setContent {
+            MaterialTheme(colorScheme=darkColorScheme()){
+                Box(Modifier.fillMaxSize().testTag("evidence-stage")){
+                    val interaction=androidx.compose.runtime.remember{RollInteraction()}
+                    PianoRollCanvas(Modifier.fillMaxSize(),project.noteIndex,id,false,emptySet(),trackColor(0),
+                        camera,480,3840,120,0L..3840L,{0L},false,true,interaction,
+                        onSeek={},onAdd={_,_->error("Drag inserted a note")},onSelect={},
+                        onTransform={_,_,dk,part,done->assertEquals(NoteTransform.MOVE,part);assertEquals(2,dk);transforms++;done(false)},
+                        onManipulate={},onHold={_,_,_,_->},onKeyDown={},onKeyUp={},onPlayNote={},playbackNotes=null,
+                        onMoveAudition={note,pitch->events+="on "+note.channel+" "+pitch+" "+note.velocity},
+                        onStopMoveAudition={events+="off"},onViewportChanged={},meters=emptyList(),recordedPreview={emptyList()})
+                }
+            }
+        }
+        val body=waitForInk()
+        val geometry=visible(roll)
+        val height=roll.fetchSemanticsNode().boundsInRoot.height
+        val row=(height-geometry.ruler)/24f
+        roll.performTouchInput{down(body.middle);advanceEventTime(750);moveBy(Offset(width*.09f,0f))}
+        rule.runOnIdle{assertEquals(listOf("on 4 60 83"),events)}
+        roll.performTouchInput{moveBy(Offset(3f,0f));moveBy(Offset(0f,-2*row));moveBy(Offset(3f,0f))}
+        rule.runOnIdle{assertEquals(listOf("on 4 60 83","off","on 4 62 83"),events)}
+        roll.performTouchInput{up()}
+        rule.runOnIdle{
+            assertEquals(listOf("on 4 60 83","off","on 4 62 83","off"),events)
+            assertEquals(1,transforms)
+        }
+        assertEquals(60,project.notes().single().key)
+    }
+
+    @Test fun copyPreviewPanKeepsExactOffsetTargetAndOneUndo(){
+        enter(duration=240L)
+        val original=changed.get()
+        val body=waitForInk()
+        roll.performTouchInput{click(body.middle)}
+        awaitDesc("Copy");desc("Copy").performTouchInput{click(center)}
+        awaitDesc("Cancel paste")
+        val proposed=roll.fetchSemanticsNode().config[CopyTargetKey]
+        val source=original.notes().single()
+        assertTrue(proposed.tick>=source.endTick || proposed.key!=source.key)
+        assertSame(original,changed.get())
+        val before=visible(roll)
+        val beforePitch=roll.fetchSemanticsNode().config[CopyPitchViewportKey]
+        // Empty upper-right region deliberately away from the source and offset ghost.
+        roll.performTouchInput{
+            down(Offset(width*.85f,height*.25f))
+            moveBy(Offset(-width*.20f,height*.13f))
+            up()
+        }
+        val after=visible(roll)
+        assertEquals(before.span,after.span,0.01)
+        assertTrue("Empty drag should pan time while copy remains staged",after.left>before.left)
+        val afterPitch=roll.fetchSemanticsNode().config[CopyPitchViewportKey]
+        assertEquals(beforePitch.second,afterPitch.second,0.01)
+        assertTrue("Empty diagonal drag must pan pitch too",afterPitch.first>beforePitch.first)
+        assertEquals(proposed,roll.fetchSemanticsNode().config[CopyTargetKey])
+        assertSame(original,changed.get())
+        awaitDesc("Cancel paste")
+        // Exact proposal stays valid even if it is outside the newly panned viewport.
+        rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
+        desc("Confirm paste").performTouchInput{click(center)}
+        rule.waitUntil(10_000){changed.get().notes().size==2}
+        val duplicate=changed.get().notes().single{it.onEventId!=source.onEventId}
+        assertEquals(proposed.tick,duplicate.startTick)
+        assertEquals(proposed.key,duplicate.key)
+        assertEquals(source.velocity,duplicate.velocity);assertEquals(source.channel,duplicate.channel)
+        assertEquals(source.endTick-source.startTick,duplicate.endTick-duplicate.startTick)
+        desc("Undo").assertIsEnabled().performClick()
+        rule.waitUntil(10_000){changed.get().notes()==original.notes()}
+        assertArrayEquals(MidiCodec.write(original),MidiCodec.write(changed.get()))
     }
 
     @Test fun parkedCopyAtPhysicalOutsideTapDoesNotPlayUntilManualRightExtension(){
@@ -2530,7 +2616,7 @@ class EditorProductionInteractionTest {
         // toolbar, an exact-position shortcut or the first/last valid line.
         val dest=2880L
         assertTrue(x(dest)>x(1920)&&x(dest)<w+v.gutter)
-        roll.performTouchInput{down(Offset(x(dest),body.middle.y-30f*pxPerDp));moveTo(Offset(x(dest),body.middle.y));up()}
+        roll.performTouchInput{down(Offset(x(dest),body.middle.y-30f*pxPerDp));advanceEventTime(750);moveTo(Offset(x(dest),body.middle.y));up()}
         rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
         assertEquals(original,changed.get())
         desc("Confirm paste").performTouchInput{click(center)}
@@ -2643,7 +2729,7 @@ class EditorProductionInteractionTest {
             return (v.gutter+(t-v.left)/v.span*w).toFloat()
         }
         val destX=sourceX(1200L)
-        roll.performTouchInput{down(Offset(destX,body.middle.y-30f*pxPerDp));moveTo(Offset(destX,body.middle.y));up()}
+        roll.performTouchInput{down(Offset(destX,body.middle.y-30f*pxPerDp));advanceEventTime(750);moveTo(Offset(destX,body.middle.y));up()}
         rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
         desc("Confirm paste").performTouchInput{click(center)}
         rule.waitUntil(10_000){changed.get().notes().size==3}
@@ -2679,7 +2765,7 @@ class EditorProductionInteractionTest {
         desc("Copy clip").performScrollTo().performTouchInput{click(center)}
         awaitDesc("Cancel paste")
         assertEquals(original,changed.get())
-        timeline.performTouchInput{val x=((3840-v.left)/v.span*r.width).toFloat();down(Offset(x+28*pxPerDp,y));moveTo(Offset(x,y));up()}
+        timeline.performTouchInput{val x=((3840-v.left)/v.span*r.width).toFloat();down(Offset(x+28*pxPerDp,y));advanceEventTime(750);moveTo(Offset(x,y));up()}
         rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
         assertEquals(original,changed.get());desc("Confirm paste").performTouchInput{click(center)}
         rule.waitUntil(10_000){changed.get().clipsForTrack(id).size==2}
@@ -2926,7 +3012,7 @@ class EditorProductionInteractionTest {
         val surface=timeline.fetchSemanticsNode().boundsInRoot
         val window=visible(timeline)
         timeline.performTouchInput{val x=((9600-window.left)/window.span*width).toFloat();val y=dst.center.y-surface.top
-            down(Offset(x+30f*pxPerDp,y));moveTo(Offset(x,y));up()}
+            down(Offset(x+30f*pxPerDp,y));advanceEventTime(750);moveTo(Offset(x,y));up()}
         rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
         assertSame(original,changed.get())
         desc("Confirm paste").performTouchInput{click(center)}
@@ -2991,18 +3077,18 @@ class EditorProductionInteractionTest {
         // Stay to the right of the floating bottom-center placement controls.
         val from=at(10560);val to=at(12480)
         require(from.x in 0f..box.width && to.x in 0f..box.width && to.y in 0f..box.height)
-        timeline.performTouchInput{down(from);moveTo(to);up()}
+        timeline.performTouchInput{down(from);advanceEventTime(750);moveTo(to);up()}
         rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
         // The shared CH/first track row IS a valid target. A dedicated pedal row must
         // still invalidate a previous note destination without changing the MIDI.
         val shared=desc("Channel 3 settings").fetchSemanticsNode().boundsInRoot
         assertIndependentSharedRow(shared,row)
         val pedal=railShow("Track 3: Sustain Pedal").fetchSemanticsNode().boundsInRoot
-        timeline.performTouchInput{val end=Offset(to.x,pedal.center.y-box.top);down(end+Offset(28f*pxPerDp,0f));moveTo(end);up()}
+        timeline.performTouchInput{val end=Offset(to.x,pedal.center.y-box.top);down(end+Offset(28f*pxPerDp,0f));advanceEventTime(750);moveTo(end);up()}
         rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isNotEnabled()).fetchSemanticsNodes().size==1}
         assertSame(initial,changed.get())
         val restored=railShow("Track 2: Receiver").fetchSemanticsNode().boundsInRoot
-        timeline.performTouchInput{val end=Offset(to.x,restored.center.y-box.top);down(end+Offset(28f*pxPerDp,0f));moveTo(end);up()}
+        timeline.performTouchInput{val end=Offset(to.x,restored.center.y-box.top);down(end+Offset(28f*pxPerDp,0f));advanceEventTime(750);moveTo(end);up()}
         rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
         desc("Confirm paste").performTouchInput{click(center)}
         rule.waitUntil(10000){changed.get().clipsForTrack(receiver).size==1}

@@ -356,13 +356,15 @@ class AppModel(application: Application, private val exportState: SavedStateHand
         writingExport = true
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) {
+                val result=withContext(Dispatchers.IO) {
                     exportFiles.open(token,when(kind){"MIDI"->"mid";"MP3"->"mp3";"WAV"->"wav";else->"invalid"}).use { input ->
                         val output = resolver.openOutputStream(uri, "wt") ?: error("Cannot create output file")
                         output.use { input.copyTo(it); it.flush() }
                     }
+                    if(kind=="MIDI")MidiExportDestination.confirmName(getApplication(),resolver,uri,token)
+                    else "$kind exported"
                 }
-                show("$kind exported")
+                show(result)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { show("$kind export failed: " + (e.message ?: "Cannot write the selected file") + ". The destination may be incomplete; export again. Your project is safe.") }
             finally {
