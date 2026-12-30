@@ -27,6 +27,17 @@ import org.junit.Assert.*
 
 /** Real full-screen workspace entry. Run on a phone/tablet/emulator in landscape. */
 class EditorScreenSmoke {
+    private fun pianoRowPoint(tick: Long): Offset {
+        val surface = rule.onNodeWithContentDescription("MIDI arrangement.", substring = true).fetchSemanticsNode()
+        val track = rule.onNodeWithContentDescription("Track 1: Piano").assertIsDisplayed().fetchSemanticsNode()
+        val view = surface.config[EditorViewportKey]
+        val y = track.boundsInRoot.center.y - surface.boundsInRoot.top
+        val x = ((tick - view.left) / view.span * surface.boundsInRoot.width).toFloat()
+        check(x >= 0 && x < surface.boundsInRoot.width && y >= 0 && y < surface.boundsInRoot.height) {
+            "First track point at $tick not in viewport: $x, $y / ${surface.boundsInRoot}"
+        }
+        return Offset(x, y)
+    }
     @get:Rule val rule=createAndroidComposeRule<EditorTestActivity>()
     private val palette=darkColorScheme(primary=Color.White,background=Color.Black,surface=Color(0xFF101010))
     private val rollDescription="Piano roll. Hold and drag to select an area; Editing tools has accessible controls."
@@ -62,10 +73,10 @@ class EditorScreenSmoke {
         rule.onNodeWithContentDescription(rollDescription).assertDoesNotExist()
         // A blank project's timeline shows eight bars; the default first-bar clip is now real.
         // Explicitly open its body, never rely on clip creation implicitly changing screens.
-        timeline.performTouchInput { doubleClick(Offset(width / 16f,with(rule.density){35.dp.toPx()})) }
+        pianoRowPoint(960L).let { at -> timeline.performTouchInput { doubleClick(at) } }
         awaitOpenedRoll()
         rule.onNodeWithContentDescription(rollDescription).assertExists()
-        rule.onNodeWithContentDescription("Back to arrangement").assertExists()
+        rule.onNodeWithContentDescription("Back to arrangement").assertDoesNotExist()
     }
     private fun tools(item:String){
         rule.onNodeWithContentDescription("Editing tools").performClick()
@@ -88,7 +99,7 @@ class EditorScreenSmoke {
             }
             rule.onNodeWithContentDescription("MIDI arrangement.",substring=true).assertExists()
             rule.onNodeWithContentDescription(rollDescription).assertDoesNotExist()
-            rule.onNodeWithContentDescription("Back to projects").assertExists()
+            rule.onNodeWithContentDescription("Back to projects").assertDoesNotExist()
             openRollFromContext()
             // Channel configuration is not a persistent piano-roll panel.
             rule.onNodeWithText("MIDI channel").assertDoesNotExist()
@@ -102,7 +113,7 @@ class EditorScreenSmoke {
                 assertEquals(100,note.velocity)
                 assertEquals(0,note.channel)
             }
-            rule.onNodeWithContentDescription("Back to arrangement").performClick()
+            rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() }
             rule.onNodeWithContentDescription("MIDI arrangement.",substring=true).assertExists()
             project("Export MIDI")
             rule.waitUntil(10_000){exported}
@@ -246,9 +257,9 @@ class EditorScreenSmoke {
                 assertEquals(0,note.channel)
                 assertEquals(240L,note.endTick-note.startTick)
             }
-            project("Undo")
+            rule.onNodeWithContentDescription("Undo").assertIsEnabled().performClick()
             rule.waitUntil(10_000){state.notes().isEmpty()}
-            project("Redo")
+            rule.onNodeWithContentDescription("Redo").assertIsEnabled().performClick()
             rule.waitUntil(10_000){state.notes().size==1}
         } finally {engine.close()}
     }
@@ -280,7 +291,7 @@ class EditorScreenSmoke {
             rule.onNodeWithContentDescription("Sustain options").assertDoesNotExist()
             rule.onNodeWithContentDescription("Swipe up to show velocity lane").performClick()
             rule.onNodeWithContentDescription("Velocity lane.",substring=true).assertIsDisplayed()
-            rule.onNodeWithContentDescription("Back to arrangement").performClick()
+            rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() }
             val pedal="Existing Sustain CC64 on channel 1"
             rule.onAllNodesWithContentDescription(pedal).assertCountEquals(1)
             rule.onNodeWithContentDescription(pedal).performTouchInput{click(center)}
@@ -349,7 +360,7 @@ class EditorScreenSmoke {
             rule.onNodeWithContentDescription("Play project").assertIsDisplayed()
             rule.onNodeWithContentDescription("Live piano keyboard.",substring=true).assertDoesNotExist()
             rule.onNodeWithContentDescription("Velocity lane.",substring=true).assertExists()
-            rule.onNodeWithContentDescription("Back to arrangement").performClick()
+            rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() }
             rule.onNodeWithContentDescription("MIDI arrangement.",substring=true).assertExists()
         }finally{engine.close()}
     }

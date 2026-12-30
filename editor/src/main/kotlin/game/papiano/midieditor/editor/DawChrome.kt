@@ -70,6 +70,8 @@ enum class DawGlyph(internal val resource:Int){
     PLAY(R.drawable.mdw_ic_play),
     PAUSE(R.drawable.mdw_ic_pause),
     STOP(R.drawable.mdw_ic_square),
+    UNDO(R.drawable.mdw_ic_undo_edit),
+    REDO(R.drawable.mdw_ic_redo_edit),
     CHECK(R.drawable.mdw_ic_check),
     PENCIL(R.drawable.mdw_ic_pencil),
     TRASH(R.drawable.mdw_ic_trash),

@@ -25,14 +25,10 @@ internal fun usableWorkspaceDp(width:Float,leading:Float,trailing:Float):Float =
  * arrangement drawing/hit testing and the roll's viewport inheritance. */
 internal fun arrangementRailDp(usable:Float,fontScale:Float):Float {
     val available=usable.coerceAtLeast(1f)
-    val base=when{
-        available>=1200f->176f
-        available>=900f->148f
-        available>=620f->126f
-        else->102f
-    }
-    val scaled=base+if(available>=720f)((fontScale-1f)*24f).coerceIn(0f,24f)else 0f
-    return minOf(scaled,(available*.42f).coerceAtLeast(48f),available)
+    // Two independent 48dp rail actions; don't give the gutter more space just
+    // because the phone is in landscape or the display has a high resolution.
+    val preferred=104f+32f*(fontScale-1f).coerceIn(0f,1f)
+    return minOf(preferred,maxOf(96f,available*.42f),available)
 }
 
 internal fun arrangementRowDp(height:Float,fontScale:Float):Float {
@@ -41,16 +37,22 @@ internal fun arrangementRowDp(height:Float,fontScale:Float):Float {
 }
 
 /** Leave every transport action at least 48 dp wide. */
-internal fun transportNeedsScroll(usable:Float,backWidth:Float):Boolean =
-    usable < maxOf(48f,backWidth)+5f*48f+60f+12f
+internal fun transportNeedsScroll(usable:Float,titleWidth:Float=84f):Boolean =
+    usable < 7f*48f+60f+titleWidth
 
 /** Inspector content fits the available window, preserving room for the actual
  * roll/grid. Insets are accounted for separately by the caller. */
 internal fun inspectorContentDp(usable:Float,fontScale:Float):Float {
     val available=usable.coerceAtLeast(1f)
     val expanded=available>=840f
-    val preferred=if(fontScale>1.3f)(available*.34f).coerceIn(168f,if(expanded)284f else 224f)
-        else (available*.30f).coerceIn(152f,if(expanded)252f else 208f)
+    val preferred=if(fontScale>1.3f)(available*.24f).coerceIn(160f,if(expanded)220f else 184f)
+        else (available*.20f).coerceIn(144f,if(expanded)192f else 160f)
     val spaceForGrid=if(available>=360f)192f else 132f
     return minOf(preferred,(available-spaceForGrid).coerceAtLeast(48f),available)
 }
+
+/** The new clip action belongs beside the tapped cell, never on top of the ruler.
+ * Clamp each axis independently to remain reachable by touch in small/RTL windows. */
+internal fun besideCellMenu(x:Float,y:Float,minX:Float,maxX:Float,height:Float,safeTop:Float,safeBottom:Float):Pair<Float,Float> =
+    (x+8f).coerceIn(minX,maxX.coerceAtLeast(minX)) to
+        (y-24f).coerceIn(safeTop,(height-safeBottom-48f).coerceAtLeast(safeTop))

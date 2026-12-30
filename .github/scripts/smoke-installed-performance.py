@@ -22,6 +22,8 @@ def bounds(label, prefix=False, wait=25):
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         try:
+            # A failed dump can otherwise leave the preceding route's XML behind.
+            command('shell', 'rm', '-f', device_xml)
             command('shell', 'uiautomator', 'dump', device_xml, timeout=9)
             xml = command('shell', 'cat', device_xml)
             root = ET.fromstring(xml)
@@ -106,14 +108,14 @@ try:
     node('Import MIDI', prefix=True)
     tap('New project')
     tap('Create')
-    node('Back to projects')
+    node('MIDI arrangement.', prefix=True)
     # A new 4/4 project displays 8 bars. Set the mark on bar 3, add directly,
     # then enter by touching the middle of that one-bar clip (not the track label).
     l, t, r, b = bounds('Timeline ruler.', prefix=True)
     grid_x = l + (r-l)//4 + 1  # inside the bar 3 downbeat cell despite pixel rounding
     command('shell','input','tap',str(grid_x),str((t+b)//2))
     tap('Add clip to Piano')
-    node('Back to projects')   # direct insertion must leave us on the arrangement
+    node('MIDI arrangement.', prefix=True)  # direct insertion must leave us on the arrangement
     l, t, r, b = bounds('MIDI arrangement.', prefix=True)
     _, y = node('Track 1:', prefix=True)
     arrangement_width = r-l
@@ -124,7 +126,7 @@ try:
     # Connected suites separately inject true double-taps with a single timed gesture.
     command('shell','input','tap',str(x),str(y))
     tap('Edit')
-    node('Back to arrangement')
+    node('Piano roll.', prefix=True)
     command('shell', 'dumpsys', 'gfxinfo', package, 'reset')
     # Use the physical pitch-rail bottom grip, not a semantics click/test backdoor.
     vx, vy = node('Swipe up to show velocity lane')
@@ -154,11 +156,18 @@ try:
     print(f'Physical one-note touch: roll {pl}..{pr}, measured bar 3 {x_start:.1f}..{x_end:.1f}, tap {insert_x}')
     command('shell','input','tap',str(insert_x),str((pt+pb)//2))
     evidence('performance-apk-bar3-note-tap')
-    tap('Back to arrangement')
-    node('Back to projects')
-    tap('Back to projects')
+    # No app Back button remains. Use real Android Back exactly once per
+    # level, proving each selected route before another input. Do not retry
+    # Back blindly: that could hide a gesture/navigation regression or exit
+    # the app if the initial route was not the expected one.
+    node('Piano roll.', prefix=True)
+    command('shell', 'input', 'keyevent', 'KEYCODE_BACK')
+    node('MIDI arrangement.', prefix=True)
+    node('Track 1:', prefix=True)
+    command('shell', 'input', 'keyevent', 'KEYCODE_BACK')
     node('New project')
-    print('Minified performance APK: launcher → create → arrangement → track → roll → expanded velocity → hidden/restored transport → home OK')
+    node('Untitled', prefix=True)
+    print('Minified performance APK: launcher → create → arrangement → track → roll → expanded/restored velocity → system Back → home OK')
     picker = runpy.run_path(str(pathlib.Path(__file__).with_name('smoke-picker-export.py')))
     picker['run'](command,bounds,node,tap,evidence,out,package,device_xml)
 except BaseException:

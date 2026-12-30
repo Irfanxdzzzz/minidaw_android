@@ -389,7 +389,8 @@ internal fun SelectNotesDialog(notes:List<NoteChoice>,initial:Set<Long>,onDismis
 
 /** Exact clip operations are an accessible counterpart to edge and body drag. */
 @Composable internal fun ClipEditDialog(title:String,initialStart:Long,initialEnd:Long,splitAt:Long?,
-    mode:Int,onDismiss:()->Unit,onApply:(Long,Long)->Unit){
+    mode:Int,destinations:List<String>,initialRow:Int,onDismiss:()->Unit,onApply:(Long,Long,Int)->Unit){
+    var row by remember(initialRow){mutableIntStateOf(initialRow)}
     var startText by remember(initialStart,initialEnd,splitAt,mode){mutableStateOf(
         (if(mode==0) splitAt?.coerceIn(initialStart+1,(initialEnd-1).coerceAtLeast(initialStart+1))?:initialStart+1
         else initialStart).toString())}
@@ -400,12 +401,18 @@ internal fun SelectNotesDialog(notes:List<NoteChoice>,initial:Set<Long>,onDismis
         1->start!=null&&end!=null&&start>=0&&end>start
         else->start!=null&&start>=0
     }
-    Modal(title,onDismiss,"Apply",valid,{onApply(start!!,if(mode==1)end!! else initialEnd)}){
+    Modal(title,onDismiss,"Apply",valid,{onApply(start!!,if(mode==1)end!! else initialEnd,row)}){
         Text("Timeline position: $initialStart–$initialEnd ticks",color=TextMuted,fontSize=12.sp)
         NumberField(startText,{startText=it},if(mode==0)"Split tick" else "Start tick",Modifier.fillMaxWidth(),error=start==null)
         if(mode==1)NumberField(endText,{endText=it},"End tick",Modifier.fillMaxWidth(),error=end==null)
         if(mode==0)Text("Create two clips at this position.",color=TextMuted,fontSize=12.sp)
-        if(mode==2)Text("Keep the clip's duration while moving it.",color=TextMuted,fontSize=12.sp)
+        if(mode==2 && destinations.size>1){
+            Text("Destination track",color=TextMuted,fontSize=12.sp)
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max=144.dp).selectableGroup(),
+                state=rememberLazyListState(initialFirstVisibleItemIndex=initialRow.coerceAtLeast(0))){
+                items(destinations.size){i->ChoiceRow(destinations[i],row==i){row=i}}
+            }
+        }
     }
 }
 

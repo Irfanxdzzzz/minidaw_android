@@ -173,6 +173,47 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
             offset=Math.addExact(c.offset,delta))else it}
     }
 
+    /** Transfer a clip, including trimmed-away note material, as one reversible edit.
+     * A split note is intersected with the clip's source ownership, not its visible window.
+     * Independent channel automation stays on its own lane; never discard a recorded pedal take. */
+    fun moveClipToTrack(trackId:Long,clipId:Long,targetTrackId:Long,startTick:Long):Long {
+        if(targetTrackId==trackId){moveClip(trackId,clipId,startTick);return clipId}
+        val p=project
+        val src=track(trackId);val dst=track(targetTrackId)
+        require(!src.isChannelSetup && !dst.isChannelSetup && p.pedalLaneForTrack(trackId)==null &&
+            p.pedalLaneForTrack(targetTrackId)==null){"Choose a note track, not a channel or sustain lane"}
+        require(!p.isRecordedTake(trackId) || src.summary.pedalMask==0){"This recorded take owns pedal events and cannot be moved to another track"}
+        val oldRow=p.clipLayout.filter{it.trackId==trackId}.ifEmpty{p.clipsForTrack(trackId)}
+        val c=requireNotNull(oldRow.firstOrNull{it.id==clipId && !it.deleted}){"Clip no longer exists"}
+        val plan=p.planNewClip(targetTrackId,startTick,Math.addExact(startTick,c.endTick-c.startTick))
+        val out=plan.window
+        val shift=out.sourceAt(startTick)-(c.startTick-c.offset)
+        val material=p.rollNoteIndex(trackId,clipId).notesForTrack(trackId).mapNotNull{n->
+            val own=p.ownedByOn[n.onEventId]
+            val span=own?.spans?.singleOrNull{it.clipId==clipId}
+            val lo=span?.from?:c.sourceStart;val hi=span?.until?:c.sourceEnd
+            val a=maxOf(n.startTick,lo);val b=minOf(n.endTick,hi)
+            if(a<b || a==b && n.startTick==n.endTick && a in lo until hi)
+                n.copy(startTick=a+shift,endTick=b+shift) else null
+        }
+        val channels=material.mapTo(linkedSetOf()){it.channel}.ifEmpty{src.arrangementChannels.toMutableSet()}
+        val dest=dst.arrangementChannels
+        require(dest.isNotEmpty()){"Choose a note track with a MIDI channel"}
+        val route=if(dest.containsAll(channels))null else {
+            require(dest.size==1 && channels.size==1){"Destination must support all source channels"};dest.single()
+        }
+        val transferred=material.map{n->
+            val off=p.eventById(n.offTrackId,n.offEventId)?.message as? MidiMessage.Channel
+                ?:throw IllegalArgumentException("Missing MIDI release")
+            OwnedMidiNote(n.copy(trackId=targetTrackId,offTrackId=targetTrackId,onEventId=eventId(),offEventId=eventId(),channel=route?:n.channel),
+                off.command,off.data2,listOf(ClipNoteSpan(out.id)))
+        }
+        val layout=p.clipLayout.filterNot{it.trackId==trackId || it.trackId==targetTrackId}+
+            oldRow.map{if(it.id==clipId)it.copy(deleted=true)else it}+plan.row
+        transact{p.copy(clipLayout=layout,ownedNotes=p.ownedNotes+transferred)}
+        return out.id
+    }
+
     fun renameProject(name: String) {
         require(name.isNotBlank())
         transact { it.copy(name = name) }
