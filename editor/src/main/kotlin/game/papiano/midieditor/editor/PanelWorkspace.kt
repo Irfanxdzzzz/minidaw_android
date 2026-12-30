@@ -140,11 +140,11 @@ internal fun allocatePanes(available:Float, piano:Float, velocity:Float, sustain
  * Only this 48dp square intercepts interaction. The rest of the timeline stays usable. */
 @Composable internal fun SettingsDrawerHandle(expanded:Boolean,modifier:Modifier=Modifier,onToggle:()->Unit){
     val action by rememberUpdatedState(onToggle)
-    val description=if(expanded)"Close settings drawer"else "Open settings drawer"
+    val description=if(expanded)"Close settings drawer" else "Open settings drawer"
     Box(modifier.size(48.dp).semantics{
         role=Role.Button;contentDescription=description
         onClick(label=description){action();true}
-        stateDescription=if(expanded)"Open"else "Closed"
+        stateDescription=if(expanded)"Open" else "Closed"
     }.actionKey{action()}.pointerInput(expanded){
         awaitEachGesture{
             val first=awaitFirstDown();val origin=first.position;var last=first;var horizontal=false

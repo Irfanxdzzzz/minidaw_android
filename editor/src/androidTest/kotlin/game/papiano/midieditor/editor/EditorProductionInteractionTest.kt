@@ -2360,7 +2360,18 @@ class EditorProductionInteractionTest {
         assertEquals(resized.startTick,final.startTick)
         assertEquals(1 to 1,rawNoteCounts(MidiCodec.write(changed.get())))
         val v=visible(roll)
-        roll.performTouchInput{click(Offset(v.gutter+((3840-v.left)/v.span*(this.width-v.gutter)).toFloat(),grip.middle.y))}
+        val empty=Offset(v.gutter+((3840-v.left)/v.span*(roll.fetchSemanticsNode().boundsInRoot.width-v.gutter)).toFloat(),grip.middle.y)
+        // The resized note is still selected. The first outside tap cancels that
+        // selection only; a separate tap in the same place creates the new note.
+        rule.waitForIdle()
+        val resizedProject=changed.get()
+        val resizedBytes=MidiCodec.write(resizedProject)
+        roll.performTouchInput{click(empty)}
+        rule.waitForIdle()
+        assertSame("Cancelling the selection must not publish a MIDI revision",resizedProject,changed.get())
+        assertArrayEquals(resizedBytes,MidiCodec.write(changed.get()))
+        desc("Copy").assertDoesNotExist()
+        roll.performTouchInput{click(empty)}
         rule.waitUntil(10_000){changed.get().notes().size==2}
         val added=changed.get().notes().maxBy{it.startTick}
         assertEquals(final.endTick-final.startTick,added.endTick-added.startTick)
@@ -3305,7 +3316,18 @@ class EditorProductionInteractionTest {
                 <= rollNode.boundsInRoot.left+gutter+1f)
         // Visible clip is project 37..997. Touch on project tick 311 must snap to
         // 360, not the nearest source grid (277). The old test never exercised a real tap.
-        roll.performTouchInput{click(Offset(gutter+((311-visible.offset-visible.left)/visible.span*(width-gutter)).toFloat(),height*.36f))}
+        val empty=Offset(gutter+((311-visible.offset-visible.left)/visible.span*(rollNode.boundsInRoot.width-gutter)).toFloat(),rollNode.boundsInRoot.height*.36f)
+        // The inspector selected the edited note. An outside tap must clear
+        // that selection without changing either visible or hidden MIDI.
+        rule.waitForIdle()
+        val inspectedProject=changed.get()
+        val inspectedBytes=MidiCodec.write(inspectedProject)
+        roll.performTouchInput{click(empty)}
+        rule.waitForIdle()
+        assertSame("Cancelling the inspector selection must not publish a MIDI revision",inspectedProject,changed.get())
+        assertArrayEquals(inspectedBytes,MidiCodec.write(changed.get()))
+        desc("Copy").assertDoesNotExist()
+        roll.performTouchInput{click(empty)}
         rule.waitUntil(10_000){changed.get().notes().size==3}
         val starts=MidiCodec.read(MidiCodec.write(changed.get())).notes().map{it.startTick}
         assertEquals(listOf(120L,360L),starts)

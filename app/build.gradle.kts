@@ -5,7 +5,7 @@ plugins {
 android {
     namespace = "game.papiano.midieditor"
     compileSdk = 36
-    ndkVersion = "27.2.12479018"
+    ndkVersion = "30.0.16248370"
     defaultConfig {
         applicationId = "game.papiano.midieditor"
         minSdk = 29

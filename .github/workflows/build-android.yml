@@ -51,11 +51,11 @@ jobs:
           set +o pipefail
           yes | "$SDK_MANAGER" --licenses >/dev/null
           set -o pipefail
-          "$SDK_MANAGER" --install "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+          "$SDK_MANAGER" --install "platforms;android-36" "build-tools;36.0.0" "ndk;30.0.16248370" "cmake;3.22.1"
 
       - name: Native SoundFont playback contract
         run: |
-          g++ -std=c++17 -O2 -Wall -Wextra -pedantic -Iaudio/src/main/cpp audio/src/main/cpp/sf2_engine.cpp audio/src/test/cpp/sf2_engine_test.cpp -o "$RUNNER_TEMP/minidaw-sf2-test"
+          g++ -std=c++23 -O2 -Wall -Wextra -pedantic -Iaudio/src/main/cpp audio/src/main/cpp/sf2_engine.cpp audio/src/test/cpp/sf2_engine_test.cpp -o "$RUNNER_TEMP/minidaw-sf2-test"
           "$RUNNER_TEMP/minidaw-sf2-test" audio/src/main/assets/soundfonts/TimGM6mb.sf2
 
       - name: Unit tests and Android debug / performance APKs
@@ -69,6 +69,17 @@ jobs:
           :editor:assembleDebugAndroidTest
           :app:assembleDebug
           :app:assemblePerformance
+
+      - name: Verify all native ABI slices and 16KiB APK packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LLVM_READELF="$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for variant in debug performance; do
+            apk="app/build/outputs/apk/$variant/app-$variant.apk"
+            python3 .github/scripts/verify-native-packaging.py "$apk"
+            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
+          done
 
       # Build success (including the actual Android radio row hierarchy) is not verification: drive the installed app before
       # publishing APKs. The runner is ephemeral; neither SDK nor tests run locally.

@@ -31,7 +31,7 @@ Add channel introduces a distinct MIDI instrument/channel. Add track within an e
 
 ## Build
 
-Use JDK 21, Android SDK Platform 36, Build Tools 36, NDK 27.2.12479018, CMake 3.22.1 and the supplied Gradle Wrapper 9.5.0. Set ANDROID_HOME to Android SDK path.
+Use JDK 21, Kotlin and Compose compiler 2.5.0, C++23, Android SDK Platform 36, Build Tools 36, NDK 30.0.16248370, CMake 3.22.1 and the supplied Gradle Wrapper 9.5.0. Set ANDROID_HOME to Android SDK path.
 
 ```sh
 bash ./gradlew :midi-core:check :audio:testDebugUnitTest :editor:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assemblePerformance

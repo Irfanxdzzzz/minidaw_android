@@ -6,7 +6,7 @@ data and isolated synthetic MIDI test events (not a song).
 From the repository root:
 
 ```sh
-g++ -std=c++17 -O2 -Wall -Wextra -pedantic \
+g++ -std=c++23 -O2 -Wall -Wextra -pedantic \
   -Iaudio/src/main/cpp audio/src/main/cpp/sf2_engine.cpp \
   audio/src/test/cpp/sf2_engine_test.cpp -o /tmp/minidaw-sf2-test
 /tmp/minidaw-sf2-test audio/src/main/assets/soundfonts/TimGM6mb.sf2
@@ -25,5 +25,5 @@ Use the project's Kotlin compiler with Android 36 stubs and the `midi-core`
 sources, then invoke `game.papiano.midieditor.audio.PlaybackPlanSmoke`.
 
 Native output cross-compiled successfully for arm64-v8a, armeabi-v7a and x86_64,
-using Android NDK 27.2.12479018 and API 29. Physical-device audio path, latency,
+using Android NDK r30 (30.0.16248370), C++23 and API 29 in a native CMake cross-build. Physical-device audio path, latency,
 glitch/route recovery and TalkBack interaction still require Android testing.
