@@ -35,7 +35,7 @@ class ExportLifecycleTest {
     private fun output(name:String, bytes:ByteArray): Uri {
         val uri=checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,ContentValues().apply{
             put(MediaStore.MediaColumns.DISPLAY_NAME,name)
-            put(MediaStore.MediaColumns.MIME_TYPE,"audio/midi")
+            put(MediaStore.MediaColumns.MIME_TYPE,if(name.endsWith(".mp3")) "audio/mpeg" else "audio/midi")
             put(MediaStore.MediaColumns.RELATIVE_PATH,"Download/MiniDAW-instrumentation/")
         }))
         checkNotNull(resolver.openOutputStream(uri)).use{it.write(bytes)}
@@ -100,5 +100,43 @@ class ExportLifecycleTest {
             ui.runOnIdle{cold.delete(temporaryId)}
             ui.waitUntil(20_000){ui.runOnIdle{!cold.busy}}
         } finally {ui.runOnIdle{a.clear();b.clear();c.clear()};resolver.delete(target,null,null)}
+    }
+
+    @Test fun realMp3RendersToPrivateSnapshotThenSavesThroughColdOwner() {
+        val first=ViewModelStore();val second=ViewModelStore();val state=SavedStateHandle()
+        val source=ui.runOnIdle{fresh(state,first)}
+        val sentinel=byteArrayOf(42)
+        val target=output("Mp3-${System.nanoTime()}.mp3",sentinel)
+        try {
+            ui.runOnIdle{source.create("Mp3 smoke")}
+            ui.waitUntil(20_000){ui.runOnIdle{source.current!=null && !source.busy}}
+            val edit=MidiEditor(MidiProject.blank("Single pulse"))
+            val track=edit.project.tracks.first().id
+            edit.setProgram(track,3,0,41)
+            edit.insertNote(track,3,69,120,360,100)
+            edit.setControl(track,3,120,64,127);edit.setControl(track,3,480,64,0)
+            ui.runOnIdle{source.update(edit.project);source.prepareMp3(emptySet())}
+            ui.waitUntil(45_000){ui.runOnIdle{!source.busy}}
+            val request=ui.runOnIdle{checkNotNull(source.preparedExport){source.message.orEmpty()}.also{
+                assertEquals("Single pulse.mp3",it.fileName); assertTrue(source.markExportLaunched(it))
+            }}
+            val restored=ui.runOnIdle{SavedStateHandle(state.keys().associateWith{state.get<Any>(it)})}
+            assertArrayEquals(sentinel,bytes(target))
+            ui.runOnIdle{first.clear()}
+            val cold=ui.runOnIdle{fresh(restored,second).also{assertNull(it.current);it.finishExport(target)}}
+            ui.waitUntil(20_000){ui.runOnIdle{!cold.busy && cold.message=="MP3 exported"}}
+            val extractor=android.media.MediaExtractor()
+            try {
+                extractor.setDataSource(app,target,null)
+                assertEquals(1,extractor.trackCount)
+                val fmt=extractor.getTrackFormat(0)
+                assertEquals("audio/mpeg",fmt.getString(android.media.MediaFormat.KEY_MIME))
+                assertEquals(2,fmt.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT))
+                assertEquals(48000,fmt.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE))
+                assertTrue(fmt.getLong(android.media.MediaFormat.KEY_DURATION)>=500_000L)
+                extractor.selectTrack(0);assertTrue(extractor.sampleSize>0)
+            } finally {extractor.release()}
+            assertFalse(File(app.noBackupFilesDir,"midi-exports/${request.token}.mp3").exists())
+        } finally {ui.runOnIdle{first.clear();second.clear()};resolver.delete(target,null,null)}
     }
 }

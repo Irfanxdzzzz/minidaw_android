@@ -236,3 +236,41 @@ internal fun MidiProject.withoutChannel(channel:Int,fresh:()->Long):MidiProject 
     }
     return keepRoutes(candidate)
 }
+
+
+/** Empty authored automation can be removed too; live takes cannot be deleted through this command. */
+fun MidiProject.hasBackingSustain(channel:Int):Boolean {
+    require(channel in 0..15)
+    return sustainTrackForChannel(channel)!=null || tracks.any{!isRecordedTake(it.id) && it.summary.pedalMask and (1 shl channel)!=0}
+}
+
+/** Sustains in an imported mixed MTrk are a view, never a track to delete. */
+fun MidiEditor.deleteBackingSustain(channel:Int) {
+    require(channel in 0..15)
+    val p=project
+    require(p.addressedPorts(channel).let{it.size<=1 && -1 !in it}){"Multiple MIDI ports share this channel; no pedal was deleted."}
+    val dedicated=p.sustainTrackForChannel(channel)
+    if(dedicated!=null){
+        require(!p.isRecordedTake(dedicated)){"Recorded pedal stays attached to its take."}
+        val owner=p.tracks.first{it.id==dedicated}
+        require(owner.events.none { e -> (e.message as? MidiMessage.Channel)?.let{it.isNoteOn || it.isNoteOff}==true } &&
+                p.ownedNotes.none{it.note.trackId==dedicated}){"This pedal track also contains notes; no data was deleted."}
+        // Existing track deletion also preserves global data and shared channel setup.
+        deleteTrack(dedicated)
+        return
+    }
+    transact{current->
+        require(current===p){"Project changed; reopen Sustain"}
+        var found=false
+        val rows=p.tracks.map{row->
+            if(p.isRecordedTake(row.id))row else {
+                val events=row.events.filterNot{e->(e.message as? MidiMessage.Channel)?.let{
+                    it.channel==channel && it.command==0xb0 && it.data1==64
+                }==true}
+                if(events.size==row.events.size)row else {found=true;row.copy(events=events)}
+            }
+        }
+        require(found){"No backing sustain to delete. Recorded pedal stays attached to its take."}
+        p.keepRoutes(p.copy(tracks=rows))
+    }
+}

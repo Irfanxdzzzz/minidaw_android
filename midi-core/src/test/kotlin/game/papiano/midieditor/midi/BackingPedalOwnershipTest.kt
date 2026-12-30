@@ -22,6 +22,35 @@ class BackingPedalOwnershipTest {
     private fun wire(p:MidiProject)=MidiSystem.getSequence(MidiCodec.write(p).inputStream()).tracks.flatMapIndexed{row,t->
         (0 until t.size()).mapNotNull{i->val v=t[i];(v.message as? ShortMessage)?.takeIf{it.command==176&&it.channel==0&&it.data1==64}?.let{Triple(row,v.tick,it.data2)}}
     }
+    @Test fun deleteMixedBackingLeavesNotesTakesOtherChannelsAndExactUndo(){
+        val e=mixed();val other=e.addChannelTrack("Sibling",1)
+        e.setControl(other,1,0,64,107);e.setControl(other,1,180,64,0)
+        val take=e.commitChannelTake(0,600,960,listOf(NewMidiNote(backing,0,64,640,700,80)),
+            listOf(RecordedControl(backing,0,620,64,95),RecordedControl(backing,0,800,64,0)))!!
+        val before=e.project;val smf=MidiCodec.write(before)
+        e.deleteBackingSustain(0)
+        val after=e.project
+        assertEquals(before.tracks.map{it.id},after.tracks.map{it.id})
+        assertEquals(before.notes(),after.notes())
+        assertEquals(before.tracks.single{it.id==take},after.tracks.single{it.id==take})
+        assertEquals(before.tracks.single{it.id==other},after.tracks.single{it.id==other})
+        assertTrue(after.controlIndex.query(0,64,0,Long.MAX_VALUE).all{it.trackId==take})
+        val noBacking=e.project
+        assertThrows(IllegalArgumentException::class.java){e.deleteBackingSustain(0)}
+        assertSame(noBacking,e.project)
+        assertTrue(e.undo());assertSame(before,e.project);assertArrayEquals(smf,MidiCodec.write(e.project))
+    }
+    @Test fun deleteDedicatedSustainRetainsOriginalPianoAndUndoRestoresClips(){
+        val e=MidiEditor(MidiProject.blank("Dedicated"))
+        e.insertNote(backing,0,64,20,220,76)
+        val lane=e.ensureSustainTrack(0);val clip=e.createClip(lane,0,480)
+        e.setClipPedal(lane,clip,30,117);e.setClipPedal(lane,clip,320,0)
+        val before=e.project
+        e.deleteBackingSustain(0)
+        assertNull(e.project.sustainTrackForChannel(0));assertTrue(wire(e.project).isEmpty())
+        assertEquals(before.notes(),e.project.notes())
+        assertTrue(e.undo());assertSame(before,e.project)
+    }
     @Test fun pointAndSpanAtEarlierTakeNotesRemainOnImportedBackingAcrossMoveAndDelete(){
         val e=mixed()
         val t=noteTake(e)

@@ -1,0 +1,16 @@
+Shine MPEG Layer III encoder, release 3.1.1, commit 97f188efc3dc90315b79a2af1f477c0c18d85e82.
+Shine's license is the GNU Library General Public License version 2 (included alongside this notice).
+Original source: https://github.com/toots/shine/tree/97f188efc3dc90315b79a2af1f477c0c18d85e82
+Corresponding encoder C sources and integration build rules are included in the MiniDAW source tree:
+https://github.com/Irfanxdzzzz/minidaw_android/tree/main/audio/src/main/cpp
+The encoder is a separate, replaceable libminidaw_shine.so, not statically linked to the application.
+Use the included Gradle/NDK project to rebuild or replace that library and repackage/sign the application;
+no proprietary SDK, account, service or special signing key is needed to run a self-signed build.
+
+Local change to layer3.c: return failure if output bitstream allocation fails (2026-12-30).
+Original encoder: Gabriel Bouvigne. RISC OS fixed-point port: Pete Everett. GCC port: Patrick Roberts.
+The MiniDAW/Shine combination permits modification for the recipient's own use and reverse engineering
+for debugging such modifications. Get the complete matching source archive alongside the APK in its
+build artifact. Unpack it, edit audio/src/main/cpp/shine, and rebuild with the included Gradle wrapper:
+bash ./gradlew :app:assembleDebug. The new APK can be signed with your own development key.
+Test it on a separate Android profile/device if an existing install is signed with another key.

@@ -58,7 +58,7 @@ import kotlin.math.roundToLong
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-private enum class EditorDialog { TRACK, NEW_TRACK, NEW_CHANNEL_TRACK, PROGRAM, VOLUME, PAN, TEMPO, NOTES, CC_LIST, SNAP, RENAME, PLAY_NOTE, RECORD_TARGET, RECORD_VELOCITY, TAKE_RECOVERY, MIDI_INPUT, SELECT_LIST, SEEK, PROJECT_MENU, TRACK_MENU, CHANNEL_MENU, TRACK_CHANNELS, TOOLS_MENU, VIEW_MENU, KEYBOARD_MENU, VELOCITY_MENU, LENGTH, CLIP_SPLIT, CLIP_RESIZE, CLIP_MOVE, PASTE_POSITION, REMOVE_TARGET }
+private enum class EditorDialog { TRACK, NEW_TRACK, NEW_CHANNEL_TRACK, PROGRAM, VOLUME, PAN, TEMPO, NOTES, CC_LIST, SNAP, RENAME, PLAY_NOTE, RECORD_TARGET, RECORD_VELOCITY, TAKE_RECOVERY, MIDI_INPUT, SELECT_LIST, SEEK, PROJECT_MENU, TRACK_MENU, CHANNEL_MENU, TRACK_CHANNELS, TOOLS_MENU, VIEW_MENU, KEYBOARD_MENU, VELOCITY_MENU, LENGTH, CLIP_SPLIT, CLIP_RESIZE, CLIP_MOVE, PASTE_POSITION, REMOVE_TARGET, SUSTAIN_MENU, REMOVE_SUSTAIN }
 private data class RemoveTarget(val snapshot:MidiProject,val row:Long,val channel:Int?,val title:String,val affected:Int,val hasPedal:Boolean)
 private data class PastePlacement(val snapshot:MidiProject,val clip:MidiClipClipboard?,val notes:MidiClipboard?,
     val timeline:Boolean,val targetTrackId:Long,val tick:Long,val key:Int,val geometry:List<GhostNote>,
@@ -100,7 +100,8 @@ fun EditorScreen(
     onExport:()->Unit,
     engine:SoundFontEngine,
     onTakeCheckpoint:(PendingChannelTake?)->Unit={},
-    recoveredTake:PendingChannelTake?=null
+    recoveredTake:PendingChannelTake?=null,
+    onExportMp3:((Set<Long>)->Unit)?=null
 ) {
     // The host owns persistence and project selection; each editor session owns one undo stack.
     val editor=remember { MidiEditor(project) }
@@ -226,6 +227,7 @@ fun EditorScreen(
         onDispose{}
     }
     var contextTarget by remember{mutableStateOf<EditorContext?>(null)}
+    var sustainTarget by remember{mutableStateOf<Pair<MidiProject,Int>?>(null,referentialEqualityPolicy())}
     var clipTarget by remember{mutableStateOf<EditorContext?>(null)}
     var message by remember{mutableStateOf("")}
     val held=remember{mutableMapOf<VoiceKey,LiveNote>()}
@@ -818,6 +820,7 @@ fun EditorScreen(
             else clipboardOwnerId==activeClip()?.id&&clipboardSourceIds.any{model.noteIndex.byId(it)!=null},if(songView)null else activeClip()?.id,++copyGeneration[0])
         // The placement strip owns its own status. A recent "notes copied"
         // snackbar must not obscure its visible Cancel / Position / Place controls.
+        selection=emptySet();selectionFrame=null;selectedArrangementClip=null
         message="";contextTarget=null;follow=false
     }
     fun copySelected(){
@@ -835,7 +838,7 @@ fun EditorScreen(
             if(request!=copyGeneration[0]||songView||automationView||trackId!=copiedTrack||selectedClipId!=copiedOwner)return@launch
             result.onSuccess{clip->
                 clipboard=clip;clipboardOwnerId=copiedOwner;clipboardProjectTick=clip.originTick+offset;clipboardSourceIds=ids
-                if(!clip.isEmpty&&model===snapshot)
+                if(!clip.isEmpty&&model===snapshot && selection===ids)
                     beginPaste(copiedTrack,clip.originTick,clip.originKey)
             }.onFailure{message="Copy failed: ${it.message?:"Invalid selection"}. Previous clipboard kept."}
         }
@@ -843,11 +846,11 @@ fun EditorScreen(
     fun copyTimelineClip(clip:MidiClip){
         if(!songView||automationView||recording||editBusy||transportPending)return
         arrangementGestures.advance() // Invalidate immediately, before clipboard capture on the worker.
-        val snapshot=model;val request=++copyGeneration[0];contextTarget=null
+        val snapshot=model;val sourceSelection=selectedArrangementClip;val request=++copyGeneration[0];contextTarget=null
         scope.launch{
             val result=withContext(Dispatchers.Default){runCatching{MidiClipClipboard.capture(snapshot,clip.trackId,clip.id)}}
             if(request!=copyGeneration[0]||!songView||automationView)return@launch
-            result.onSuccess{clipClipboard=it;if(model===snapshot)beginPaste(it.originTrackId,it.originTick)}
+            result.onSuccess{clipClipboard=it;if(model===snapshot && selectedArrangementClip==sourceSelection)beginPaste(it.originTrackId,it.originTick)}
                 .onFailure{message="Copy failed: ${it.message?:"Unsupported clip"}. Previous clipboard kept."}
         }
     }
@@ -891,8 +894,7 @@ fun EditorScreen(
         if(check.request!==p||p.atSource||check.error!=null||recording||editBusy||transportPending||p.snapshot!==model||p.timeline!=songView)return
         var inserted=emptyList<MidiNote>();var created:Long?=null
         update(after={ok->if(ok){
-            if(created!=null){selectedArrangementClip=p.targetTrackId to created!!;selection=emptySet()}
-            else {selection=inserted.map{it.onEventId}.toSet();selectionFrame=null}
+            selectedArrangementClip=null;selection=emptySet();selectionFrame=null
             message=if(created!=null)"Clip pasted." else "Pasted ${inserted.size} notes."
             cancelPaste()
         }}){
@@ -1135,6 +1137,9 @@ fun EditorScreen(
                                 channel=ch;contextTarget=null;dialog=EditorDialog.CHANNEL_MENU
                             }},
                             onOpenSustain={ch->if(!recording&&!transportPending&&!takeFailure){channel=ch;openSustainChannel()}},
+                            onSustainOptions={ch->if(!recording&&!editBusy&&!transportPending&&!takeCommitPending&&!takeFailure){
+                                sustainTarget=model to ch;contextTarget=null;dialog=EditorDialog.SUSTAIN_MENU
+                            }},onCancelPlacement=::cancelPaste,
                             selectedChannel=channel,onTrackOptions={id->selectTrack(id);contextTarget=null;dialog=EditorDialog.TRACK_MENU},onDismissContext={contextTarget=null},accessibleMarker={slowTick.longValue},
                             onClipChange=::editClip,onCopyClip=::copyTimelineClip,
                             onCreateClip={id,tick->
@@ -1213,6 +1218,7 @@ fun EditorScreen(
                             onViewportChanged={contextTarget=null;follow=false;savedRolls[track.id]=rollViewport.value},
                             meters=rollMeters,
                             recordedPreview={recordedPreview},timelineOffset=activeClip()?.offset?:0L,velocityVisible=velocityOpen,
+                            onCancelPlacement=::cancelPaste,contextShowing=contextTarget!=null,
                             pasteVisual=pasteVisual,onPlacePaste={tick,key->relocatePaste(track.id,tick,key)},onResizeExact={dialog=EditorDialog.NOTES}
                         )
                     }
@@ -1265,7 +1271,7 @@ fun EditorScreen(
                             .padding(horizontal=2.dp),horizontalAlignment=Alignment.CenterHorizontally){
                             // A short one-row action strip leaves the actual piano-roll ghost visible.
                             // Only explain real errors or the neutral original position, not transient work.
-                            val issue=check?.error?:if(p.atSource)"Tap or drag to move copy" else null
+                            val issue=check?.error?:if(p.atSource)"Drag to move; tap outside to cancel" else null
                             if(issue!=null)Text(issue,Modifier.padding(horizontal=6.dp).semantics{liveRegion=LiveRegionMode.Polite},
                                 fontSize=11.sp,color=TextMuted,maxLines=2,overflow=TextOverflow.Ellipsis)
                             Row(Modifier.horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically){
@@ -1376,8 +1382,9 @@ fun EditorScreen(
         dialog=EditorDialog.REMOVE_TARGET
     }
     when(dialog){
-        EditorDialog.PROJECT_MENU -> ActionMenu("Project",listOf(
+        EditorDialog.PROJECT_MENU -> ActionMenu("Project",listOfNotNull(
             MenuAction("Export MIDI","Save a .mid file"){dialog=null;resolveTakeThen(onExport)},
+            onExportMp3?.let { export -> MenuAction("Export MP3","Save the audible arrangement"){dialog=null;resolveTakeThen { export(mutedTrackIds) }} },
             MenuAction("Rename project",enabled=!recording){dialog=EditorDialog.RENAME},
             MenuAction(if(metronome)"Metronome on" else "Metronome off"){metronome=!metronome;transport.setMetronome(metronome);dialog=null}
         ),{dialog=null})
@@ -1424,7 +1431,7 @@ fun EditorScreen(
             }
             if(trackChannels.isNotEmpty()&&model.sustainChannelForTrack(track.id)==null){
                 val muted=track.id in mutedTrackIds
-                add(MenuAction(if(muted)"Unmute track" else "Mute track","Playback preview only · MIDI export unchanged",enabled=!recording&&!editBusy&&!transportPending&&!takeCommitPending&&!takeFailure){
+                add(MenuAction(if(muted)"Unmute track" else "Mute track","Playback and MP3 · MIDI unchanged",enabled=!recording&&!editBusy&&!transportPending&&!takeCommitPending&&!takeFailure){
                     if(playing)stop()
                     mutedTrackIds=if(muted)mutedTrackIds-track.id else mutedTrackIds+track.id
                     dialog=null
@@ -1439,6 +1446,32 @@ fun EditorScreen(
             }
             add(MenuAction("Delete channel ${channel+1}",enabled=!recording&&!editBusy){askRemove(channel)})
         },{dialog=null})
+        EditorDialog.SUSTAIN_MENU, EditorDialog.REMOVE_SUSTAIN -> {
+            val target=sustainTarget
+            if(target==null||target.first!==model)LaunchedEffect(Unit){sustainTarget=null;dialog=null}
+            else {
+                val (snapshot,ch)=target
+                val enabled=!recording&&!editBusy&&!transportPending&&!takeCommitPending&&!takeFailure
+                val close={sustainTarget=null;dialog=null}
+                val hasPedal=snapshot.controlIndex.hasController(ch,64)
+                val removable=remember(snapshot,ch){snapshot.hasBackingSustain(ch)}
+                if(dialog==EditorDialog.SUSTAIN_MENU)ActionMenu("Sustain · CH ${ch+1}",listOf(
+                    MenuAction("Auto Sustain",if(hasPedal)"Existing pedal is protected" else "Connect notes on CH ${ch+1}",enabled&&!hasPedal){
+                        close();update { require(editor.project===snapshot){"Project changed; reopen Sustain"};editor.autoSustain(ch) }
+                    },
+                    MenuAction("Delete",if(removable)"Backing sustain only" else "Recorded pedal stays with its take",enabled&&removable){dialog=EditorDialog.REMOVE_SUSTAIN}
+                ),close)
+                else DawModal("Delete sustain on CH ${ch+1}?",close,"Delete",enabled=enabled,onConfirm={
+                    close()
+                    update(after={ok->if(ok){ccSelected=null;selectedArrangementClip=null;selection=emptySet();selectionFrame=null
+                        message="Sustain deleted. You can undo this edit."
+                    }}){
+                        require(editor.project===snapshot){"Project changed; reopen Sustain"}
+                        editor.deleteBackingSustain(ch)
+                    }
+                },dangerous=true){Text("Remove this channel’s backing pedal. Notes, other channels and pedal recorded with a take stay.",color=DawChrome.Ink,fontSize=14.sp)}
+            }
+        }
         EditorDialog.TRACK_CHANNELS -> ActionMenu("MIDI channel",trackChannels.map{ch->
             MenuAction("Channel ${ch+1}",if(ch==channel)"Selected" else null){
                 releaseHeld(silenceBacking=!playing);channel=ch;dialog=EditorDialog.TRACK_MENU
@@ -1468,6 +1501,18 @@ fun EditorScreen(
             MenuAction("Play note","Accessible note input"){dialog=EditorDialog.PLAY_NOTE}
         ),{dialog=null})
         EditorDialog.VELOCITY_MENU -> ActionMenu("Velocity",listOf(
+            MenuAction("Auto Velocity",if(selection.isEmpty())"Shape flat dynamics in this clip" else "Shape selected notes only",
+                enabled=!recording && !editBusy && activeClip()!=null){
+                val row=track.id;val owner=selectedClipId;val ids=selection.toSet();val snapshot=model
+                dialog=null
+                if(owner!=null){
+                    var count=0
+                    update(after={ok->if(ok)message=if(count==0)"Velocity kept: no flat phrase to shape." else "Velocity updated for $count notes."}){
+                        require(editor.project===snapshot){"Clip changed. Try Auto Velocity again."}
+                        count=editor.autoVelocity(row,owner,ids)
+                    }
+                }
+            },
             MenuAction("Expand velocity"){veloShare=.95f;dialog=null},
             MenuAction("Restore velocity height"){veloShare=.27f;dialog=null},
             MenuAction("Exact velocity values"){dialog=EditorDialog.NOTES},
@@ -1802,7 +1847,7 @@ private fun menuGlyph(label:String):DawGlyph?=when{
     label.startsWith("Copy")->DawGlyph.COPY
     label.startsWith("Split")->DawGlyph.SCISSORS
     label.startsWith("Delete")||label.startsWith("Discard")->DawGlyph.TRASH
-    label=="Export MIDI"->DawGlyph.DOWNLOAD
+    label=="Export MIDI" || label=="Export MP3"->DawGlyph.DOWNLOAD
     label.startsWith("Rename")||label=="Edit notes"->DawGlyph.PENCIL
     label.startsWith("Add track")||label.startsWith("Add channel")||label=="New clip"->DawGlyph.PLUS
     label=="Instrument"->DawGlyph.PIANO

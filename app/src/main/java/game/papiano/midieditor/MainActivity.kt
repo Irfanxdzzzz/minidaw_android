@@ -207,10 +207,14 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMult
         model.finishExport(uri)
     }
     // Registered at a stable top-level position even when the restored process starts at Home.
+    val exportMp3 = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/mpeg")) { uri ->
+        model.finishExport(uri)
+    }
+    val renderPercent by model.renderPercent.collectAsState()
     val readyExport = model.preparedExport
     LaunchedEffect(readyExport) {
         if (readyExport != null && model.markExportLaunched(readyExport)) {
-            try { exportMidi.launch(readyExport.fileName) }
+            try { (if(readyExport.fileName.endsWith(".mp3",true))exportMp3 else exportMidi).launch(readyExport.fileName) }
             catch (e: Exception) {
                 model.finishExport(null)
                 model.show("Cannot open the save picker. Your project is safe. Try exporting again.")
@@ -274,12 +278,19 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMult
                 recoveredTake=editorInput.second,
                 onHome = model::home,
                 onExport = model::prepareExport,
+                onExportMp3 = model::prepareMp3,
                 engine = model.engine
             )
         }
         }
         }
-        if (model.busy && inEditor) {
+        renderPercent?.let { percent ->
+            DawModal("Rendering MP3", model::cancelRender, "Cancel", onConfirm=model::cancelRender,showCancel=false) {
+                Text("$percent%")
+                LinearProgressIndicator(progress={percent / 100f},modifier=Modifier.fillMaxWidth())
+            }
+        }
+        if (model.busy && inEditor && renderPercent == null) {
             CircularProgressIndicator(
                 modifier = Modifier.align(Alignment.TopEnd)
                     .windowInsetsPadding(editorControlInsets.only(WindowInsetsSides.Top + WindowInsetsSides.End))

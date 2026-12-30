@@ -284,7 +284,9 @@ class ImportContractTest {
         rule.onAllNodesWithContentDescription(pedalLabel).assertCountEquals(1)
         desc(pedalLabel).assertIsDisplayed()
         captureDashboardOnCleanCi("repaired-import-arrangement.png")
-        desc(pedalLabel).performTouchInput { click(center) }
+        val pedalSurface=arrangement
+        val pedalY=desc(pedalLabel).fetchSemanticsNode().boundsInRoot.center.y-pedalSurface.fetchSemanticsNode().boundsInRoot.top
+        pedalSurface.performTouchInput { click(androidx.compose.ui.geometry.Offset(width*.5f,pedalY)) }
         waitDesc("Sustain Pedal CC64 automation.")
         captureDashboardOnCleanCi("repaired-import-cc64.png")
         action("Editing tools").performClick()

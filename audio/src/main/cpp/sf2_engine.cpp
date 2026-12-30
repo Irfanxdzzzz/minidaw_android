@@ -195,6 +195,7 @@ Sf2Engine::~Sf2Engine() { tsf_close(font_); }
 bool Sf2Engine::hasPreset(int bank,int program) const noexcept {
     return tsf_get_presetindex(font_,bank,program)>=0;
 }
+bool Sf2Engine::hasVoices() const noexcept { return tsf_active_voice_count(font_) > 0; }
 int Sf2Engine::presetCount() const noexcept { return tsf_get_presetcount(font_); }
 bool Sf2Engine::enqueue(Message m) noexcept {
     unsigned w=write_.load(std::memory_order_relaxed);

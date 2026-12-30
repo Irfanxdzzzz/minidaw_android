@@ -405,7 +405,7 @@ internal fun ArrangementScreen(
     onOpenClip:((MidiClip,Long?)->Unit)?=null,
     onChannelOptions:(Int)->Unit={},
     onTrackOptions:(Long)->Unit={},
-    onOpenSustain:(Int)->Unit={},
+    onOpenSustain:(Int)->Unit={}, onSustainOptions:(Int)->Unit={}, onCancelPlacement:()->Unit={},
     recordingPreview:()->List<NewMidiNote> = {emptyList()},
     recordingTrack:Long?=null,
     recordingChannel:Int?=null,
@@ -459,6 +459,8 @@ internal fun ArrangementScreen(
     val addTrack by rememberUpdatedState(onAddTrack)
     val channelOptions by rememberUpdatedState(onChannelOptions)
     val openPedal by rememberUpdatedState(onOpenSustain)
+    val pedalOptions by rememberUpdatedState(onSustainOptions)
+    val cancelPlacement by rememberUpdatedState(onCancelPlacement)
     val trackOptions by rememberUpdatedState(onTrackOptions)
     val isLocked by rememberUpdatedState(interactionLocked||recordingChannel!=null)
     val currentRecording by rememberUpdatedState(recordingPreview)
@@ -759,7 +761,7 @@ internal fun ArrangementScreen(
                                     if(!isLocked&&input.projection===projection&&placement==null){
                                         gestureSequence.advance();tapHistory.previous=null;chooseClip(null);select(emptySet());dismissContext()
                                         val pedal=track.pedalChannel
-                                        if(pedal!=null)openPedal(pedal)else trackOptions(track.id)
+                                        if(pedal!=null)pedalOptions(pedal)else trackOptions(track.id)
                                     }
                                 }
                                 Box(
@@ -769,7 +771,7 @@ internal fun ArrangementScreen(
                                         .clickable(
                                             role=Role.Button,
                                             enabled=!interactionLocked && recordingChannel==null&&pasteVisual==null,
-                                            onClickLabel=if(track.pedalChannel!=null)"Edit sustain pedal" else "Track settings",
+                                            onClickLabel=if(track.pedalChannel!=null)"Sustain options" else "Track settings",
                                             onClick=showTrackContext
                                         ).semantics {
                                             contentDescription=track.inlinePedal?.let{"Existing Sustain CC64 on channel ${it+1}"}
@@ -778,6 +780,9 @@ internal fun ArrangementScreen(
                                             stateDescription=listOf(if(isChosen)"Selected" else "Not selected")
                                                 .plus(track.channelNumbers.map{"Channel ${it+1}"}).plus(if(track.pedalChannel!=null)listOf("Shared sustain pedal, CC64")else if(track.id in mutedTrackIds)listOf("Muted")else emptyList()).joinToString(", ")
                                             customActions=listOfNotNull(
+                                                if(track.pedalChannel!=null)CustomAccessibilityAction("Edit sustain on timeline"){
+                                                    if(!isLocked&&placement==null){openPedal(track.pedalChannel);true}else false
+                                                }else null,
                                                 if(track.clipRow)CustomAccessibilityAction("Add clip at playhead") {
                                                     if(!isLocked&&placement==null){choose(track.id);createClip(track.id,lineAt(currentPlayhead()));true}else false
                                                 }else null
@@ -881,7 +886,8 @@ internal fun ArrangementScreen(
                                             }?.id
                                         }
                                         if(p!=null&&!isLocked){
-                                            val grab=if(rowId==p.trackId && rawTick in p.tick until safeAdd(p.tick,p.duration))rawTick-p.tick else 0L
+                                            val onGhost=rowId==p.trackId && rawTick in p.tick until safeAdd(p.tick,p.duration)
+                                            val grab=if(onGhost)rawTick-p.tick else 0L
                                             var draggingCopy=false
                                             fun placeAt(pos:Offset):Pair<Long?,Long>{
                                                 if((pos-from).getDistance()>viewConfiguration.touchSlop)draggingCopy=true
@@ -907,14 +913,17 @@ internal fun ArrangementScreen(
                                                     if(next==null||next.isConsumed){cancelled=true;break}
                                                     last=next
                                                     val (target,tick)=placeAt(next.position)
-                                                    ghostDrag=p.copy(trackId=target?:NO_DROP_ROW,tick=tick,valid=if(target==null)false else null)
+                                                    if(draggingCopy)ghostDrag=p.copy(trackId=target?:NO_DROP_ROW,tick=tick,valid=if(target==null)false else null)
                                                     next.consume()
                                                 }
                                                 if(pinched){
                                                     val v=viewport.value;if(v!=initialViewport)viewportChange?.invoke(v.left,v.visible)
                                                 }else if(!cancelled){
                                                     val (target,tick)=placeAt(last.position)
-                                                    if(input.model===now.model)place(target?:NO_DROP_ROW,tick)
+                                                    if(input.model===now.model){
+                                                        if(draggingCopy)place(target?:NO_DROP_ROW,tick)
+                                                        else if(!onGhost)cancelPlacement()
+                                                    }
                                                 }
                                             }finally{ghostDrag=null;viewportGesture.active=false}
                                             return@awaitEachGesture
@@ -988,6 +997,9 @@ internal fun ArrangementScreen(
                                         if(traceTaps&&doubleCandidate)android.util.Log.d("MiniDawClipTarget","quick complete g=$generation ticket=${gestureSequence.current} cancelled=$cancelled released=$released moved=$moved pinching=$pinching timedOut=${quick==null} locked=$isLocked sameProjection=${input.projection===now.projection}")
                                         if(cancelled)return@awaitEachGesture
                                         if(released && !moved) {
+                                            if(chosenClip!=null && exactClip==null && lane?.inlinePedal==null){
+                                                chooseClip(null);select(emptySet());dismissContext();last.consume();return@awaitEachGesture
+                                            }
                                             if(rowIndex!=null && !isLocked && input.projection===now.projection && gestureSequence.current==generation) {
                                                 if(doubleCandidate) {
                                                     // The exact target was resolved before the gesture began, using

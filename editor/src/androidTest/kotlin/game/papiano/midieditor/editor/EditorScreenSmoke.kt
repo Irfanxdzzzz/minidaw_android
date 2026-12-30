@@ -240,6 +240,8 @@ class EditorScreenSmoke {
             rule.onNodeWithContentDescription("Confirm paste").assertIsDisplayed().assertIsNotEnabled()
             assertEquals(1,state.notes().size)
             rule.onNodeWithContentDescription("Cancel paste").performClick()
+            // Cancel ended placement; the original is no longer selected.
+            roll.performTouchInput { click(noteBounds.center) }
             tools("Delete selection")
             rule.waitUntil(10_000){state.notes().isEmpty()}
             rule.runOnIdle { assertTrue(state.notes().isEmpty()) }
@@ -294,7 +296,8 @@ class EditorScreenSmoke {
             rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() }
             val pedal="Existing Sustain CC64 on channel 1"
             rule.onAllNodesWithContentDescription(pedal).assertCountEquals(1)
-            rule.onNodeWithContentDescription(pedal).performTouchInput{click(center)}
+            val pedalY=rule.onNodeWithContentDescription(pedal).fetchSemanticsNode().boundsInRoot.center.y-timeline.fetchSemanticsNode().boundsInRoot.top
+            timeline.performTouchInput{click(Offset(width*.5f,pedalY))}
             phase="dedicated CC64 values"
             rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("Sustain Pedal CC64 automation.",substring=true).fetchSemanticsNodes().isNotEmpty()}
             tools("Edit CC64 values")
