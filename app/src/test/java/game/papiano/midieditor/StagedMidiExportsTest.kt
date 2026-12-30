@@ -41,4 +41,18 @@ class StagedMidiExportsTest {
         reopened.discard(original.token)
         assertEquals(0,dir.listFiles()!!.size)
     }
+
+    @Test fun audioWriterFailureCancellationAndColdChooserHaveIndependentPayloads() {
+        val dir=temp.newFolder("mp3"); val store=StagedMidiExports(dir)
+        val bytes=ByteArray(1152){(it % 254).toByte()}
+        val success=store.prepareMp3("Take.mid"){it.writeBytes(bytes)}
+        assertEquals("Take.mp3",success.fileName)
+        val cold=StagedMidiExports(dir)
+        assertArrayEquals(bytes,cold.open(success.token).use{it.readBytes()})
+        assertTrue(runCatching{store.prepareMp3("Fail"){it.writeBytes(bytes);error("storage failure")}}.isFailure)
+        assertTrue(runCatching{store.prepareMp3("Cancel"){it.writeBytes(bytes);throw java.util.concurrent.CancellationException()}}.isFailure)
+        assertTrue(runCatching{store.prepareMp3("Empty"){it.writeBytes(byteArrayOf())}}.isFailure)
+        assertEquals(listOf(success.token+".mp3"),dir.list()!!.toList())
+        cold.discard(success.token);assertTrue(dir.listFiles()!!.isEmpty())
+    }
 }

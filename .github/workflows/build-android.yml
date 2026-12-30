@@ -13,7 +13,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [main, fix/arrangement-and-piano-roll, fix/editor-context-ownership, fix/compact-channel-workspace-dec30]
+    branches: [main, fix/arrangement-and-piano-roll, fix/editor-context-ownership, fix/compact-channel-workspace-dec30, fix/auto-expression-mp3-dec30]
     paths:
       - ".github/workflows/build-android.yml"
 
@@ -51,11 +51,11 @@ jobs:
           set +o pipefail
           yes | "$SDK_MANAGER" --licenses >/dev/null
           set -o pipefail
-          "$SDK_MANAGER" --install "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+          "$SDK_MANAGER" --install "platforms;android-36" "build-tools;36.0.0" "ndk;30.0.16248370" "cmake;3.22.1"
 
       - name: Native SoundFont playback contract
         run: |
-          g++ -std=c++17 -O2 -Wall -Wextra -pedantic -Iaudio/src/main/cpp audio/src/main/cpp/sf2_engine.cpp audio/src/test/cpp/sf2_engine_test.cpp -o "$RUNNER_TEMP/minidaw-sf2-test"
+          g++ -std=c++23 -O2 -Wall -Wextra -pedantic -Iaudio/src/main/cpp audio/src/main/cpp/sf2_engine.cpp audio/src/test/cpp/sf2_engine_test.cpp -o "$RUNNER_TEMP/minidaw-sf2-test"
           "$RUNNER_TEMP/minidaw-sf2-test" audio/src/main/assets/soundfonts/TimGM6mb.sf2
 
       - name: Unit tests and Android debug / performance APKs
@@ -69,6 +69,17 @@ jobs:
           :editor:assembleDebugAndroidTest
           :app:assembleDebug
           :app:assemblePerformance
+
+      - name: Verify all native ABI slices and 16KiB APK packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LLVM_READELF="$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for variant in debug performance; do
+            apk="app/build/outputs/apk/$variant/app-$variant.apk"
+            python3 .github/scripts/verify-native-packaging.py "$apk"
+            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
+          done
 
       # Build success (including the actual Android radio row hierarchy) is not verification: drive the installed app before
       # publishing APKs. The runner is ephemeral; neither SDK nor tests run locally.
@@ -181,6 +192,18 @@ jobs:
             echo "::error::Independent SMF interoperability verification failed"
             status=1
           fi
+          # Real Android JNI/SoundFont output, independently decoded outside Android.
+          if ! command -v ffprobe >/dev/null || ! command -v ffmpeg >/dev/null; then
+            sudo apt-get -qq update && sudo apt-get -qq install -y ffmpeg
+          fi
+          if timeout -k 2 30 "$adb" pull /sdcard/Download/minidaw-ui-evidence/mp3-fixtures "$out/mp3-fixtures" &&
+              python3 .github/scripts/verify-mp3-fixtures.py "$out/mp3-fixtures" > "$out/mp3-independent.txt" 2>&1; then
+            cat "$out/mp3-independent.txt"
+          else
+            cat "$out/mp3-independent.txt" 2>/dev/null || true
+            echo "::error::Actual MP3 export failed independent audio verification"
+            status=1
+          fi
           # Test the same app on real adjusted Android display configurations, not just
           # a desktop mockup. Use the lightweight Activity smoke only; no 4K screenshots.
           # A subshell EXIT handler restores the disposable emulator for the R8 gate.
@@ -262,8 +285,11 @@ jobs:
           fi
           exit "$status"
 
-      - name: Calculate APK checksums
+      - name: Package corresponding source and calculate APK checksums
         run: |
+          # Ship the exact complete corresponding source and wrapper with both binary artifacts.
+          git archive --format=tar.gz --prefix=minidaw/ -o "$RUNNER_TEMP/minidaw-source.tar.gz" HEAD
+          for type in debug performance; do cp "$RUNNER_TEMP/minidaw-source.tar.gz" "app/build/outputs/apk/$type/"; done
           (cd app/build/outputs/apk/debug && sha256sum app-debug.apk > app-debug.apk.sha256)
           (cd app/build/outputs/apk/performance && sha256sum app-performance.apk > app-performance.apk.sha256)
 
@@ -274,6 +300,7 @@ jobs:
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             app/build/outputs/apk/debug/app-debug.apk.sha256
+            app/build/outputs/apk/debug/minidaw-source.tar.gz
           if-no-files-found: error
           retention-days: 7
 
@@ -284,6 +311,7 @@ jobs:
           path: |
             app/build/outputs/apk/performance/app-performance.apk
             app/build/outputs/apk/performance/app-performance.apk.sha256
+            app/build/outputs/apk/performance/minidaw-source.tar.gz
           if-no-files-found: error
           retention-days: 7
 

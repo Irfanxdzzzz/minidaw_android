@@ -816,6 +816,13 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
         replaceTrack(owner.copy(events=mergeNewNotes(owner.events,pair)))
     }
 
+    /** Allocate through the editor's monotonic ID pool (also after Undo), commit once. */
+    internal fun appendPerformancePedal(lane:Long,channel:Int,points:List<Pair<Long,Int>>) {
+        val owner=track(lane)
+        val edges=points.map{(tick,value)->channelEvent(tick,0xb0,channel,64,value)}
+        replaceTrack(owner.copy(events=mergeNewNotes(owner.events,edges)))
+    }
+
     private fun verifiedHold(hold: SustainHold): SustainHold {
         val actualEnd = hold.actualEndTick
         val queryEnd = actualEnd ?: maxOf(project.durationTicks, checkedAdd(hold.actualStartTick, 1))

@@ -21,6 +21,9 @@ public:
     void resetStopped() noexcept;
     bool hasPreset(int bank, int program) const noexcept;
     int presetCount() const noexcept;
+    // Exclusive non-realtime render instance only; never use for the live audio device.
+    void offlineMessage(Message message) noexcept { apply(message); }
+    bool hasVoices() const noexcept;
     int sampleRate() const noexcept { return rate_; }
 private:
     explicit Sf2Engine(tsf* font, int rate) noexcept;

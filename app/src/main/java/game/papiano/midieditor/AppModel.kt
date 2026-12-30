@@ -109,6 +109,38 @@ class AppModel(application: Application, private val exportState: SavedStateHand
     private val exportFiles = StagedMidiExports(File(application.noBackupFilesDir, "midi-exports"))
     internal var preparedExport by mutableStateOf<ExportRequest?>(null)
         private set
+    private val pickerKindKey = "minidaw-created-document-kind"
+    private var mp3Job:Job? = null
+    internal val renderPercent = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
+    fun cancelRender(){ mp3Job?.cancel() }
+    fun prepareMp3(mutedTrackIds:Set<Long>) {
+        val snapshot=working?.project ?: return show("Open a project first.")
+        if(busy || preparedExport!=null || exportState.get<String>(pickerTokenKey)!=null)
+            return show("Finish the current operation first.")
+        val muted=mutedTrackIds.toSet()
+        operationBusy=true
+        renderPercent.value=0
+        mp3Job=viewModelScope.launch {
+            var pending:ExportRequest?=null
+            try {
+                val result=withContext(Dispatchers.IO) {
+                    val job=currentCoroutineContext()
+                    exportFiles.prepareMp3(snapshot.name) { file ->
+                        engine.renderMp3(snapshot,muted,file,{job.ensureActive()},{renderPercent.value=it})
+                    }.also { pending=it }
+                }
+                preparedExport=result
+                pending=null
+            } catch(e:CancellationException) { throw e }
+            catch(e:Exception){ show("MP3 export failed: "+(e.message ?: "Cannot render project")) }
+            finally {
+                pending?.let { item -> withContext(NonCancellable+Dispatchers.IO){exportFiles.discard(item.token)} }
+                renderPercent.value=null
+                operationBusy=false
+                mp3Job=null
+            }
+        }
+    }
     private val pickerTokenKey = "minidaw-create-document-token"
 
     init {
@@ -296,15 +328,17 @@ class AppModel(application: Application, private val exportState: SavedStateHand
      * The restored ActivityResultRegistry can deliver to a brand-new AppModel at Home. */
     internal fun markExportLaunched(request: ExportRequest): Boolean {
         if (preparedExport != request || exportState.get<String>(pickerTokenKey) != null) return false
+        exportState[pickerKindKey] = if(request.fileName.endsWith(".mp3",true))"MP3" else "MIDI"
         exportState[pickerTokenKey] = request.token
         preparedExport = null
         return true
     }
 
     fun finishExport(uri: Uri?) {
+        val kind=exportState.remove<String>(pickerKindKey) ?: "MIDI"
         val token = exportState.remove<String>(pickerTokenKey)
         if (token == null) {
-            if (uri != null) show("Export request unavailable. No MIDI was written. Open the project and export again.")
+            if (uri != null) show("Export request unavailable. No $kind was written. Open the project and export again.")
             return
         }
         if (uri == null) {
@@ -318,13 +352,13 @@ class AppModel(application: Application, private val exportState: SavedStateHand
             try {
                 withContext(Dispatchers.IO) {
                     exportFiles.open(token).use { input ->
-                        val output = resolver.openOutputStream(uri, "wt") ?: error("Cannot create MIDI file")
+                        val output = resolver.openOutputStream(uri, "wt") ?: error("Cannot create output file")
                         output.use { input.copyTo(it); it.flush() }
                     }
                 }
-                show("MIDI exported")
+                show("$kind exported")
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { show("MIDI export failed: " + (e.message ?: "Cannot write the selected file") + ". Your project is safe.") }
+            catch (e: Exception) { show("$kind export failed: " + (e.message ?: "Cannot write the selected file") + ". The destination may be incomplete; export again. Your project is safe.") }
             finally {
                 withContext(NonCancellable + Dispatchers.IO) { exportFiles.discard(token) }
                 writingExport = false

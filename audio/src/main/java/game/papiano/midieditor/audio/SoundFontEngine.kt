@@ -28,7 +28,7 @@ internal object NativeAudio {
 /**
  * One real SF2 sample bank with independent channels, plus an internal drum click channel.
  * Native AAudio output is preferred; AudioTrack is the compatibility fallback.
- * No file/audio export or synthesized placeholder sound. Call loading and starting off the UI thread.
+ * MP3 export uses a separate offline instance of this same bank. Keep sound I/O off the UI thread.
  */
 class SoundFontEngine(context: Context) : Closeable {
     private val app = context.applicationContext
@@ -55,24 +55,36 @@ class SoundFontEngine(context: Context) : Closeable {
     /** Load the privately bundled actual GM bank, not an oscillator. */
     fun loadDefaultSoundFont(): Boolean {
         return try {
-            val dir = File(app.cacheDir, "minidaw-fonts").apply { mkdirs() }
-            val font = File(dir, "TimGM6mb.sf2")
-            if (!font.exists() || font.length() != 5969788L) {
-                val tmp = File.createTempFile("gm-", ".tmp", dir)
-                try {
-                    app.assets.open("soundfonts/TimGM6mb.sf2").use { input ->
-                        tmp.outputStream().use { input.copyTo(it) }
-                    }
-                    if (!tmp.renameTo(font)) {
-                        tmp.copyTo(font, overwrite = true)
-                    }
-                } finally { tmp.delete() }
-            }
+            val font = bundledBankFile()
             loadSoundFont(font.absolutePath, "General MIDI")
         } catch (e: Exception) {
             lastError = e.message ?: "Unable to read the included SoundFont."
             false
         }
+    }
+
+    private fun bundledBankFile():File = synchronized(bankInstallLock) {
+        val dir=File(app.cacheDir,"minidaw-fonts")
+        check(dir.isDirectory || dir.mkdirs()) { "Cannot open instrument storage" }
+        val bank=File(dir,"TimGM6mb.sf2")
+        if(!bank.isFile || bank.length()!=5969788L) {
+            val partial=File.createTempFile("gm-", ".tmp", dir)
+            try {
+                app.assets.open("soundfonts/TimGM6mb.sf2").use { input ->
+                    partial.outputStream().use { output -> input.copyTo(output) }
+                }
+                check(partial.length()==5969788L) { "Incomplete built-in instrument bank" }
+                java.nio.file.Files.move(partial.toPath(),bank.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } finally { partial.delete() }
+        }
+        bank
+    }
+
+    fun renderMp3(project:game.papiano.midieditor.midi.MidiProject, muted:Set<Long>, target:File,
+                  checkActive:()->Unit, report:(Int)->Unit) {
+        try { OfflineMp3.write(project,muted,bundledBankFile(),target,checkActive,report) }
+        catch(e:LinkageError){ throw IllegalStateException("MP3 encoder unavailable on this device",e) }
     }
 
     /**
@@ -327,5 +339,5 @@ class SoundFontEngine(context: Context) : Closeable {
         }
     }
 
-    companion object { const val MAX_FONT_BYTES: Long = 128L * 1024L * 1024L }
+    companion object { private val bankInstallLock = Any(); const val MAX_FONT_BYTES: Long = 128L * 1024L * 1024L }
 }
