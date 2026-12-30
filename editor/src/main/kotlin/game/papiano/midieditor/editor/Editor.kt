@@ -1295,7 +1295,7 @@ fun EditorScreen(
                 val velocityGripHeight=if(velocityOpen)heights.velocity.dp
                     else minOf(48.dp,paneRange.dp)
                 if(!automationView)VelocityRailGrip(Modifier.align(AbsoluteAlignment.BottomLeft)
-                    .windowInsetsPadding(controlInsets.only(WindowInsetsSides.Left)).width(48.dp)
+                    .windowInsetsPadding(controlInsets.only(WindowInsetsSides.Left)).width(RollGutterWidth.dp)
                     .height(velocityGripHeight), velocityOpen,heights.velocity/paneRange,paneRange,
                     onChange={share->contextTarget=null;velocityOpen=share>0f;if(velocityOpen)veloShare=share.coerceIn(.10f,.95f)},
                     onTap={if(velocityOpen)dialog=EditorDialog.VELOCITY_MENU else {contextTarget=null;veloShare=.27f;velocityOpen=true}})

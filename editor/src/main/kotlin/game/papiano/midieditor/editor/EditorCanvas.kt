@@ -248,7 +248,7 @@ internal fun PianoRollCanvas(
     val safeLeft=insets.getLeft(den,LocalLayoutDirection.current).toFloat()
     val safeTop=WindowInsets.displayCutout.getTop(den).toFloat()
     val gutter=with(den){RollGutterWidth.dp.toPx()}+safeLeft
-    val keyLeft=safeLeft // logical/touchable width stays outside the system cutout
+    val keyLeft=gutter-with(den){RollKeyWidth.dp.toPx()} // painted/played face excludes cutout and neutral margin
     val labelSize=with(den){10.sp.toPx()}
     val ruler=rollRulerPx(den,safeTop)
     val labelPaint=remember(den){Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply{textSize=labelSize}}
@@ -373,11 +373,11 @@ internal fun PianoRollCanvas(
             frameGeneration[0]++
             val origin=first.position
             val base=metrics()
-            if(origin.x in safeLeft..<gutter&&origin.y in ruler..<base.height){
+            if(origin.x in keyLeft..<gutter&&origin.y in ruler..<base.height){
                 first.consume()
                 try{
                     fun updateKeys(positions:List<Offset>){
-                        val next=positions.filter{it.x in safeLeft..<gutter&&it.y in ruler..<base.height}
+                        val next=positions.filter{it.x in keyLeft..<gutter&&it.y in ruler..<base.height}
                             .mapTo(mutableSetOf()){base.railKeyAt(it.x,it.y,keyLeft)}
                         val previous=rollKeys.value
                         if(previous==next)return
@@ -872,7 +872,10 @@ internal fun VelocityCanvas(
         if(prev!==index){val old=pending.value;snapshotFlow{noteSample.value?.index===index}.first{it}
             if(old===pending.value)pending.value=null;prev=index}
     }
-    Box(modifier.background(SurfaceDark).onSizeChanged{budget.intValue=(it.width/2).coerceIn(160,1000)}.semantics{contentDescription="Velocity lane. Drag a bar vertically or draw across bars. Exact values in Edit notes."}
+    Box(modifier.background(SurfaceDark).onSizeChanged{budget.intValue=(it.width/2).coerceIn(160,1000)}.semantics{
+        contentDescription="Velocity lane. Drag a bar vertically or draw across bars. Exact values in Edit notes."
+        editorViewport=EditorViewportEvidence(viewport.value.left,viewport.value.span,gutter,offset=timelineOffset)
+    }
         .pointerInput(index,trackId,interaction,gutter,timeBounds){
             awaitEachGesture {
                 val down=awaitFirstDown(requireUnconsumed=false)

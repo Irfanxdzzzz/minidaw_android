@@ -9,8 +9,11 @@ class PhoneRailGeometryTest {
     @Test fun phoneOverviewCutoutFacesAndOctaveInk() {
         for(dp in listOf(1f,2.36f,3f)) for(insetDp in listOf(0f,34f))
         for(count in listOf(24,48,64)) for(fontScale in listOf(1f,1.5f)) {
-            val left=insetDp*dp
-            val white=RollGutterWidth*dp
+            val railEnd=(insetDp+RollGutterWidth)*dp
+            val white=RollKeyWidth*dp
+            val left=railEnd-white
+            assertEquals(48f*dp,railEnd-insetDp*dp,.001f)
+            assertEquals(4f*dp,left-insetDp*dp,.001f)
             val edge=left+white*RailBlackEnd
             assertEquals(44*dp,white,.001f)
             assertEquals(26.4f*dp,edge-left,.001f)

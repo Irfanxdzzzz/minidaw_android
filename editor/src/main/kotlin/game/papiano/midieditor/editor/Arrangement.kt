@@ -778,7 +778,7 @@ internal fun ArrangementScreen(
                                             stateDescription=listOf(if(isChosen)"Selected" else "Not selected")
                                                 .plus(track.channelNumbers.map{"Channel ${it+1}"}).plus(if(track.pedalChannel!=null)listOf("Shared sustain pedal, CC64")else if(track.id in mutedTrackIds)listOf("Muted")else emptyList()).joinToString(", ")
                                             customActions=listOfNotNull(
-                                                if(track.noteRow)CustomAccessibilityAction("Add clip at playhead") {
+                                                if(track.clipRow)CustomAccessibilityAction("Add clip at playhead") {
                                                     if(!isLocked&&placement==null){choose(track.id);createClip(track.id,lineAt(currentPlayhead()));true}else false
                                                 }else null
                                             )
@@ -1278,7 +1278,7 @@ internal fun ArrangementScreen(
                         val addClipLabel="Add clip to "+t.name.ifBlank{"Track "+(i+1)}
                         // The immutable clip list owns add/no-add. A cold visual
                         // projection must not temporarily remove the empty-row action.
-                        if(t.noteRow &&
+                        if(t.clipRow &&
                             model.clipsForTrack(t.id).isEmpty() && (model.pedalLaneForTrack(t.id)?.let{it==t.id}!=false) && recordingChannel==null){
                             val y=with(density){(i*rowPx-scrollPx()).toDp()}
                             Box(Modifier.offset(x=6.dp,y=y).height(rowHeight).width(48.dp),contentAlignment=Alignment.Center){

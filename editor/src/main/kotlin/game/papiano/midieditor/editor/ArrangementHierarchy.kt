@@ -9,7 +9,10 @@ internal data class ArrangementLane(val id:Long,val name:String,val channelNumbe
     val inlinePedal:Int?=null,val pedalChannel:Int?=inlinePedal,val headerChannel:Int?=null) {
     // Only a channel with no independently owned note row needs a non-MIDI shell.
     val channelOnly:Boolean get()=headerChannel!=null && id<0
-    val noteRow:Boolean get()=!channelOnly && pedalChannel==null && inlinePedal==null && channelNumbers.isNotEmpty()
+    // Both a real piano track and a dedicated automation track own clips.
+    // Note drops, however, must remain restricted to note tracks.
+    val clipRow:Boolean get()=!channelOnly && inlinePedal==null && channelNumbers.isNotEmpty()
+    val noteRow:Boolean get()=clipRow && pedalChannel==null
 }
 
 /** A track-open command is navigation, not a timeline hit or a request to create a clip. */

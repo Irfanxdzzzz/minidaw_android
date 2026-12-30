@@ -16,7 +16,12 @@ class ChannelHierarchyTest {
         assertEquals(listOf(0,3),r.mapNotNull{it.headerChannel})
         assertEquals(listOf(first,other,pedal,bass),r.map{it.id})
         assertEquals(listOf(0,null,null,3),r.map{it.headerChannel})
-        assertEquals(0,r.single{it.id==pedal}.pedalChannel)
+        val pedalLane=r.single{it.id==pedal}
+        assertEquals(0,pedalLane.pedalChannel)
+        assertTrue("Dedicated automation lane owns editable clips",pedalLane.clipRow)
+        assertFalse("Dedicated automation lane cannot receive note drops",pedalLane.noteRow)
+        assertTrue(r.filter{it.id!=pedal}.all{it.clipRow&&it.noteRow})
+        assertFalse("Inline automation is a view of channel data",ArrangementLane(-2,"Sustain",listOf(0),inlinePedal=0).clipRow)
         assertTrue(r.indexOfFirst{it.id==pedal}<r.indexOfFirst{it.headerChannel==3})
         assertArrayEquals(before,MidiCodec.write(project))
         e.deleteChannel(3);e.deleteChannel(0)
@@ -34,5 +39,6 @@ class ChannelHierarchyTest {
         val saved=MidiCodec.read(MidiCodec.write(e.project))
         assertEquals(listOf(4,6),rows(saved).mapNotNull{it.headerChannel})
         assertTrue(arrangementLanes(saved).isEmpty())
+        assertTrue("Setup-only shells cannot own MIDI clips",rows(saved).all{it.channelOnly&&!it.clipRow&&!it.noteRow})
     }
 }

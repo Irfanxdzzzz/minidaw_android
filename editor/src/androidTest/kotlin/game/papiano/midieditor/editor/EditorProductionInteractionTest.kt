@@ -588,13 +588,23 @@ class EditorProductionInteractionTest {
         val originalProject=changed.get()
         val original=originalProject.notes().single()
         val old = waitForInk()
-        val rollLeft = roll.fetchSemanticsNode().boundsInRoot.left
-        val laneBounds = lane.fetchSemanticsNode().boundsInRoot
+        val rollNode=roll.fetchSemanticsNode()
+        val rollLeft = rollNode.boundsInRoot.left
+        val laneNode = lane.fetchSemanticsNode()
+        val laneBounds = laneNode.boundsInRoot
         val laneLeft = laneBounds.left
-        val oldX = old.left + rollLeft - laneLeft
-        val gutter=desc("Velocity options").fetchSemanticsNode().boundsInRoot.right-laneLeft
-        val view=roll.fetchSemanticsNode().config[EditorViewportKey]
-        val cursorX=gutter+((480-view.offset-view.left)/view.span*(laneBounds.width-gutter)).toFloat()
+        val view=laneNode.config[EditorViewportKey]
+        val gutter=view.gutter
+        val gripRight=desc("Velocity options").fetchSemanticsNode().boundsInRoot.right-laneLeft
+        assertTrue("Velocity grip must not overlap editable time canvas: grip=$gripRight, gutter=$gutter",
+            gripRight<=gutter+1f)
+        val rollView=rollNode.config[EditorViewportKey]
+        assertEquals("Piano roll and velocity must align their grid origins",
+            rollLeft+rollView.gutter,laneLeft+gutter,1f)
+        fun laneX(projectTick:Long)=gutter+((projectTick-view.offset-view.left)/view.span*(laneBounds.width-gutter)).toFloat()
+        val oldX=laneX(original.startTick+view.offset)
+        assertEquals("Rendered note onset must match the velocity lane",oldX,old.left+rollLeft-laneLeft,2f)
+        val cursorX=laneX(480)
         data class LaneInk(val above:Int,val below:Int,val fullHeight:Int,val bar:Int)
         fun laneInk(pm:androidx.compose.ui.graphics.PixelMap,x:Float):LaneInk {
             val top=(pm.height*.07f).toInt()
@@ -2255,7 +2265,7 @@ class EditorProductionInteractionTest {
         assertTrue("Expected black keys on the left, ending before the white key faces beside grid: $different scan lines",different>=6)
         // The protected side inset is not part of the piano: it must not
         // visually double the key length on a full-screen landscape handset.
-        val keyLeft=v.gutter-RollGutterWidth*pxPerDp
+        val keyLeft=v.gutter-RollKeyWidth*pxPerDp
         if(keyLeft>=4f*pxPerDp){
             val insetX=(keyLeft*.5f).roundToInt()
             val faceX=(v.gutter-2f*pxPerDp).roundToInt()
@@ -2266,7 +2276,7 @@ class EditorProductionInteractionTest {
         }
         // Read the rendered octave ink in the white tip column, beyond every black key.
         // The underlying separator is light gray, so it cannot pass as text.
-        val labelStart=(keyLeft+RollGutterWidth*pxPerDp*.63f).roundToInt().coerceIn(0,pm.width-1)
+        val labelStart=(keyLeft+RollKeyWidth*pxPerDp*.63f).roundToInt().coerceIn(0,pm.width-1)
         val labelEnd=(v.gutter-1f*pxPerDp).roundToInt().coerceIn(labelStart,pm.width-1)
         val labelY=(v.ruler+1f*pxPerDp).roundToInt() until (pane.height-24f*pxPerDp).roundToInt()
         val labelInk=labelY.sumOf{y->(labelStart..labelEnd).count{x->pm[x,y].red<.28f}}
@@ -2275,8 +2285,8 @@ class EditorProductionInteractionTest {
         // Sample real rendered scanlines. Ignore labels, dividers and strokes rather
         // than hardcoding the current octave or assuming an mdpi physical device.
         val endFace=(v.gutter-1.5f*pxPerDp).roundToInt().coerceIn(0,pm.width-1)
-        val insideBlack=(keyLeft+RollGutterWidth*pxPerDp*.51f).roundToInt().coerceIn(0,pm.width-1)
-        val beyondBlack=(keyLeft+RollGutterWidth*pxPerDp*.75f).roundToInt().coerceIn(0,pm.width-1)
+        val insideBlack=(keyLeft+RollKeyWidth*pxPerDp*.51f).roundToInt().coerceIn(0,pm.width-1)
+        val beyondBlack=(keyLeft+RollKeyWidth*pxPerDp*.75f).roundToInt().coerceIn(0,pm.width-1)
         val scan=(maxOf(v.ruler+2f,pane.height*.18f).roundToInt() until (pane.height*.70f).roundToInt())
         val white=scan.filter{y-> val a=pm[xa,y]; a.red>.88f && a.red<.93f && a.blue>.89f }
         val flat=white.count{y->val a=pm[xa,y];val b=pm[endFace,y]
@@ -2890,8 +2900,22 @@ class EditorProductionInteractionTest {
             return Offset(x,y)
         }
         val from=row("Track 1: Piano");val dest=row("Track 2: Receiver")
-        t.performTouchInput {down(from);advanceEventTime(750)}
+        val holdMillis=android.view.ViewConfiguration.getLongPressTimeout().toLong()+250L
+        val holdStart=android.os.SystemClock.uptimeMillis()
+        t.performTouchInput {down(from);advanceEventTime(holdMillis)}
         try {
+            // No movement until the platform recognises the actual held contact. Merely
+            // advancing the synthetic event timestamp with no event to dispatch does
+            // not let awaitPointerEventScope's timeout elapse on a real Android runner.
+            android.os.SystemClock.sleep(holdMillis)
+            rule.waitUntil(10_000){
+                val selection=runCatching{t.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription]}.getOrNull()
+                selection=="Selected clip ticks 0 to 3840, end exclusive"
+            }
+            assertTrue("Long press must have actually elapsed before moving",
+                android.os.SystemClock.uptimeMillis()-holdStart>=holdMillis)
+            android.util.Log.i("MiniDawFrame","Held arrangement source confirmed after ${android.os.SystemClock.uptimeMillis()-holdStart}ms, from=$from dest=$dest")
+            assertSame("Holding must not mutate MIDI",original,changed.get())
             // Sample the actual outlined ghost WHILE the finger is down and between
             // rows. A ghost snapping between row centres must not pass.
             for(frac in listOf(.30f,.48f,.70f)) {
@@ -2905,6 +2929,8 @@ class EditorProductionInteractionTest {
                     val xx=(x+4*pxPerDp).toInt()
                     (xx until minOf(xx+8,screen.width)).count{col->white(screen[col,yy])}>=8
                 }
+                android.util.Log.i("MiniDawFrame","Held arrangement sample $frac finger=$finger border=$outline density=$pxPerDp")
+                visualEvidence("held-arrangement-ghost-${(frac*100).toInt()}")
                 assertTrue("No two sides of moving real clip: $outline at $finger",outline.size>=2)
                 val centre=(outline.first()+outline.last())*.5f
                 assertEquals("Ghost followed vertical pointer at $frac (not row centre)",finger.y,centre,3f*pxPerDp)
@@ -3197,11 +3223,16 @@ class EditorProductionInteractionTest {
         rule.onNodeWithText("Save note").performClick()
         rule.waitUntil(10_000){changed.get().notes().first().endTick==143L}
         assertEquals(180L,MidiCodec.read(MidiCodec.write(changed.get())).notes().single().endTick)
-        val r=roll.fetchSemanticsNode().boundsInRoot
-        val gutter=desc("Swipe up to show velocity lane").fetchSemanticsNode().boundsInRoot.right-r.left
+        val rollNode=roll.fetchSemanticsNode()
+        val visible=rollNode.config[EditorViewportKey]
+        val gutter=visible.gutter
+        // The gesture target must use the actual drawing/hit-test rail, not a nearby button
+        // whose width may change. The collapsed grip itself cannot overhang the note grid.
+        assertTrue("Collapsed velocity grip overlaps note grid",
+            desc("Swipe up to show velocity lane").fetchSemanticsNode().boundsInRoot.right
+                <= rollNode.boundsInRoot.left+gutter+1f)
         // Visible clip is project 37..997. Touch on project tick 311 must snap to
         // 360, not the nearest source grid (277). The old test never exercised a real tap.
-        val visible=roll.fetchSemanticsNode().config[EditorViewportKey]
         roll.performTouchInput{click(Offset(gutter+((311-visible.offset-visible.left)/visible.span*(width-gutter)).toFloat(),height*.36f))}
         rule.waitUntil(10_000){changed.get().notes().size==3}
         val starts=MidiCodec.read(MidiCodec.write(changed.get())).notes().map{it.startTick}
