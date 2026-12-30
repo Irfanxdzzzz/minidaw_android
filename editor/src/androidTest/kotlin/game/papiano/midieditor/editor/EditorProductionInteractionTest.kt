@@ -22,7 +22,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.test.ext.junit.rules.ActivityScenarioRule
+import org.junit.rules.TestRule
+import kotlinx.coroutines.test.StandardTestDispatcher
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
@@ -53,7 +57,18 @@ class EditorProductionInteractionTest {
         }
         return Offset(x, y)
     }
-    @get:Rule val rule = createAndroidComposeRule<EditorTestActivity>()
+    private lateinit var rule:AndroidComposeTestRule<ActivityScenarioRule<EditorTestActivity>,EditorTestActivity>
+    // Compose 1.7.5 defaults to UnconfinedTestDispatcher: a worker's snapshot
+    // apply can enter the test frame clock during Android layout (#84). Queue
+    // this particular test's effects on the supported scheduler; MainTestClock
+    // advances it on the real UI thread. All other tests retain their old clock.
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @get:Rule val composeRule=TestRule{base,description->
+        rule=if(description.methodName=="arrangementCopyClipImmediatelyStagesOneIndependentDuplicate")
+            createAndroidComposeRule<EditorTestActivity>(effectContext=StandardTestDispatcher())
+        else createAndroidComposeRule<EditorTestActivity>()
+        rule.apply(base,description)
+    }
     private val engine by lazy { SoundFontEngine(InstrumentationRegistry.getInstrumentation().targetContext) }
     private val changed = AtomicReference<MidiProject>()
     private var pxPerDp = 1f

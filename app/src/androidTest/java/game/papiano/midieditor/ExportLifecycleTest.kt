@@ -32,10 +32,15 @@ class ExportLifecycleTest {
             override fun <T:ViewModel> create(modelClass:Class<T>):T = AppModel(app,state) as T
         })[AppModel::class.java]
     }
-    private fun output(name:String, bytes:ByteArray): Uri {
+    private fun displayName(uri:Uri):String=checkNotNull(resolver.query(uri,arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),null,null,null)).use{
+        check(it.moveToFirst());it.getString(0)
+    }
+    private fun output(name:String, bytes:ByteArray, overrideMime:String?=null): Uri {
         val uri=checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,ContentValues().apply{
             put(MediaStore.MediaColumns.DISPLAY_NAME,name)
-            put(MediaStore.MediaColumns.MIME_TYPE,when(name.substringAfterLast(".")){"mp3"->"audio/mpeg";"wav"->"audio/wav";else->"audio/midi"})
+            // Match the production CreateDocument contract for MIDI. Explicit
+            // audio/midi made MediaProvider append .rtx to a .mid title on CI #84.
+            put(MediaStore.MediaColumns.MIME_TYPE,overrideMime?:when(name.substringAfterLast(".")){"mp3"->"audio/mpeg";"wav"->"audio/wav";else->"application/octet-stream"})
             put(MediaStore.MediaColumns.RELATIVE_PATH,"Download/MiniDAW-instrumentation/")
         }))
         checkNotNull(resolver.openOutputStream(uri)).use{it.write(bytes)}
@@ -48,8 +53,12 @@ class ExportLifecycleTest {
         val state=SavedStateHandle()
         val source=ui.runOnIdle{fresh(state,a)}
         val sentinel=byteArrayOf(0x35,0x26,0x17)
-        val target=output("Returned-${System.nanoTime()}.mid",sentinel)
+        val name="Returned-${System.nanoTime()}.mid"
+        val target=output(name,sentinel)
         try {
+            assertEquals("Provider must actually create a .mid destination",name,displayName(target))
+            assertTrue("Compatible provider MIME: "+resolver.getType(target),
+                MidiExportDestination.compatibleMime(resolver.getType(target)))
             ui.runOnIdle{source.create("Portable export")}
             ui.waitUntil(20_000){ui.runOnIdle{source.current!=null && !source.busy}}
             val project=MidiEditor(MidiProject.blank("Exact source"))
@@ -73,7 +82,12 @@ class ExportLifecycleTest {
                 assertTrue("Existing operation must not swallow the picker result",it.busy)
                 it.finishExport(target)
             }}
-            ui.waitUntil(20_000){ui.runOnIdle{!cold.busy && cold.message=="MIDI exported"}}
+            // Diagnose a real wrong-title/MIME warning instead of obscuring it in a timeout.
+            ui.waitUntil(20_000){ui.runOnIdle{!cold.busy}}
+            assertEquals("Exact completed valid destination; title="+displayName(target)+" MIME="+resolver.getType(target),
+                "MIDI exported",ui.runOnIdle{cold.message})
+            assertEquals(name,displayName(target))
+            assertTrue(MidiExportDestination.compatibleMime(resolver.getType(target)))
             assertArrayEquals("Never export the newer project instead",expected,bytes(target))
             val dir=File(app.noBackupFilesDir,"midi-exports")
             assertFalse(File(dir,"${request.token}.mid").exists())
@@ -103,21 +117,54 @@ class ExportLifecycleTest {
     }
 
     @Test fun unsupportedProviderTitleWarnsButKeepsExactWrittenMidiAndProject() {
+        val badName="Unsupported-"+System.nanoTime()+".txt"
+        assertWarnAndPreserveBadDestination(badName,"text/plain",badName)
+    }
+
+    @Test fun actualMediaProviderMidiMimeSuffixRewriteWarnsAndKeepsValidSmf(){
+        val requested="Provider-midi-"+System.nanoTime()+".mid"
+        val mime="audio/midi"
+        val preferred=android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+        val sentinel=byteArrayOf(0x27,0x65)
+        val real=output(requested,sentinel,mime)
+        var delegated=false
+        try {
+            val actual=displayName(real)
+            // Always exercise the real problematic MIME first. On pinned API35
+            // #84 this became Returned-…mid.rtx; on a platform where the
+            // provider genuinely returns a valid .mid, test explicit bad
+            // suffix separately rather than assuming every device rewrites it.
+            if(!MidiExportDestination.hasMidiExtension(actual)){
+                val suffix=checkNotNull(preferred){"Unexpected provider suffix: $requested -> $actual"}
+                val expected="$requested.$suffix"
+                assertEquals("Provider MIME extension rewrite",expected,actual)
+                assertFalse(MidiExportDestination.hasMidiExtension(actual))
+                android.util.Log.i("MiniDawExport","Actual MIME suffix rewrite: requested=$requested returned=$actual")
+                delegated=true
+                assertWarnAndPreserveBadDestination(requested,mime,expected,real)
+            }else{
+                assertTrue(MidiExportDestination.hasMidiExtension(actual))
+                val bad="$requested.rtx"
+                android.util.Log.i("MiniDawExport","Platform returned the valid requested suffix; testing actual unsupported compound title $bad")
+                assertWarnAndPreserveBadDestination(bad,"application/octet-stream",bad)
+            }
+        }finally{
+            if(!delegated)resolver.delete(real,null,null)
+        }
+    }
+
+    private fun assertWarnAndPreserveBadDestination(requested:String,mime:String,badName:String,supplied:Uri?=null){
         val owner=ViewModelStore()
         val state=SavedStateHandle()
         val source=ui.runOnIdle{fresh(state,owner)}
-        val badName="Unsupported-"+System.nanoTime()+".txt"
-        val target=checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,ContentValues().apply{
-            put(MediaStore.MediaColumns.DISPLAY_NAME,badName)
-            put(MediaStore.MediaColumns.MIME_TYPE,"text/plain")
-            put(MediaStore.MediaColumns.RELATIVE_PATH,"Download/MiniDAW-instrumentation/")
-        }))
+        val sentinel=byteArrayOf(0x27,0x65)
+        val target=supplied?:output(requested,sentinel,mime)
         var projectId:String?=null
-        fun displayName():String=checkNotNull(resolver.query(target,arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),null,null,null)).use{
-            check(it.moveToFirst());it.getString(0)
-        }
         try{
-            assertEquals(badName,displayName())
+            assertEquals("Actual provider-returned title, not requested input",badName,displayName(target))
+            assertFalse("Direct MediaStore URI is not rename-capable SAF document",
+                android.provider.DocumentsContract.isDocumentUri(app,target))
+            assertArrayEquals(sentinel,bytes(target))
             ui.runOnIdle{source.create("Untitled")}
             ui.waitUntil(20_000){ui.runOnIdle{source.current!=null&&!source.busy}}
             projectId=ui.runOnIdle{checkNotNull(source.current).id}
@@ -126,14 +173,18 @@ class ExportLifecycleTest {
             val original=edit.project
             ui.runOnIdle{source.update(original);source.prepareExport()}
             ui.waitUntil(20_000){ui.runOnIdle{source.preparedExport!=null}}
-            ui.runOnIdle{
-                val request=checkNotNull(source.preparedExport)
-                assertEquals("Untitled.mid",request.fileName)
-                assertTrue(source.markExportLaunched(request))
-                source.finishExport(target)
+            val request=ui.runOnIdle{
+                checkNotNull(source.preparedExport).also{
+                    assertEquals("Untitled.mid",it.fileName)
+                    assertTrue(source.markExportLaunched(it))
+                    source.finishExport(target)
+                }
             }
-            ui.waitUntil(20_000){ui.runOnIdle{!source.busy&&source.message.orEmpty().contains("filename could not be confirmed as .mid")}}
-            assertEquals("Unsupported provider must not be blindly renamed",badName,displayName())
+            ui.waitUntil(20_000){ui.runOnIdle{!source.busy}}
+            assertFalse(File(app.noBackupFilesDir,"midi-exports/${request.token}.mid").exists())
+            assertTrue("Missing actionable filename warning: "+ui.runOnIdle{source.message},
+                ui.runOnIdle{source.message.orEmpty().contains("filename could not be confirmed as .mid")})
+            assertEquals("Unsupported provider must not be blindly renamed",badName,displayName(target))
             assertArrayEquals(MidiCodec.write(original),bytes(target))
             ui.runOnIdle{assertEquals(original,source.editorSnapshot());source.home()}
             ui.waitUntil(20_000){ui.runOnIdle{source.current==null&&!source.busy}}
