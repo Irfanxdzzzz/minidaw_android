@@ -64,8 +64,22 @@ internal fun isBlack(key:Int)=when(key.mod(12)){1,3,6,8,10->true;else->false}
 // The backs of the keys are on the outside (left). At the playing edge beside
 // the grid, an accidental row exposes the faces of both neighbouring naturals.
 internal const val RollKeyWidth = 42f
-internal const val RollGutterWidth = 48f
-internal const val RailBlackEnd = .66f
+internal const val RollGutterWidth = 44f
+internal const val RailBlackEnd = .60f
+
+/** Label ink is on the white playing edge, outside the ends of the black keys.
+ * Its vertical budget is the distance to the next C, not one chromatic row.
+ * This keeps octave names legible at the 64-key overview without crowding them. */
+internal data class OctaveMark(val baseline:Float,val scale:Float)
+internal fun octaveMark(center:Float,row:Float,inkWidth:Float,ascent:Float,descent:Float,
+                        availableWidth:Float,pad:Float,top:Float,bottom:Float):OctaveMark? {
+    if(inkWidth<=0f || descent<=ascent || row<=0f || bottom<=top)return null
+    val scale=minOf(1f,(availableWidth-2*pad)/inkWidth,(row*12f-2*pad)/(descent-ascent))
+    if(scale<=0f)return null
+    val baseline=center-(ascent+descent)*scale*.5f
+    return if(baseline+ascent*scale>=top+pad && baseline+descent*scale<=bottom-pad)
+        OctaveMark(baseline,scale) else null
+}
 
 internal enum class RollPinchAxis { TIME, PITCH, BOTH }
 

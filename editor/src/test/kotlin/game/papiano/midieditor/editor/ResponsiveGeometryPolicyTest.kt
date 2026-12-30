@@ -23,7 +23,7 @@ class ResponsiveGeometryPolicyTest {
         for((pxW,pxH,dpi) in listOf(Triple(1920,1080,240),Triple(2560,1440,320),Triple(3840,2160,480))){
             val width=pxW*160f/dpi;val height=pxH*160f/dpi
             assertEquals(1280f,width,.001f);assertEquals(720f,height,.001f)
-            assertEquals(176f,arrangementRailDp(width,1f),.001f)
+            assertEquals(104f,arrangementRailDp(width,1f),.001f)
             assertEquals(76f,arrangementRowDp(height,1f),.001f)
             assertEquals(192f,inspectorContentDp(width,1f),.001f)
             assertFalse(transportNeedsScroll(width,48f))

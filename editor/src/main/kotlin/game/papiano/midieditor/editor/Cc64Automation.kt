@@ -38,7 +38,7 @@ import kotlin.math.max
 import kotlin.math.ceil
 
 private data class AutomationPoint(val tick:Long,val value:Int,val real:CcPoint?)
-private data class AutomationSample(val revision:MidiControlIndex,val publication:Long,val viewport:RollViewport,val points:List<AutomationPoint>,val startValue:Int)
+private data class AutomationSample(val revision:MidiControlIndex,val publication:Long,val window:PreviewWindow,val points:List<AutomationPoint>,val startValue:Int)
 private data class AutomationDrag(val original:CcPoint?,val tick:Long,val value:Int)
 private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPublication:Long?=null)
 
@@ -73,19 +73,21 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
     fun bounded(v:RollViewport)=boundClipViewport(v,timeBounds,timelineOffset,ppq,duration)
     LaunchedEffect(index,publication,channel,timeBounds,displayOnly){
 
-        snapshotFlow{viewport.value}.conflate().collectLatest{v->
+        snapshotFlow{previewWindow(viewport.value,false)}.conflate().collectLatest{window->
             val next=withContext(Dispatchers.Default){
-                val points=index.query(channel,64,v.startTick,v.endTick).filter{(displayOnly||allowPoint(it.trackId)) && (timeBounds==null || it.event.tick in timeBounds.first until timeBounds.last)}.map{e->
-                    val m=e.event.message as MidiMessage.Channel
-                    AutomationPoint(e.event.tick,m.data2,if(displayOnly)null else CcPoint(e.trackId,e.event.id,e.event.tick,m.data2))
+                val start=window.ticks.first.coerceAtLeast(0L);val end=window.ticks.last.coerceAtLeast(start)
+                val from=maxOf(start,timeBounds?.first?:start)
+                val to=minOf(end,timeBounds?.let{it.last-1}?:end)
+                val events=if(to<from)emptyList()else index.pedalPreviewEvents(channel,from,to,1500,
+                    if(displayOnly)null else { id -> allowPoint(id) })
+                val points=events.map{event->
+                    val m=event.event.message as MidiMessage.Channel
+                    AutomationPoint(event.event.tick,if(m.data1==121)0 else m.data2,
+                        if(displayOnly||m.data1==121)null else CcPoint(event.trackId,event.event.id,event.event.tick,m.data2))
                 }
-                val resets=index.query(channel,121,v.startTick,v.endTick).map{AutomationPoint(it.event.tick,index.valueAt(channel,64,it.event.tick),null)}
-                val merged=(points+resets).sortedBy{it.tick}
-                val step=((merged.size+1499)/1500).coerceAtLeast(1)
-                val bounded=if(step==1)merged else merged.filterIndexed{i,_->i%step==0||i==merged.lastIndex}
-                AutomationSample(index,publication,v,bounded,startValueAt?.invoke(v.startTick)?:index.valueAt(channel,64,v.startTick))
+                AutomationSample(index,publication,window,points,startValueAt?.invoke(from)?:index.valueAt(channel,64,from))
             }
-            if(currentIndex===index&&currentPublication==publication&&v==viewport.value){
+            if(currentIndex===index&&currentPublication==publication&&window==previewWindow(viewport.value,false)){
                 sample.value=next
                 // A sample for the preceding edit must not clear a newer optimistic point.
                 if(pending.value?.committedPublication?.let{it<=publication}==true)pending.value=null
@@ -121,7 +123,7 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
             val targetTick=tick(origin.x)
             val tolerance=max(targetTick-tick(origin.x-radius),tick(origin.x+radius)-targetTick)
             val hit=if(origin.y>=ruler && origin.x>=gutter && canEdit&&inside(origin.x)){
-                val drawn=sample.value?.takeIf{it.revision===authoritative&&it.viewport==initial}?.points
+                val drawn=sample.value?.takeIf{it.revision===authoritative&&it.window==previewWindow(initial,false)}?.points
                     ?.asSequence()?.filter{it.real!=null}
                     ?.map{it.real!! to (Offset(x(it.tick),y(it.value))-origin).getDistance()}
                     ?.filter{it.second<=radius}?.minByOrNull{it.second}

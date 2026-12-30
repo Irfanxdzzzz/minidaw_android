@@ -216,10 +216,7 @@ class MidiNoteIndex internal constructor(
             result.addAll(prior)
             if (n == onsetCount) result.addAll(values.subList(first, last))
             else if (n > 0) {
-                for (i in 0 until n) {
-                    val index = first + (i.toLong() * onsetCount / n).toInt()
-                    result.add(values[index])
-                }
+                for (index in stablePreviewOrdinals(first,last,n)) result.add(values[index])
             }
             return result
         }
@@ -373,8 +370,84 @@ class MidiControlIndex internal constructor(timeline: List<TrackEvent>) {
         out
     } }
 
+    // Keep original event order across tracks, including a reset and a CC64 at the same tick.
+    // Built once per immutable revision/channel on first use, never from a draw callback.
+    private val pedalEvents = Array(16) { channel -> lazy {
+        val pedal=list(channel,64); val resets=list(channel,121)
+        val events=ArrayList<Item>(pedal.size+resets.size)
+        var p=0; var r=0
+        while(p<pedal.size || r<resets.size){
+            if(r==resets.size || p<pedal.size && pedal[p].order<resets[r].order) events.add(pedal[p++])
+            else events.add(resets[r++])
+        }
+        PedalSeries(events)
+    } }
+    private class PedalSeries(val events:List<Item>){
+        val pedalTracks=events.asSequence().filter{it.message.data1==64}.map{it.source.trackId}.toSet()
+        // Cache whole-block extrema. At very dense zoom, preserve impulses instead of probing
+        // a single arbitrary tick in each screen column. All four representatives are real IDs.
+        private fun value(i:Int)=events[i].message.let{if(it.data1==64)it.data2 else 0}
+        private val bins=(events.size+63)/64
+        private val minima=IntArray(bins); private val maxima=IntArray(bins)
+        init{
+            for(b in 0 until bins){
+                val lo=b*64;var mn=lo;var mx=lo
+                for(i in lo+1 until minOf(lo+64,events.size)){
+                    if(value(i)<value(mn))mn=i
+                    if(value(i)>value(mx))mx=i
+                }
+                minima[b]=mn;maxima[b]=mx
+            }
+        }
+        fun append(first:Int,end:Int,out:MutableList<TrackEvent>){
+            var mn=first;var mx=first;var i=first
+            while(i<end){
+                val block=i/64
+                val whole=i%64==0 && end-i>=64
+                val l=if(whole)minima[block] else i;val h=if(whole)maxima[block] else i
+                if(value(l)<value(mn))mn=l
+                if(value(h)>value(mx))mx=h
+                i+=if(whole)64 else 1
+            }
+            var last=-1
+            val ordered=intArrayOf(first,mn,mx,end-1);ordered.sort()
+            for(ordinal in ordered)if(ordinal!=last){out.add(events[ordinal].source);last=ordinal}
+        }
+    }
+    /** Exact when sparse; dense traces retain real extrema, boundaries, IDs and source order.
+     * No fake editable events; callers retain exact indices for editing, export, and hits. */
+    fun pedalPreviewEvents(channel:Int,start:Long,end:Long,budget:Int,
+        allowCc64Track:((Long)->Boolean)?=null):List<TrackEvent>{
+        require(channel in 0..15 && start>=0 && end>=start && budget>=16)
+        val source=pedalEvents[channel].value
+        // Removed takes must neither mask a valid point nor reappear as an editable handle.
+        val series=if(allowCc64Track!=null && source.pedalTracks.any{!allowCc64Track(it)})
+            PedalSeries(source.events.filter{it.message.data1==121 || allowCc64Track(it.source.trackId)}) else source
+        val all=series.events
+        val first=bound(all,start,false);val last=bound(all,end,true)
+        if(last-first<=budget)return all.subList(first,last).map{it.source}
+        val stride=previewStride(last-first,budget/4-1)
+        val result=ArrayList<TrackEvent>(budget)
+        var i=first
+        while(i<last){
+            val stop=minOf(last.toLong(),(i.toLong()/stride+1)*stride).toInt()
+            series.append(i,stop,result);i=stop
+        }
+        return result
+    }
+    fun pedalPreviewTrace(channel:Int,start:Long,end:Long,budget:Int):List<Pair<Long,Int>> = buildList{
+        add(start to valueAt(channel,64,start))
+        for(event in pedalPreviewEvents(channel,start,end,budget)){
+            val m=event.event.message as MidiMessage.Channel
+            val tick=event.event.tick;val value=if(m.data1==64)m.data2 else 0
+            if(tick==last().first)set(lastIndex,tick to value)
+            else if(value!=last().second)add(tick to value)
+        }
+        if(last().first<end)add(end to valueAt(channel,64,end))
+    }
     /** Indexed binary holds. Exact raw intermediate/half-pedal points remain separately available. */
-    fun sustainHolds(channel: Int, startTick: Long, endTick: Long, limit: Int = Int.MAX_VALUE): List<SustainHold> {
+    fun sustainHolds(channel: Int, startTick: Long, endTick: Long, limit: Int = Int.MAX_VALUE,
+        stablePreview: Boolean = false): List<SustainHold> {
         require(limit >= 0)
         require(channel in 0..15 && startTick >= 0 && endTick >= startTick)
         if (startTick == endTick || limit == 0) return emptyList()
@@ -387,7 +460,13 @@ class MidiControlIndex internal constructor(timeline: List<TrackEvent>) {
             if (end != null && end <= startTick) lo = mid + 1 else hi = mid
         }
         val out = ArrayList<SustainHold>()
-        for (i in lo until values.size) {
+        val indices=if(stablePreview){
+            var left=lo;var right=values.size
+            while(left<right){val mid=(left+right) ushr 1
+                if(values[mid].start.tick<endTick)left=mid+1 else right=mid}
+            stablePreviewOrdinals(lo,left,limit)
+        } else lo until values.size
+        for (i in indices) {
             val h = values[i]
             if (h.start.tick >= endTick || out.size >= limit) break
             val end = h.end?.tick

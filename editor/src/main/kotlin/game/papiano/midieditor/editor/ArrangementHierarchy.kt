@@ -6,7 +6,11 @@ import game.papiano.midieditor.midi.MidiPastePlan
 import game.papiano.midieditor.midi.MidiProject
 
 internal data class ArrangementLane(val id:Long,val name:String,val channelNumbers:List<Int>,
-    val inlinePedal:Int?=null,val pedalChannel:Int?=inlinePedal,val headerChannel:Int?=null)
+    val inlinePedal:Int?=null,val pedalChannel:Int?=inlinePedal,val headerChannel:Int?=null) {
+    // Only a channel with no independently owned note row needs a non-MIDI shell.
+    val channelOnly:Boolean get()=headerChannel!=null && id<0
+    val noteRow:Boolean get()=!channelOnly && pedalChannel==null && inlinePedal==null && channelNumbers.isNotEmpty()
+}
 
 /** A track-open command is navigation, not a timeline hit or a request to create a clip. */
 internal fun navigationClip(clips:List<MidiClip>,tick:Long):MidiClip? =
@@ -51,8 +55,10 @@ internal fun arrangementDisplayRows(model:MidiProject,tracks:List<ArrangementLan
     val byChannel=tracks.groupBy{it.channelNumbers.firstOrNull()}
     return buildList {
         for(ch in arrangementChannels(model,tracks)){
-            add(ArrangementLane(Long.MIN_VALUE+ch,"CH ${ch+1}",listOf(ch),headerChannel=ch))
-            addAll(byChannel[ch].orEmpty())
+            val members=byChannel[ch].orEmpty()
+            val firstNote=members.firstOrNull{it.noteRow}
+            if(firstNote==null)add(ArrangementLane(Long.MIN_VALUE+ch,"CH ${ch+1}",listOf(ch),headerChannel=ch))
+            for(lane in members)add(if(lane===firstNote)lane.copy(headerChannel=ch)else lane)
         }
     }
 }
@@ -60,7 +66,7 @@ internal fun arrangementDisplayRows(model:MidiProject,tracks:List<ArrangementLan
 /** Hidden metadata rows cannot acquire note onsets through a frame paste. A real
  * cross-track release must retain its original (possibly invisible) physical row. */
 internal fun acceptsPasteEndpoints(model:MidiProject,plan:MidiPastePlan,lanes:List<ArrangementLane>):Boolean{
-    val noteRows=lanes.filter{it.headerChannel==null&&it.pedalChannel==null&&it.channelNumbers.isNotEmpty()}.mapTo(HashSet()){it.id}
+    val noteRows=lanes.filter{it.noteRow}.mapTo(HashSet()){it.id}
     val rawById=model.tracks.associateBy{it.id}
     val releaseChannels=HashMap<Long,Int>()
     return plan.targetTrackId in noteRows && plan.endpoints.all{e->

@@ -25,14 +25,10 @@ internal fun usableWorkspaceDp(width:Float,leading:Float,trailing:Float):Float =
  * arrangement drawing/hit testing and the roll's viewport inheritance. */
 internal fun arrangementRailDp(usable:Float,fontScale:Float):Float {
     val available=usable.coerceAtLeast(1f)
-    val base=when{
-        available>=1200f->176f
-        available>=900f->148f
-        available>=620f->126f
-        else->102f
-    }
-    val scaled=base+if(available>=720f)((fontScale-1f)*24f).coerceIn(0f,24f)else 0f
-    return minOf(scaled,(available*.42f).coerceAtLeast(48f),available)
+    // Two independent 48dp rail actions; don't give the gutter more space just
+    // because the phone is in landscape or the display has a high resolution.
+    val preferred=104f+32f*(fontScale-1f).coerceIn(0f,1f)
+    return minOf(preferred,maxOf(96f,available*.42f),available)
 }
 
 internal fun arrangementRowDp(height:Float,fontScale:Float):Float {
