@@ -58,8 +58,10 @@ private fun ChoiceRow(text:String,selected:Boolean,onClick:()->Unit){
         .background(if(selected)DawChrome.Selected else Color.Transparent)
         .dawFocusOutline().selectable(selected=selected,role=Role.RadioButton,onClick=onClick).padding(horizontal=8.dp,vertical=6.dp),
         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)){
-        DawSelectionIndicator(selected)
-        Text(text,fontSize=13.sp,color=DawChrome.Ink)
+        Text(text,Modifier.weight(1f),fontSize=14.sp,color=DawChrome.Ink)
+        Box(Modifier.size(20.dp),contentAlignment=Alignment.Center){
+            if(selected)DawIcon(DawGlyph.CHECK,Modifier.size(18.dp))
+        }
     }
 }
 @Composable
@@ -111,8 +113,7 @@ internal fun InstrumentPicker(channel:Int,initial:Int,initialBank:Int,onDismiss:
     LaunchedEffect(channel,search){list.scrollToItem(0)}
     Dialog(onDismissRequest=onDismiss,properties=DialogProperties(usePlatformDefaultWidth=false)){
         BoxWithConstraints(Modifier.widthIn(max=460.dp).fillMaxWidth(.94f).padding(vertical=8.dp)){
-            Surface(Modifier.fillMaxWidth().heightIn(max=maxHeight.coerceAtMost(520.dp)),shape=DawChrome.PanelShape,
-                color=DawChrome.Panel,contentColor=DawChrome.Ink,border=androidx.compose.foundation.BorderStroke(1.dp,DawChrome.Line)){
+            DawPopupSurface(Modifier.fillMaxWidth().heightIn(max=maxHeight.coerceAtMost(520.dp))){
                 Column{
                     Row(Modifier.fillMaxWidth().padding(start=12.dp),verticalAlignment=Alignment.CenterVertically){
                         Text((if(channel==9)"Drum kit" else "Instrument")+" · CH "+(channel+1),
@@ -488,12 +489,10 @@ internal data class RecordingTarget(val channel:Int,val instrument:String)
             // fixed result-pane height. Prefer one scrollable form when short.
             val wide=maxWidth>=480.dp&&maxHeight>=(if(fontScale>1.3f)300.dp else 226.dp)
             val short=maxHeight<350.dp
-            Surface(Modifier.widthIn(max=720.dp).fillMaxWidth().heightIn(max=520.dp).fillMaxHeight(),
-                shape=DawChrome.PanelShape,color=DawChrome.Panel,contentColor=DawChrome.Ink,
-                border=androidx.compose.foundation.BorderStroke(1.dp,DawChrome.Line)){
+            DawPopupSurface(Modifier.widthIn(max=720.dp).fillMaxWidth().heightIn(max=520.dp).fillMaxHeight()){
                 Column(Modifier.fillMaxSize().padding(horizontal=14.dp,vertical=10.dp),
                     verticalArrangement=Arrangement.spacedBy(6.dp)){
-                    Text("Create MIDI channel",fontSize=18.sp,color=Color.White)
+                    Text("Create MIDI channel",Modifier.semantics{heading()},fontSize=18.sp,color=DawChrome.Ink,fontWeight=androidx.compose.ui.text.font.FontWeight.SemiBold)
                     if(wide){
                         Row(Modifier.fillMaxWidth().weight(1f),horizontalArrangement=Arrangement.spacedBy(14.dp)){
                             Column(Modifier.weight(.92f).fillMaxHeight().verticalScroll(rememberScrollState()),

@@ -1,5 +1,6 @@
 package game.papiano.midieditor.editor
 
+import game.papiano.midieditor.midi.MidiClip
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -38,5 +39,38 @@ class AdaptiveZoomWindowTest {
         assertEquals(3.0,reduced.pitches,1e-9)
         assertEquals(before.top-before.pitches/2,reduced.top-reduced.pitches/2,1e-9)
         assertEquals(before,reduced.withWindow(before.window!!).clamped(480,100000))
+    }
+
+    @Test fun clipOverviewUsesPlacedLengthEvenWhenPlaybackAndSourceAreShort(){
+        val v=RollViewport(17.0,8000.0,83.25,20.0,ZoomWindow(280f,160f))
+        val clip=MidiClip(7L,1L,0L,960L,6_000_000L,12_000_000L,5_999_760L)
+        val fit=v.fitSourceClip(clip,480)
+        assertEquals(6_000_000.0,fit.span,0.0)
+        assertEquals(clip.startTick,fit.projectStart(clip.offset))
+        assertEquals(clip.endTick,fit.projectEnd(clip.offset))
+        assertEquals(v.top,fit.top,0.0);assertEquals(v.pitches,fit.pitches,0.0)
+        assertEquals(64.0,fit.copy(pitches=1000.0).clamped(480,0).pitches,0.0)
+    }
+    @Test fun movedClipCameraNeverJumpsBackToLastMidiEvent(){
+        val v=RollViewport(9_700_000.0,9600.0,80.0,20.0,ZoomWindow(640f,240f,clipLength=1_000_000))
+        val next=v.sourceTransform(.60,.25,.43,.50,1.3,1.1,480,1_000_000)
+        assertEquals(v.left+.60*v.span,next.left+.43*next.span,1e-8)
+        assertEquals(v.top-.25*v.pitches,next.top-.50*next.pitches,1e-8)
+    }
+    @Test fun fitNegativeSourceMarginAndTinyClipKeepTheDataAndPitchRange(){
+        val v=RollViewport(1.0,1234.0,77.0,26.0,ZoomWindow(640f,220f))
+        val clip=MidiClip(8,1,0,300,480,960,720)
+        val tiny=v.fitSourceClip(clip,480)
+        assertEquals(-240.0,tiny.left,0.0)
+        assertTrue(tiny.span>=480);assertEquals(clip.startTick,tiny.projectStart(clip.offset))
+        assertTrue(tiny.projectEnd(clip.offset)>=clip.endTick)
+        assertEquals(v.top,tiny.top,0.0)
+    }
+    @Test fun gridPaintVisitsOnlyVisibleTicksEvenAtNegativeSourceTime(){
+        for(offset in listOf(0L,6_000_000L,250_000_000L)){
+            val camera=RollViewport(17.0-offset,480.0,80.0,32.0)
+            val actual=camera.sourceGridLines(offset,120)
+            assertEquals(listOf(0L,120L,240L,360L,480L),actual.map{it+offset})
+        }
     }
 }

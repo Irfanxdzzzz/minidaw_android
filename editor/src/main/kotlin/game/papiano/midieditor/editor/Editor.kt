@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
@@ -58,6 +59,15 @@ import kotlin.math.roundToLong
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+// Optional reference rendering must never discard a successful edit or interrupt playback.
+private fun ReferenceRequest.prepareForDisplay(project:MidiProject):ReferenceFrame? = try {
+    prepare(project)
+} catch (e:RuntimeException) {
+    if(e is CancellationException)throw e
+    android.util.Log.w("MiniDawReferences","Reference layer unavailable for this revision",e)
+    null
+}
+
 private enum class EditorDialog { TRACK, NEW_TRACK, NEW_CHANNEL_TRACK, PROGRAM, VOLUME, PAN, TEMPO, NOTES, CC_LIST, SNAP, RENAME, PLAY_NOTE, RECORD_TARGET, RECORD_VELOCITY, TAKE_RECOVERY, MIDI_INPUT, SELECT_LIST, SEEK, PROJECT_MENU, TRACK_MENU, CHANNEL_MENU, TRACK_CHANNELS, TOOLS_MENU, VIEW_MENU, KEYBOARD_MENU, VELOCITY_MENU, LENGTH, CLIP_SPLIT, CLIP_RESIZE, CLIP_MOVE, PASTE_POSITION, REMOVE_TARGET, SUSTAIN_MENU, REMOVE_SUSTAIN }
 private data class RemoveTarget(val snapshot:MidiProject,val row:Long,val channel:Int?,val title:String,val affected:Int,val hasPedal:Boolean)
 private data class PastePlacement(val snapshot:MidiProject,val clip:MidiClipClipboard?,val notes:MidiClipboard?,
@@ -72,7 +82,7 @@ private val Chrome=Color(0xFF1C1E20)
 private val ChromeBorder=Color(0xFF333538)
 private enum class TransportIcon { UNDO, REDO, PLAY, PAUSE, STOP, RECORD, TOOLS, MORE, CLOSE }
 private data class EditorCommand(val action:()->Unit,val after:(Boolean)->Unit)
-private data class PreparedEdit(val project:MidiProject,val undo:Boolean,val redo:Boolean,val error:String?=null,val selection:Set<Long>?=null)
+private data class PreparedEdit(val project:MidiProject,val undo:Boolean,val redo:Boolean,val error:String?=null,val selection:Set<Long>?=null,val references:ReferenceFrame?=null)
 private sealed interface InputSource {
     data object TOUCH:InputSource
     data object ROLL:InputSource
@@ -92,6 +102,9 @@ private class LiveNote(val track:Long,val channel:Int,val key:Int) {
 }
 private fun MidiTrack.channels():List<Int> = channelNumbers
 
+internal fun activeClipState(id:()->Long?,row:()->List<MidiClip>):State<MidiClip?> =
+    derivedStateOf(referentialEqualityPolicy()) { id()?.let { target -> row().firstOrNull { it.id==target } } }
+
 @Composable
 fun EditorScreen(
     project: MidiProject,
@@ -101,7 +114,8 @@ fun EditorScreen(
     engine:SoundFontEngine,
     onTakeCheckpoint:(PendingChannelTake?)->Unit={},
     recoveredTake:PendingChannelTake?=null,
-    onExportMp3:((Set<Long>)->Unit)?=null
+    onExportMp3:((Set<Long>)->Unit)?=null,
+    onExportWav:((Set<Long>)->Unit)?=null
 ) {
     // The host owns persistence and project selection; each editor session owns one undo stack.
     val editor=remember { MidiEditor(project) }
@@ -206,7 +220,8 @@ fun EditorScreen(
     var pianoShare by remember{mutableFloatStateOf(.22f)}
     var veloShare by remember{mutableFloatStateOf(.27f)}
     var follow by remember{mutableStateOf(false)}
-    var ghost by remember{mutableStateOf(false)}
+    var ghost by rememberSaveable{mutableStateOf(true)}
+    var warmedReferences by remember { mutableStateOf<ReferenceFrame?>(null,referentialEqualityPolicy()) }
     var noteLengthDiv by remember{mutableIntStateOf(2)}
     var lastNoteDuration by remember{mutableLongStateOf((model.ppq/2L).coerceAtLeast(1L))}
     var defaultVelocity by remember{mutableIntStateOf(100)}
@@ -232,6 +247,7 @@ fun EditorScreen(
     var message by remember{mutableStateOf("")}
     val held=remember{mutableMapOf<VoiceKey,LiveNote>()}
     val auditionTickets=remember{mutableMapOf<VoiceKey,Long>()}
+    val movePreview=remember{StoppedMovePreview()}
     var recordTrackId by remember{mutableStateOf<Long?>(recoveredTake?.notes?.firstOrNull()?.trackId)}
     var recordChannel by remember{mutableStateOf<Int?>(recoveredTake?.channel)}
     var takeId by remember{mutableStateOf<String?>(recoveredTake?.id)}
@@ -244,11 +260,14 @@ fun EditorScreen(
     fun cancelPending(){transportRequest[0]++;transportPending=false}
     fun viewLeft()=if(songView)arrangementLeft else if(automationView)automationViewport.value.startTick else rollViewport.value.startTick
     fun viewSpan()=if(songView)arrangementSpan else (if(automationView)automationViewport.value else rollViewport.value).span.roundToLong().coerceAtLeast(1)
-    fun activeClip()=selectedClipId?.let{id->model.clipsForTrack(trackId).firstOrNull{it.id==id}}
+    // These providers run on every playback/draw frame. Cache only the resolved selection,
+    // not the cursor: snapshot dependencies make synchronous edit/undo/track switches visible.
+    val currentClip=remember{activeClipState({selectedClipId}){model.clipsForTrack(trackId)}}
+    fun activeClip()=currentClip.value
     fun clipBounds():LongRange?=activeClip()?.let{c->
         (c.startTick-c.offset)..(c.endTick-c.offset)
     }
-    fun clampRoll(v:RollViewport)=sourceWorkspaceViewport(v.copy(window=rollZoom),activeClip()?.offset?:0L,model.ppq,model.durationTicks)
+    fun clampRoll(v:RollViewport)=sourceWorkspaceViewport(v.copy(window=rollZoom?.copy(clipLength=activeClip()?.let{it.endTick-it.startTick})),activeClip()?.offset?:0L,model.ppq,model.durationTicks)
     fun changeRoll(v:RollViewport){rollViewport.value=clampRoll(v)}
     fun changeAutomation(v:RollViewport){
         automationViewport.value=boundClipViewport(v.copy(window=rollZoom),clipBounds(),activeClip()?.offset?:0L,model.ppq,model.geometryEndTicks)
@@ -322,6 +341,9 @@ fun EditorScreen(
                 val command=commands.removeFirst()
                 val previousSelection=selection
                 val warmOwner=if(!songView&&!automationView)selectedClipId?.let{trackId to it} else null
+                val priorModel=model
+                val referenceRequest=if(ghost&&!songView&&!automationView)
+                    ReferenceRequest(trackId,selectedClipId,rollViewport.value,interaction.samples[1]?.budget?:160) else null
                 val result=withContext(Dispatchers.Default){
                     try{
                         command.action()
@@ -333,7 +355,10 @@ fun EditorScreen(
                         next.durationTicks;next.tempoEvents();next.timeSignatureEvents();next.bpmAt(0L)
                         val remaining=if(previousSelection.any{next.noteIndex.byId(it)==null})
                             previousSelection.filterTo(linkedSetOf()){next.noteIndex.byId(it)!=null} else previousSelection
-                        PreparedEdit(next,editor.canUndo,editor.canRedo,selection=remaining)
+                        // Publish new ghosts and new project together; never flash the previous
+                        // revision while a note edit, Undo or clip move is being committed.
+                        val frame=if(next!==priorModel)referenceRequest?.prepareForDisplay(next) else null
+                        PreparedEdit(next,editor.canUndo,editor.canRedo,selection=remaining,references=frame)
                     }catch(e:Exception){
                         if(e is CancellationException)throw e
                         PreparedEdit(editor.project,editor.canUndo,editor.canRedo,e.message?:"MIDI edit could not be completed")
@@ -341,6 +366,7 @@ fun EditorScreen(
                 }
                 if(result.error==null){
                     if(selection===previousSelection&&result.selection!=null)selection=result.selection
+                    if(result.project!==model)warmedReferences=result.references
                     publish(result.project,result.undo,result.redo);command.after(true)
                 }
                 else{message=result.error;command.after(false)}
@@ -358,7 +384,7 @@ fun EditorScreen(
     fun clockTick(atNs:Long=System.nanoTime()):Long = if(recording){
         recordClock?.tickAt(atNs)?:recordOriginTick
     }else playhead
-    fun applyChannel(ch:Int=channel) {
+    fun applyChannel(ch:Int=channel,previewPedalOff:Boolean=false):Int {
         val timeline=model.playbackView()
         val tick=cursorTick();val state=timeline.channelStateAt(ch,tick)
         val activeBank=timeline.controlIndex.soundingBankAt(ch,tick)
@@ -369,9 +395,15 @@ fun EditorScreen(
         }
         engine.controlChange(ch,7,state.volume)
         engine.controlChange(ch,10,state.pan)
-        engine.controlChange(ch,64,if(ch==channel)livePedalOverride?:state.sustain else state.sustain)
+        val pedal=if(ch==channel)livePedalOverride?:state.sustain else state.sustain
+        engine.controlChange(ch,64,if(previewPedalOff)0 else pedal)
+        return pedal
+    }
+    fun stopMoveAudition(){
+        movePreview.stop({ch,key->engine.noteOff(ch,key)},{ch,value->engine.controlChange(ch,64,value)})
     }
     fun noteDownChannel(key:Int,vel:Int,ch:Int,source:InputSource=InputSource.TOUCH,eventNs:Long?=null) {
+        stopMoveAudition() // real live/ordinary audition notes have priority
         if(!ready||transportPending){if(!ready)message="Audio is unavailable.";return}
         val targetChannel=if(recording)recordChannel?:ch else ch
         val voice=VoiceKey(targetChannel,key)
@@ -421,6 +453,7 @@ fun EditorScreen(
         releaseOwner(voice,source,eventNs)
     }
     fun releaseHeld(commit:Boolean=true,silenceBacking:Boolean=true) {
+        stopMoveAudition()
         held.keys.toList().forEach{finishVoice(it,commit)}
         val overrideValue=livePedalOverride
         if(overrideValue!=null){
@@ -681,7 +714,7 @@ fun EditorScreen(
             val span=(arrangementZoom?.horizontalSpan(arrangementSpan/factor,model.ppq)?: (arrangementSpan/factor)).roundToLong().coerceAtLeast(1)
             changeArrangement((center-span*.5).roundToLong(),span)
         }else if(automationView)changeAutomation(automationViewport.value.transform(.5,.5,.5,.5,factor,1.0,model.ppq,model.geometryEndTicks,activeClip()?.let{-it.offset.toDouble()}?:0.0))
-        else changeRoll(rollViewport.value.transform(.5,.5,.5,.5,factor,1.0,model.ppq,model.durationTicks,activeClip()?.let{-it.offset.toDouble()}?:0.0))
+        else changeRoll(rollViewport.value.sourceTransform(.5,.5,.5,.5,factor,1.0,model.ppq,activeClip()?.offset?:0L))
     }
     val ownsRecordedPedal=remember(modelPublication,channel){model.hasRecordedPedal(channel)}
     val mixedHasTake=mixedPedalView&&ownsRecordedPedal
@@ -799,7 +832,7 @@ fun EditorScreen(
         }){editor.insertNote(id,ch,key,tick,end,velocity,ownerClipId=ownerClipId)}
         preview(key)
     }
-    fun beginPaste(id:Long,tick:Long,key:Int?=null){
+    fun beginPaste(id:Long,tick:Long,key:Int?=null,offsetDuplicate:Boolean=false){
         if(recording||editBusy||transportPending||automationView)return
         if(!hasChannel(id)){message="Place a copy on a MIDI channel.";return}
         val copiedClip=clipClipboard.takeIf{songView}
@@ -812,12 +845,31 @@ fun EditorScreen(
             GhostNote(it.startOffset,it.endOffset,it.pitchOffset,it.onTrackOffset)
         }
         val originalTick=copiedClip?.originTick?:clipboardProjectTick-(activeClip()?.offset?:0L)
+        val duration=copiedClip?.durationTicks?:notes?.durationTicks?:0L
+        val target=if(offsetDuplicate){
+            val v=rollViewport.value
+            offsetCopyTarget(tick,mappedKey,duration,(notes?.maxKey?:mappedKey)-originKey,grid,
+                if(songView)0L else activeClip()?.offset?:0L,
+                if(songView)arrangementLeft.toDouble() else v.left,
+                if(songView)(arrangementLeft+arrangementSpan).toDouble() else v.left+v.span,
+                v.lowKey,v.highKey,!songView)
+        }else CopyTarget(tick,mappedKey)
         pasteCheck=null
-        pastePending=PastePlacement(model,copiedClip,notes,songView,id,tick,mappedKey,visual,
-            copiedClip?.durationTicks?:notes?.durationTicks?:0L,originalTick,
+        pastePending=PastePlacement(model,copiedClip,notes,songView,id,target.tick,target.key,visual,
+            duration,originalTick,
             copiedClip?.originTrackId?:notes?.originTrackId?:id,originKey,
             if(copiedClip!=null)model.clipsForTrack(copiedClip.originTrackId).any{it.startTick==copiedClip.originTick}
             else clipboardOwnerId==activeClip()?.id&&clipboardSourceIds.any{model.noteIndex.byId(it)!=null},if(songView)null else activeClip()?.id,++copyGeneration[0])
+        if(offsetDuplicate){
+            if(songView){
+                val left=copyPreviewLeft(target.tick,arrangementLeft.toDouble(),arrangementSpan.toDouble())
+                if(left!=arrangementLeft.toDouble())changeArrangement(left.roundToLong(),arrangementSpan)
+            }else{
+                val v=rollViewport.value
+                val left=copyPreviewLeft(target.tick,v.left,v.span)
+                if(left!=v.left)changeRoll(v.copy(left=left))
+            }
+        }
         // The placement strip owns its own status. A recent "notes copied"
         // snackbar must not obscure its visible Cancel / Position / Place controls.
         selection=emptySet();selectionFrame=null;selectedArrangementClip=null
@@ -839,7 +891,7 @@ fun EditorScreen(
             result.onSuccess{clip->
                 clipboard=clip;clipboardOwnerId=copiedOwner;clipboardProjectTick=clip.originTick+offset;clipboardSourceIds=ids
                 if(!clip.isEmpty&&model===snapshot && selection===ids)
-                    beginPaste(copiedTrack,clip.originTick,clip.originKey)
+                    beginPaste(copiedTrack,clip.originTick,clip.originKey,offsetDuplicate=true)
             }.onFailure{message="Copy failed: ${it.message?:"Invalid selection"}. Previous clipboard kept."}
         }
     }
@@ -850,7 +902,7 @@ fun EditorScreen(
         scope.launch{
             val result=withContext(Dispatchers.Default){runCatching{MidiClipClipboard.capture(snapshot,clip.trackId,clip.id)}}
             if(request!=copyGeneration[0]||!songView||automationView)return@launch
-            result.onSuccess{clipClipboard=it;if(model===snapshot && selectedArrangementClip==sourceSelection)beginPaste(it.originTrackId,it.originTick)}
+            result.onSuccess{clipClipboard=it;if(model===snapshot && selectedArrangementClip==sourceSelection)beginPaste(it.originTrackId,it.originTick,offsetDuplicate=true)}
                 .onFailure{message="Copy failed: ${it.message?:"Unsupported clip"}. Previous clipboard kept."}
         }
     }
@@ -948,6 +1000,7 @@ fun EditorScreen(
         ccSelected=null
     }
     fun applyLivePedal(owner:InputSource,value:Int,atNs:Long){
+        stopMoveAudition()
         pedalOwners.remove(owner);pedalOwners[owner]=value
         livePedalOverride=value
         val out=if(recording)recordChannel?:channel else channel
@@ -959,6 +1012,7 @@ fun EditorScreen(
         applyLivePedal(InputSource.TOUCH,if(effective>=64)0 else 127,System.nanoTime())
     }
     fun releaseHardware(incoming:Int?,resetPedal:Boolean,atNs:Long){
+        if(resetPedal)stopMoveAudition()
         fun matches(s:InputSource)=s is InputSource.Hardware && (incoming==null||s.incomingChannel==incoming)
         for((voice,n) in held.toMap())for((source,count) in n.counts.filterKeys(::matches))repeat(count){releaseOwner(voice,source,atNs)}
         if(resetPedal && pedalOwners.keys.any(::matches)){
@@ -1045,9 +1099,17 @@ fun EditorScreen(
         loaded.value
     }
     val rollIndex=if(!songView&&!automationView)activeClip()?.let{model.rollNoteIndex(track.id,it.id)}?:noteIndex else noteIndex
-    val otherTrackPlayback by produceState<MidiNoteIndex?>(null,modelPublication,ghost,songView,automationView){
-        if(ghost&&!songView&&!automationView){val snapshot=model;value=withContext(Dispatchers.Default){snapshot.playbackView().noteIndex}}else value=null
+    // Mute controls sound, not whether a part can serve as a visual reference.
+    val useReferences=ghost&&!songView&&!automationView
+    val warm=if(useReferences)warmedReferences?.takeIf{it.matches(model,track.id,selectedClipId)} else null
+    val openedReferences by produceState<ReferenceFrame?>(null,modelPublication,useReferences,track.id,selectedClipId,warm){
+        if(useReferences && warm==null){
+            val snapshot=model
+            val request=ReferenceRequest(track.id,selectedClipId,rollViewport.value,interaction.samples[1]?.budget?:160)
+            value=withContext(Dispatchers.Default){request.prepareForDisplay(snapshot)}
+        } else value=null
     }
+    val referenceFrame=if(useReferences)warm?:openedReferences?.takeIf{it.matches(model,track.id,selectedClipId)} else null
     BackHandler {if(pastePending!=null)cancelPaste() else if(contextTarget!=null)contextTarget=null else if(drawerExpanded)drawerExpanded=false else backWorkspace()}
     BoxWithConstraints(Modifier.fillMaxSize().background(SurfaceDark)) {
     val workspaceWidth=maxWidth
@@ -1073,7 +1135,13 @@ fun EditorScreen(
             }
             Row(Modifier.fillMaxSize()){
             Box(Modifier.weight(1f).fillMaxHeight()){
-            Column(Modifier.fillMaxSize()){
+            val navigation=if(!songView&&!automationView) editorPinch(
+                rollViewport,track.id,selectedClipId,model.ppq,activeClip()?.offset?:0L,
+                with(density){RollGutterWidth.dp.toPx()}+controlInsets.getLeft(density,layoutDirection),
+                rollRulerPx(density,WindowInsets.displayCutout.getTop(density).toFloat()),with(density){heights.velocity.dp.toPx()},
+                onBegin={follow=false;contextTarget=null},onEnd={savedRolls[track.id]=rollViewport.value}
+            ) else Modifier
+            Column(Modifier.fillMaxSize().then(navigation)){
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()){
                     val direction=LocalLayoutDirection.current
                     val safeLeft=controlInsets.getLeft(density,direction).toFloat()
@@ -1085,7 +1153,8 @@ fun EditorScreen(
                     val noteWidth=(widthPx-with(density){RollGutterWidth.dp.toPx()}-safeLeft).coerceAtLeast(1f)
                     val arrWindow=ZoomWindow(with(density){arrWidth.toDp().value},maxHeight.value,model.geometryEndTicks)
                     val rollWindow=ZoomWindow(with(density){noteWidth.toDp().value},
-                        (maxHeight.value-with(density){rollRulerPx(this,WindowInsets.displayCutout.getTop(this).toFloat()).toDp().value}).coerceAtLeast(1f))
+                        (maxHeight.value-with(density){rollRulerPx(this,WindowInsets.displayCutout.getTop(this).toFloat()).toDp().value}).coerceAtLeast(1f),
+                        clipLength=if(songView||automationView)null else activeClip()?.let{it.endTick-it.startTick})
                     SideEffect{
                         if(songView)arrangementGridWidth=arrWidth
                         rollGridWidth=noteWidth
@@ -1184,7 +1253,7 @@ fun EditorScreen(
                             initialValue={source->snapshot.playbackView().controlIndex.valueAt(pedalChannel,64,pedalClip?.timelineAt(source)?:source)},displayOnly=mixedProjected)
                     }else{
                         PianoRollCanvas(
-                            modifier=Modifier.fillMaxSize(),index=rollIndex,trackId=track.id,ghost=ghost,otherTrackPlayback=otherTrackPlayback,selected=selection,color=color,
+                            modifier=Modifier.fillMaxSize(),index=rollIndex,trackId=track.id,ghost=useReferences,referenceFrame=referenceFrame,selected=selection,color=color,
                             viewport=rollViewport,ppq=model.ppq,duration=model.durationTicks,grid=grid,
                             timeBounds=clipBounds(),sourceOwner=activeClip()?.let{it.sourceStart..it.sourceEnd},
                             isOwnedCopy={ownedCopy(model,it)},
@@ -1213,6 +1282,15 @@ fun EditorScreen(
                             onHold={tick,key,x,y->contextTarget=EditorContext(track.id,tick,key,x,y)},
                             onKeyDown={key->contextTarget=null;noteDownChannel(key,defaultVelocity,channel,InputSource.ROLL)},
                             onKeyUp={key->noteUp(key,InputSource.ROLL)},
+                            onMoveAudition={note,pitch->
+                                val available=ready&&!recording&&!playing&&!transportPending&&
+                                    held.keys.none{it.channel==note.channel}&&
+                                    (channel!=note.channel||livePedalOverride==null)
+                                movePreview.start(note.channel,pitch,note.velocity,available,
+                                    prepare={ch->applyChannel(ch,previewPedalOff=true)},noteOn=engine::noteOn,
+                                    noteOff={ch,key->engine.noteOff(ch,key)},pedal={ch,value->engine.controlChange(ch,64,value)})
+                            },
+                            onStopMoveAudition=::stopMoveAudition,
                             playbackNotes=playbackNotes?.takeIf{playing},
                             onPlayNote={contextTarget=null;dialog=EditorDialog.PLAY_NOTE},
                             onViewportChanged={contextTarget=null;follow=false;savedRolls[track.id]=rollViewport.value},
@@ -1271,7 +1349,7 @@ fun EditorScreen(
                             .padding(horizontal=2.dp),horizontalAlignment=Alignment.CenterHorizontally){
                             // A short one-row action strip leaves the actual piano-roll ghost visible.
                             // Only explain real errors or the neutral original position, not transient work.
-                            val issue=check?.error?:if(p.atSource)"Drag to move; tap outside to cancel" else null
+                            val issue=check?.error?:if(p.atSource)"Drag the copy; swipe blank space to pan" else null
                             if(issue!=null)Text(issue,Modifier.padding(horizontal=6.dp).semantics{liveRegion=LiveRegionMode.Polite},
                                 fontSize=11.sp,color=TextMuted,maxLines=2,overflow=TextOverflow.Ellipsis)
                             Row(Modifier.horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically){
@@ -1285,7 +1363,7 @@ fun EditorScreen(
                 if(!songView&&!automationView&&velocityOpen){
                     Box(Modifier.fillMaxWidth().height(heights.velocity.dp)){
                         VelocityCanvas(Modifier.fillMaxSize(),rollIndex,track.id,selection,color,rollViewport,
-                            model.ppq,{interaction.scrub.value?:playheadState.longValue-(activeClip()?.offset?:0L)},interaction,!recording&&!editBusy&&!transportPending,onEdit={values,done->if(!recording){val bounds=clipBounds();changed(done){
+                            model.ppq,{interaction.scrub.value?:playheadState.longValue-(activeClip()?.offset?:0L)},interaction,!recording&&!editBusy&&!transportPending&&pastePending==null,onEdit={values,done->if(!recording){val bounds=clipBounds();changed(done){
                                 checkClipNotes(editor.project,values.keys,bounds)
                                 editor.editNotes(values.keys.mapNotNull(editor.project.noteIndex::byId)){it.copy(velocity=values.getValue(it.onEventId))}
                             }}else done(false)},onSelect={selection=it;selectionFrame=null},timelineOffset=activeClip()?.offset?:0L,timeBounds=clipBounds(),isOwnedCopy={ownedCopy(model,it)})
@@ -1384,7 +1462,8 @@ fun EditorScreen(
     when(dialog){
         EditorDialog.PROJECT_MENU -> ActionMenu("Project",listOfNotNull(
             MenuAction("Export MIDI","Save a .mid file"){dialog=null;resolveTakeThen(onExport)},
-            onExportMp3?.let { export -> MenuAction("Export MP3","Save the audible arrangement"){dialog=null;resolveTakeThen { export(mutedTrackIds) }} },
+            onExportMp3?.let { export -> MenuAction("Export MP3","Compressed audio"){dialog=null;resolveTakeThen { export(mutedTrackIds) }} },
+            onExportWav?.let { export -> MenuAction("Export WAV","Lossless PCM audio"){dialog=null;resolveTakeThen { export(mutedTrackIds) }} },
             MenuAction("Rename project",enabled=!recording){dialog=EditorDialog.RENAME},
             MenuAction(if(metronome)"Metronome on" else "Metronome off"){metronome=!metronome;transport.setMetronome(metronome);dialog=null}
         ),{dialog=null})
@@ -1431,7 +1510,7 @@ fun EditorScreen(
             }
             if(trackChannels.isNotEmpty()&&model.sustainChannelForTrack(track.id)==null){
                 val muted=track.id in mutedTrackIds
-                add(MenuAction(if(muted)"Unmute track" else "Mute track","Playback and MP3 · MIDI unchanged",enabled=!recording&&!editBusy&&!transportPending&&!takeCommitPending&&!takeFailure){
+                add(MenuAction(if(muted)"Unmute track" else "Mute track","Playback and audio export · MIDI unchanged",enabled=!recording&&!editBusy&&!transportPending&&!takeCommitPending&&!takeFailure){
                     if(playing)stop()
                     mutedTrackIds=if(muted)mutedTrackIds-track.id else mutedTrackIds+track.id
                     dialog=null
@@ -1483,10 +1562,11 @@ fun EditorScreen(
             add(MenuAction("Move timeline left"){follow=false;if(songView)changeArrangement(arrangementLeft-arrangementSpan/2,arrangementSpan)else if(automationView)changeAutomation(automationViewport.value.copy(left=automationViewport.value.left-automationViewport.value.span/2)) else changeRoll(rollViewport.value.copy(left=rollViewport.value.left-rollViewport.value.span/2));dialog=null})
             add(MenuAction("Move timeline right"){follow=false;if(songView)changeArrangement(arrangementLeft+arrangementSpan/2,arrangementSpan)else if(automationView)changeAutomation(automationViewport.value.copy(left=automationViewport.value.left+automationViewport.value.span/2)) else changeRoll(rollViewport.value.copy(left=rollViewport.value.left+rollViewport.value.span/2));dialog=null})
             if(!songView&&!automationView){
+                activeClip()?.let{clip->add(MenuAction("Fit clip"){follow=false;changeRoll(rollViewport.value.fitSourceClip(clip,model.ppq));dialog=null})}
                 add(MenuAction("Higher notes"){changeRoll(rollViewport.value.copy(top=rollViewport.value.top+12));dialog=null})
                 add(MenuAction("Lower notes"){changeRoll(rollViewport.value.copy(top=rollViewport.value.top-12));dialog=null})
-                add(MenuAction("Larger keys"){changeRoll(rollViewport.value.transform(.5,.5,.5,.5,1.0,1.45,model.ppq,model.durationTicks));dialog=null})
-                add(MenuAction("Smaller keys"){changeRoll(rollViewport.value.transform(.5,.5,.5,.5,1.0,1/1.45,model.ppq,model.durationTicks));dialog=null})
+                add(MenuAction("Larger keys"){changeRoll(rollViewport.value.sourceTransform(.5,.5,.5,.5,1.0,1.45,model.ppq,activeClip()?.offset?:0L));dialog=null})
+                add(MenuAction("Smaller keys"){changeRoll(rollViewport.value.sourceTransform(.5,.5,.5,.5,1.0,1/1.45,model.ppq,activeClip()?.offset?:0L));dialog=null})
                 add(MenuAction(if(ghost)"Hide other tracks" else "Show other tracks"){ghost=!ghost;dialog=null})
             }
             add(MenuAction("Go to playhead"){val t=((if(songView)cursorTick() else sourceCursor())-viewSpan()/3).coerceAtLeast(0);if(songView)changeArrangement(t,arrangementSpan)else if(automationView)changeAutomation(automationViewport.value.copy(left=t.toDouble()))else changeRoll(rollViewport.value.copy(left=t.toDouble()));dialog=null})
@@ -1844,10 +1924,14 @@ private fun TransportAction(icon:TransportIcon,description:String,active:Boolean
 }
 
 private fun menuGlyph(label:String):DawGlyph?=when{
+    label.startsWith("Paste")->DawGlyph.CLIPBOARD
+    label.startsWith("Metronome ")->DawGlyph.METRONOME
+    label=="Zoom in"->DawGlyph.ZOOM_IN
+    label=="Zoom out"->DawGlyph.ZOOM_OUT
     label.startsWith("Copy")->DawGlyph.COPY
     label.startsWith("Split")->DawGlyph.SCISSORS
     label.startsWith("Delete")||label.startsWith("Discard")->DawGlyph.TRASH
-    label=="Export MIDI" || label=="Export MP3"->DawGlyph.DOWNLOAD
+    label=="Export MIDI" || label=="Export MP3" || label=="Export WAV"->DawGlyph.DOWNLOAD
     label.startsWith("Rename")||label=="Edit notes"->DawGlyph.PENCIL
     label.startsWith("Add track")||label.startsWith("Add channel")||label=="New clip"->DawGlyph.PLUS
     label=="Instrument"->DawGlyph.PIANO
@@ -1861,9 +1945,7 @@ private fun menuGlyph(label:String):DawGlyph?=when{
 private fun ActionMenu(title:String,items:List<MenuAction>,onDismiss:()->Unit){
     Dialog(onDismissRequest=onDismiss,properties=DialogProperties(usePlatformDefaultWidth=false)){
         BoxWithConstraints(Modifier.widthIn(max=390.dp).fillMaxWidth(.94f).padding(vertical=8.dp)){
-            Surface(Modifier.fillMaxWidth().heightIn(max=maxHeight.coerceAtMost(540.dp)),
-                shape=DawChrome.PanelShape,color=DawChrome.Panel,contentColor=DawChrome.Ink,
-                border=androidx.compose.foundation.BorderStroke(1.dp,DawChrome.Line)){
+            DawPopupSurface(Modifier.fillMaxWidth().heightIn(max=maxHeight.coerceAtMost(540.dp))){
                 Column{
                     Row(Modifier.fillMaxWidth().padding(start=16.dp),verticalAlignment=Alignment.CenterVertically){
                         Text(title,Modifier.weight(1f).semantics{heading()},fontSize=17.sp,fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
@@ -1871,19 +1953,13 @@ private fun ActionMenu(title:String,items:List<MenuAction>,onDismiss:()->Unit){
                     }
                     HorizontalDivider(color=DawChrome.Line)
                     Column(Modifier.weight(1f,fill=false).verticalScroll(rememberScrollState())){
-                        items.forEach{item->
+                        val reserveIcons=items.any{menuGlyph(it.label)!=null}
+                        items.forEachIndexed{index,item->
                             val glyph=menuGlyph(item.label)
-                            val ink=if(!item.enabled)DawChrome.Disabled else if(glyph==DawGlyph.TRASH)DawChrome.Danger else DawChrome.Ink
-                            Row(Modifier.fillMaxWidth().heightIn(min=48.dp).dawFocusOutline().clickable(enabled=item.enabled,role=Role.Button,onClick=item.action)
-                                .padding(horizontal=16.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically,
-                                horizontalArrangement=Arrangement.spacedBy(10.dp)){
-                                if(glyph!=null)DawIcon(glyph,Modifier.size(19.dp),ink)
-                                Column(Modifier.weight(1f)){
-                                    Text(item.label,color=ink,fontSize=14.sp,fontWeight=FontWeight.Medium)
-                                    item.detail?.let{Text(it,color=DawChrome.Muted,fontSize=12.sp,maxLines=2,overflow=TextOverflow.Ellipsis)}
-                                }
-                            }
-                            HorizontalDivider(color=DawChrome.Line.copy(alpha=.7f),thickness=.5.dp)
+                            val destructive=glyph==DawGlyph.TRASH
+                            if(destructive&&index>0&&menuGlyph(items[index-1].label)!=DawGlyph.TRASH)
+                                HorizontalDivider(Modifier.padding(horizontal=16.dp),color=DawChrome.Line)
+                            DawMenuRow(item.label,item.action,glyph,item.detail,item.enabled,destructive,reserveIcons)
                         }
                     }
                 }
@@ -1916,7 +1992,7 @@ private fun ContextStrip(x:Float,y:Float,items:List<MenuAction>,arrangement:Bool
         val keepClear=if(arrangement)arrangementRowDp(maxHeight.value-safeTop,density.fontScale)else 6f
         val vertical=side?.second?:workspaceMenuTop(maxHeight.value,yDp,keepClear,safeTop,safeBottom)
         Row(Modifier.absoluteOffset(anchor.dp,vertical.dp).widthIn(max=width)
-            .clip(DawChrome.ActionShape).background(DawChrome.Panel).border(1.dp,DawChrome.Border,DawChrome.ActionShape)
+            .clip(DawChrome.ActionShape).background(DawChrome.PopupFill).border(1.dp,DawChrome.PopupEdge,DawChrome.ActionShape)
             .horizontalScroll(rememberScrollState()).padding(horizontal=3.dp),verticalAlignment=Alignment.CenterVertically){
             items.forEachIndexed{i,item->
                 Control(item.label,item.label,enabled=item.enabled,onClick=item.action)

@@ -1,5 +1,8 @@
 package game.papiano.midieditor.editor
 
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.coroutineContext
 
@@ -24,4 +27,16 @@ internal suspend fun <Request, Sample> prepareLatestPreview(
         if(request()==wanted)return wanted to sample
     }
     return null
+}
+
+/** Publish a settled viewport even if snapshotFlow coalesces its intermediate movements. */
+internal suspend fun <Request, Sample> collectLatestPreview(
+    request:()->Request,
+    isCurrentRevision:()->Boolean,
+    prepare:suspend (Request)->Sample,
+    publish:(Sample)->Unit
+) {
+    snapshotFlow(request).conflate().collectLatest {
+        prepareLatestPreview(request,isCurrentRevision,prepare)?.let { (_,sample)->publish(sample) }
+    }
 }

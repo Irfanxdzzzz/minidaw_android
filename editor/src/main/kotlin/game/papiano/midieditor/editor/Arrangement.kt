@@ -431,6 +431,9 @@ internal fun ArrangementScreen(
     }
     val contentLanes=projectedLanes?:remember(projection){arrangementLanes(model)}
     val lanes=remember(model,contentLanes){arrangementDisplayRows(model,contentLanes)}
+    val overlayRows=remember(IdentityKey(lanes),IdentityKey(model.tracks)){
+        lazy(LazyThreadSafetyMode.NONE){ ArrangementRowPositions(model.tracks,lanes) }
+    }
     val trackNumbers=remember(contentLanes){contentLanes.filter{it.inlinePedal==null}.mapIndexed{i,track->track.id to i+1}.toMap()}
     val input by rememberUpdatedState(ArrangementInput(model,selected,trackId,leftTick.coerceAtLeast(0),visibleTicks.coerceAtLeast(1),selectionMode,canPaste,projection,lanes))
     val viewportChange by rememberUpdatedState(onViewportChange)
@@ -829,6 +832,7 @@ internal fun ArrangementScreen(
                             .semantics {
                                 contentDescription="MIDI arrangement. Double tap a clip to edit. Tap or hold a clip for actions."
                                 editorViewport=EditorViewportEvidence(viewport.value.left.toDouble(),viewport.value.visible.toDouble())
+                                pasteVisual?.let{copyTarget=it.evidence()}
                                 selectedClip?.let{stateDescription="Selected clip ticks ${it.startTick} to ${it.endTick}, end exclusive"}
                                 customActions=listOfNotNull(
                                     CustomAccessibilityAction("Zoom timeline in"){zoom(-1);true},
@@ -888,13 +892,13 @@ internal fun ArrangementScreen(
                                         if(p!=null&&!isLocked){
                                             val onGhost=rowId==p.trackId && rawTick in p.tick until safeAdd(p.tick,p.duration)
                                             val grab=if(onGhost)rawTick-p.tick else 0L
-                                            var draggingCopy=false
+                                            var mode=CopyDragMode.UNDECIDED
                                             fun placeAt(pos:Offset):Pair<Long?,Long>{
-                                                if((pos-from).getDistance()>viewConfiguration.touchSlop)draggingCopy=true
-                                                val t=(g.tickAt(pos.x)-(if(draggingCopy)grab else 0L)).coerceAtLeast(0L)
+                                                val t=(g.tickAt(pos.x)-(if(mode==CopyDragMode.MOVE)grab else 0L)).coerceAtLeast(0L)
                                                 return noteTarget(pos) to (if(editGrid>0)MidiFrame.snapTick(t,editGrid)else t)
                                             }
                                             var last=down;var cancelled=false;var pinched=false
+                                            var previous=from
                                             try{
                                                 while(last.pressed||pinched){
                                                     val event=awaitPointerEvent()
@@ -912,16 +916,25 @@ internal fun ArrangementScreen(
                                                     val next=event.changes.firstOrNull{it.id==down.id}
                                                     if(next==null||next.isConsumed){cancelled=true;break}
                                                     last=next
-                                                    val (target,tick)=placeAt(next.position)
-                                                    if(draggingCopy)ghostDrag=p.copy(trackId=target?:NO_DROP_ROW,tick=tick,valid=if(target==null)false else null)
+                                                    if(mode==CopyDragMode.UNDECIDED&&(next.position-from).getDistance()>viewConfiguration.touchSlop)
+                                                        mode=resolveCopyDrag(onGhost,next.uptimeMillis-down.uptimeMillis,viewConfiguration.longPressTimeoutMillis)
+                                                    if(mode==CopyDragMode.PAN){
+                                                        viewportGesture.active=true
+                                                        viewport.value=limitViewport(now.model,initialViewport.left-(next.position.x-from.x)/g.scale,initialViewport.visible.toDouble())
+                                                        railScroll.dispatchRawDelta(previous.y-next.position.y)
+                                                        previous=next.position
+                                                    }else if(mode==CopyDragMode.MOVE){
+                                                        val (target,tick)=placeAt(next.position)
+                                                        ghostDrag=p.copy(trackId=target?:NO_DROP_ROW,tick=tick,valid=if(target==null)false else null)
+                                                    }
                                                     next.consume()
                                                 }
-                                                if(pinched){
+                                                if(pinched||mode==CopyDragMode.PAN){
                                                     val v=viewport.value;if(v!=initialViewport)viewportChange?.invoke(v.left,v.visible)
                                                 }else if(!cancelled){
                                                     val (target,tick)=placeAt(last.position)
                                                     if(input.model===now.model){
-                                                        if(draggingCopy)place(target?:NO_DROP_ROW,tick)
+                                                        if(mode==CopyDragMode.MOVE)place(target?:NO_DROP_ROW,tick)
                                                         else if(!onGhost)cancelPlacement()
                                                     }
                                                 }
@@ -1341,7 +1354,7 @@ internal fun ArrangementScreen(
                         val exact=chosenClip
                         if(exact!=null&&pasteVisual==null&&floating==null){
                             val live=dragClip?.takeIf{it.clip.id==exact.id&&it.clip.trackId==exact.trackId}
-                            val row=lanes.indexOfFirst{it.id==(if(live!=null)live.target else exact.trackId)}
+                            val row=overlayRows.value.displayRow(if(live!=null)live.target else exact.trackId)
                             if(row>=0){
                                 val y=g.y(row);val r=Rect(g.x(live?.start?:exact.startTick),y+8.dp.toPx(),g.x(live?.end?:exact.endTick),y+g.row-8.dp.toPx())
                                 if(r.right>=0&&r.left<=size.width&&r.bottom>=0&&r.top<=size.height){
@@ -1352,15 +1365,13 @@ internal fun ArrangementScreen(
                         }
                         val copied=ghostDrag?:pasteVisual
                         if(copied!=null){
-                            val row=lanes.indexOfFirst{it.id==copied.trackId}
+                            val rows=overlayRows.value
+                            val row=rows.displayRow(copied.trackId)
                             val ink=if(copied.valid==false)Color(0xFFD58D83)else Color.White
                             val outline=Stroke(1.5.dp.toPx(),pathEffect=PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(),3.dp.toPx())))
                             if(row>=0){
-                                val sourceRow=model.tracks.indexOfFirst{it.id==copied.trackId}
-                                fun displayRow(offset:Int):Int {
-                                    val id=model.tracks.getOrNull(sourceRow+offset)?.id?:return -1
-                                    return lanes.indexOfFirst{it.id==id}
-                                }
+                                val sourceRow=rows.sourceRow(copied.trackId)
+                                fun displayRow(offset:Int)=rows.relativeRow(sourceRow,offset)
                                 if(copied.clip||copied.frame){
                                     for(offset in 0..copied.rowSpan){
                                         val r=displayRow(offset)

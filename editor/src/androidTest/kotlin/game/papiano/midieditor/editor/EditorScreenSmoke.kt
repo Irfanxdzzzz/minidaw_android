@@ -237,7 +237,10 @@ class EditorScreenSmoke {
             }
             rule.onNodeWithContentDescription("Copy").performClick()
             rule.waitUntil(10_000){rule.onAllNodesWithContentDescription("Cancel paste").fetchSemanticsNodes().isNotEmpty()}
-            rule.onNodeWithContentDescription("Confirm paste").assertIsDisplayed().assertIsNotEnabled()
+            rule.onNodeWithContentDescription("Confirm paste").assertIsDisplayed()
+            val initialCopy=roll.fetchSemanticsNode().config[CopyTargetKey]
+            val source=state.notes().single()
+            assertTrue(initialCopy.tick!=source.startTick||initialCopy.key!=source.key)
             assertEquals(1,state.notes().size)
             rule.onNodeWithContentDescription("Cancel paste").performClick()
             // Cancel ended placement; the original is no longer selected.

@@ -57,6 +57,7 @@ import game.papiano.midieditor.editor.EditorScreen
 import game.papiano.midieditor.editor.DawChrome
 import game.papiano.midieditor.editor.DawGlyph
 import game.papiano.midieditor.editor.DawIcon
+import game.papiano.midieditor.editor.DawMenuRow
 import game.papiano.midieditor.editor.DawModal
 import game.papiano.midieditor.editor.DawTextField
 import game.papiano.midieditor.editor.dawFocusOutline
@@ -210,11 +211,18 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMult
     val exportMp3 = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/mpeg")) { uri ->
         model.finishExport(uri)
     }
+    val exportWav = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
+        model.finishExport(uri)
+    }
     val renderPercent by model.renderPercent.collectAsState()
     val readyExport = model.preparedExport
     LaunchedEffect(readyExport) {
         if (readyExport != null && model.markExportLaunched(readyExport)) {
-            try { (if(readyExport.fileName.endsWith(".mp3",true))exportMp3 else exportMidi).launch(readyExport.fileName) }
+            try { when {
+                readyExport.audioFormat == game.papiano.midieditor.audio.AudioExportFormat.WAV -> exportWav
+                readyExport.audioFormat == game.papiano.midieditor.audio.AudioExportFormat.MP3 -> exportMp3
+                else -> exportMidi
+            }.launch(readyExport.fileName) }
             catch (e: Exception) {
                 model.finishExport(null)
                 model.show("Cannot open the save picker. Your project is safe. Try exporting again.")
@@ -279,13 +287,14 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMult
                 onHome = model::home,
                 onExport = model::prepareExport,
                 onExportMp3 = model::prepareMp3,
+                onExportWav = model::prepareWav,
                 engine = model.engine
             )
         }
         }
         }
         renderPercent?.let { percent ->
-            DawModal("Rendering MP3", model::cancelRender, "Cancel", onConfirm=model::cancelRender,showCancel=false) {
+            DawModal("Rendering ${model.renderKind}", model::cancelRender, "Cancel", onConfirm=model::cancelRender,showCancel=false) {
                 Text("$percent%")
                 LinearProgressIndicator(progress={percent / 100f},modifier=Modifier.fillMaxWidth())
             }
@@ -299,13 +308,16 @@ private fun MiniDawApp(model: AppModel, presentEditor: (Boolean) -> Unit, inMult
                 color = White, strokeWidth = 2.dp
             )
         }
-        if(!inEditor)SnackbarHost(snack,Modifier.align(Alignment.BottomCenter))
+        if(!inEditor)SnackbarHost(snack,Modifier.align(Alignment.BottomCenter)){data->
+            Snackbar(snackbarData=data,shape=DawChrome.ActionShape,containerColor=DawChrome.PopupFill,
+                contentColor=DawChrome.Ink,actionColor=DawChrome.Ink,dismissActionContentColor=DawChrome.Muted)
+        }
         else editorNotice?.let{notice->
             // No Surface/clickable/pointerInput: the notice never becomes a touch target.
             Text(notice,Modifier.align(Alignment.TopStart)
                 .windowInsetsPadding(editorControlInsets.only(WindowInsetsSides.Horizontal+WindowInsetsSides.Top))
                 .padding(start=8.dp,top=4.dp).widthIn(max=360.dp)
-                .background(SurfacePanel.copy(alpha=.96f),RoundedCornerShape(6.dp))
+                .background(DawChrome.PopupFill,DawChrome.ActionShape)
                 .semantics{liveRegion=LiveRegionMode.Polite}.padding(horizontal=10.dp,vertical=7.dp),
                 color=White,fontSize=12.sp,maxLines=3,overflow=TextOverflow.Ellipsis)
         }
@@ -372,7 +384,7 @@ internal fun ProjectHome(
                     Row(Modifier.fillMaxWidth().heightIn(min = 76.dp)
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        DawIcon(DawGlyph.DOWNLOAD,Modifier.size(26.dp),White)
+                        DawIcon(DawGlyph.FILE_IMPORT,Modifier.size(26.dp),White)
                         Spacer(Modifier.width(15.dp))
                         Column(Modifier.weight(1f)) {
                             Text("Import MIDI", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
@@ -482,25 +494,14 @@ private fun ProjectRow(info: ProjectInfo, busy: Boolean, open: () -> Unit, renam
             Box(Modifier.size(48.dp).semantics { contentDescription = "Options for ${info.name}" }
                 .dawFocusOutline().clickable(enabled=!busy,role=Role.Button){menu=true},
                 contentAlignment=Alignment.Center){MenuDots()}
-            DropdownMenu(expanded=menu,onDismissRequest={menu=false},shape=DawChrome.ActionShape,
-                containerColor=SurfacePanel,tonalElevation=0.dp,border=BorderStroke(1.dp,SurfaceLine)){
-                ProjectMenuAction("Rename",DawGlyph.PENCIL,White){menu=false;rename()}
-                ProjectMenuAction("Delete",DawGlyph.TRASH,DawChrome.Danger){menu=false;delete()}
+            DropdownMenu(expanded=menu,onDismissRequest={menu=false},shape=DawChrome.PanelShape,
+                containerColor=DawChrome.PopupFill,tonalElevation=0.dp,shadowElevation=0.dp,border=BorderStroke(1.dp,DawChrome.PopupEdge)){
+                DawMenuRow("Rename",{menu=false;rename()},glyph=DawGlyph.PENCIL)
+                DawMenuRow("Delete",{menu=false;delete()},glyph=DawGlyph.TRASH,dangerous=true)
             }
         }
     }
     HorizontalDivider(Modifier.padding(start = 64.dp, end = 20.dp), color = SurfaceLine)
-}
-
-@Composable
-private fun ProjectMenuAction(label:String,icon:DawGlyph,ink:Color,onClick:()->Unit){
-    Row(Modifier.fillMaxWidth().heightIn(min=48.dp).dawFocusOutline()
-        .clickable(role=Role.Button,onClick=onClick).padding(horizontal=16.dp),
-        verticalAlignment=Alignment.CenterVertically){
-        DawIcon(icon,Modifier.size(20.dp),ink)
-        Spacer(Modifier.width(12.dp))
-        Text(label,color=ink)
-    }
 }
 
 @Composable

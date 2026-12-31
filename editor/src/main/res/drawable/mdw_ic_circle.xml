@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Lucide 1.96.0; see assets/licenses/lucide/LICENSE.txt -->
+<!-- Tabler Icons 3.34.1 (MIT); see assets/licenses/tabler. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
-    <path android:fillColor="#FFFFFFFF" android:pathData="M2,12a10,10 0,1 0,20,0a10,10 0,1 0,-20,0z"/>
+    <path android:fillColor="#FFFFFFFF" android:pathData="M7 3.34a10 10 0 1 1 -4.995 8.984l-.005 -.324l.005 -.324a10 10 0 0 1 4.995 -8.336z" />
 </vector>

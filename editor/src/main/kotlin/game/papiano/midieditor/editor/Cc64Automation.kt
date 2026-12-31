@@ -29,8 +29,6 @@ import androidx.compose.ui.unit.sp
 import game.papiano.midieditor.midi.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.conflate
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -71,10 +69,11 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
     val startValueAt by rememberUpdatedState(initialValue)
     val minimumLeft=if(timeBounds!=null)-timelineOffset.toDouble() else 0.0
     fun bounded(v:RollViewport)=boundClipViewport(v,timeBounds,timelineOffset,ppq,duration)
-    LaunchedEffect(index,publication,channel,timeBounds,displayOnly){
-
-        snapshotFlow{previewWindow(viewport.value,false)}.conflate().collectLatest{window->
-            val next=withContext(Dispatchers.Default){
+    LaunchedEffect(index,publication,channel,viewport,timeBounds,displayOnly){
+        collectLatestPreview(
+            request={previewWindow(viewport.value,false)},
+            isCurrentRevision={currentIndex===index&&currentPublication==publication},
+            prepare={window->withContext(Dispatchers.Default){
                 val start=window.ticks.first.coerceAtLeast(0L);val end=window.ticks.last.coerceAtLeast(start)
                 val from=maxOf(start,timeBounds?.first?:start)
                 val to=minOf(end,timeBounds?.let{it.last-1}?:end)
@@ -86,12 +85,11 @@ private data class PendingAutomationEdit(val drag:AutomationDrag,val committedPu
                         if(displayOnly||m.data1==121)null else CcPoint(event.trackId,event.event.id,event.event.tick,m.data2))
                 }
                 AutomationSample(index,publication,window,points,startValueAt?.invoke(from)?:index.valueAt(channel,64,from))
-            }
-            if(currentIndex===index&&currentPublication==publication&&window==previewWindow(viewport.value,false)){
-                sample.value=next
-                // A sample for the preceding edit must not clear a newer optimistic point.
-                if(pending.value?.committedPublication?.let{it<=publication}==true)pending.value=null
-            }
+            }}
+        ){next->
+            sample.value=next
+            // A sample for the preceding edit must not clear a newer optimistic point.
+            if(pending.value?.committedPublication?.let{it<=publication}==true)pending.value=null
         }
     }
     fun snap(t:Long)=projectGridSource(t,grid,timelineOffset).let{v->timeBounds?.let{v.coerceIn(it.first,it.last-1)}?:v}

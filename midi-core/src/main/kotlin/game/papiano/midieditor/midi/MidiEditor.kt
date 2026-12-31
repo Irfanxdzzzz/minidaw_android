@@ -158,11 +158,13 @@ class MidiEditor(initial: MidiProject, private val historyLimit: Int = 64) {
     }
     fun resizeClip(trackId:Long,clipId:Long,startTick:Long,endTick:Long)=changeClip(trackId,clipId){row,c->
         val resized=c.copy(startTick=startTick,endTick=endTick)
-        // Source gates still protect original MIDI. Only the private layer may extend
-        // independently over a neighbouring source range (timeline clips cannot overlap).
-        val privateLayer=project.ownedNotes.any{it.note.trackId==trackId && it.spans.any{s->s.clipId==clipId}}
-        require(privateLayer || startTick>=c.offset && resized.sourceAt(startTick)>=c.sourceStart && resized.sourceAt(endTick)<=c.sourceEnd) {
-            "Clip cannot extend into another clip's source range; create a new clip in that space"
+        // Note clip edges are timeline bounds, not ownership transfers. The raw source gate
+        // stays fixed, so free padding is silent unless this clip owns notes there. validateClips
+        // still rejects visible same-track overlap, including for a completely empty clip.
+        if(project.sustainChannelForTrack(trackId)!=null) {
+            require(startTick>=c.offset && resized.sourceAt(startTick)>=c.sourceStart && resized.sourceAt(endTick)<=c.sourceEnd) {
+                "Sustain clip cannot extend beyond its pedal source"
+            }
         }
         row.map{if(it.id==c.id)resized else it}
     }
