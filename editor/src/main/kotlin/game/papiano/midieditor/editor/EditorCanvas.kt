@@ -175,16 +175,18 @@ private fun limitPreview(width:Float,height:Float):Int =
  */
 @Composable
 private fun rememberNotePreview(index:MidiNoteIndex,trackId:Long?,viewport:State<RollViewport>,
-                                budget:IntState,pitches:Boolean,store:RollInteraction,slot:Int,enabled:Boolean=true):State<RollInteraction.Sample?>{
+                                budget:IntState,pitches:Boolean,store:RollInteraction,slot:Int,enabled:Boolean=true,otherTrackOffset:Long?=null):State<RollInteraction.Sample?>{
     val sample=remember(trackId,pitches,store,slot){mutableStateOf(
         store.samples[slot]?.takeIf{it.trackId==trackId},
         referentialEqualityPolicy())}
     val currentIndex by rememberUpdatedState(index)
-    LaunchedEffect(index,trackId,viewport,pitches,store,slot,enabled){
+    LaunchedEffect(index,trackId,viewport,pitches,store,slot,enabled,otherTrackOffset){
         if(!enabled){sample.value=null;return@LaunchedEffect}
-        snapshotFlow{previewWindow(viewport.value,pitches) to budget.intValue}.conflate().collectLatest{
+        fun request()=(otherTrackOffset?.let{referenceWindow(viewport.value,it)}
+            ?:previewWindow(viewport.value,pitches)) to budget.intValue
+        snapshotFlow{request()}.conflate().collectLatest{
             val ready=prepareLatestPreview(
-                request={previewWindow(viewport.value,pitches) to budget.intValue},
+                request={request()},
                 isCurrentRevision={currentIndex===index}
             ){(v,maxItems)->
                 val cached=store.samples[slot]
@@ -192,7 +194,9 @@ private fun rememberNotePreview(index:MidiNoteIndex,trackId:Long?,viewport:State
                 else{
                     val prepared=withContext(Dispatchers.Default){
                         // A moved clip can own a note before the raw source origin.
-                        index.preview(trackId,v.ticks.first,v.ticks.last,v.lowKey,v.highKey,maxItems.coerceAtLeast(1))
+                        val cap=maxItems.coerceAtLeast(1)
+                        if(otherTrackOffset!=null) index.previewOtherTracks(requireNotNull(trackId),v.ticks.first,v.ticks.last,v.lowKey,v.highKey,cap)
+                        else index.preview(trackId,v.ticks.first,v.ticks.last,v.lowKey,v.highKey,cap)
                     }
                     RollInteraction.Sample(index,trackId,v,maxItems,prepared)
                 }
@@ -248,7 +252,7 @@ internal fun PianoRollCanvas(
     onMoveAudition:(MidiNote,Int)->Unit={_,_->},onStopMoveAudition:()->Unit={},
     onViewportChanged:()->Unit,meters:List<Meter>,recordedPreview:()->List<NewMidiNote>,timelineOffset:Long=0L,velocityVisible:Boolean=false,
     pasteVisual:PasteVisual?=null,onPlacePaste:(Long,Int)->Unit={_,_->},onCancelPlacement:()->Unit={},contextShowing:Boolean=false,
-    onResizeExact:()->Unit={},onSelectionFrame:(MidiSelectionBounds?)->Unit={},sourceOwner:LongRange?=null,isOwnedCopy:(MidiNote)->Boolean={false},otherTrackPlayback:MidiNoteIndex?=null
+    onResizeExact:()->Unit={},onSelectionFrame:(MidiSelectionBounds?)->Unit={},sourceOwner:LongRange?=null,isOwnedCopy:(MidiNote)->Boolean={false},referenceFrame:ReferenceFrame?=null
 ){
     val den=LocalDensity.current
     val insets=WindowInsets.displayCutout.union(WindowInsets.safeGestures)
@@ -270,8 +274,7 @@ internal fun PianoRollCanvas(
     val noteSample=rememberNotePreview(index,trackId,viewport,budget,true,interaction,0)
     // Ghosts from other rows are sounded in project time, not this clip's private source domain.
     // Always read the projected playback index so another clip's parked material cannot leak.
-    val otherView=remember(viewport,timelineOffset){derivedStateOf{val v=viewport.value;v.copy(left=v.left+timelineOffset)}}
-    val ghostSample=rememberNotePreview(otherTrackPlayback?:index,null,otherView,ghostBudgetState,true,interaction,1,ghost&&otherTrackPlayback!=null)
+    val ghostSample=rememberNotePreview(referenceFrame?.index?:index,trackId,viewport,ghostBudgetState,true,interaction,1,enabled=ghost&&referenceFrame!=null,otherTrackOffset=timelineOffset)
     val frameScope=rememberCoroutineScope()
     val frameGeneration=remember{longArrayOf(0)}
     val currentIndex by rememberUpdatedState(index)
@@ -785,7 +788,7 @@ internal fun PianoRollCanvas(
                     // Draw only this clip's source slice outside its audible window.
                     // The dim overlay below identifies saved material awaiting manual trim.
                     val range=when{
-                        other->timeBounds
+                        other->null // Its own clip trims were already applied in project time.
                         ownerPredicate(n)->null
                         timeBounds!=null&&sourceOwner!=null->max(timeBounds.first,sourceOwner.first)..min(timeBounds.last,sourceOwner.last)
                         else->timeBounds
@@ -793,12 +796,26 @@ internal fun PianoRollCanvas(
                     val start=if(other)n.startTick-timelineOffset else n.startTick;val end=if(other)n.endTick-timelineOffset else n.endTick
                     if(range!=null && (range.last<=range.first||start>=range.last||end<range.first))return
                     val r=g.rect(if(range!=null)max(start,range.first)else start,if(range!=null)min(end,range.last)else end,n.key);if(r.right<gutter||r.left>size.width||r.bottom<ruler||r.top>size.height)return
+                    if(other){
+                        // A narrow neutral stripe remains distinct from editable, full-height notes.
+                        val inset=(r.height*.25f).coerceAtMost(((r.height-1f)/2).coerceAtLeast(0f))
+                        bodyPaint.setTimelineInk(0xFF69747B.toInt(),255)
+                        native.drawRect(r.left,r.top+inset,r.right,r.bottom-inset,bodyPaint)
+                        return
+                    }
                     val chosen=n.onEventId in selected
-                    bodyPaint.setTimelineInk(if(other)0xFFAAAAAA.toInt()else rgb,if(other)48 else if(chosen)255 else 145+n.velocity*110/127)
+                    bodyPaint.setTimelineInk(rgb,if(chosen)255 else 145+n.velocity*110/127)
                     native.drawRect(r.left,r.top,r.right,r.bottom,bodyPaint)
-                    if(chosen&&!other)native.drawRect(r.left,r.top,r.right,r.bottom,selectedOutlinePaint)
+                    if(chosen)native.drawRect(r.left,r.top,r.right,r.bottom,selectedOutlinePaint)
                 }
-                if(ghost&&otherTrackPlayback!=null)ghostSample.value?.list.orEmpty().forEach{if(it.trackId!=trackId)render(it,true)}
+                if(ghost&&referenceFrame!=null){
+                    val current=ghostSample.value
+                    // Frozen notes are in project time. A different viewport can transform
+                    // them immediately, but never reuse an older model or a different row.
+                    val visible=if(current!=null && current.index===referenceFrame.index && current.trackId==trackId)
+                        current.list else referenceFrame.notes
+                    visible.forEach{render(it,true)}
+                }
                 notes.forEach{if(masked?.contains(it.onEventId)!=true)render(it,false)}
                 if(timeBounds!=null){
                     val l=g.x(timeBounds.first).coerceIn(gutter,size.width);val r=g.x(timeBounds.last).coerceIn(gutter,size.width)

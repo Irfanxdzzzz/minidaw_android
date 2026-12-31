@@ -1,0 +1,39 @@
+Tabler Icons 3.34.1, MIT. See LICENSE.txt.
+https://github.com/tabler/tabler-icons/tree/e8fcec66034d15fa893d4d3c740e584f8518ed44
+Published source package: https://registry.npmjs.org/@tabler/icons/-/icons-3.34.1.tgz
+Package integrity: sha512-9gTnUvd7Fd/DmQgr3MKY+oJLa1RfNsQo8c/ir3TJAWghOuZXodbtbVp0QBY2DxWuuvrSZFys0HEbv1CoiI5y6A==
+
+Resource, original SVG SHA-256, path in package. Paths and viewBox preserved;
+invisible SVG bounds omitted. Outlines retain 2px rounded strokes; transport uses filled variants.
+Only individual offline VectorDrawables are packaged.
+
+mdw_ic_chevron_left.xml  c7f34d16d4066dc7ec9dcee6617b70f65fdf9ab79f9d9ec0ecb028e8c36ba237  icons/outline/chevron-left.svg
+mdw_ic_chevron_right.xml  776f7b311b6674c1373f0eb15765a0b09039e5bd11161f41137dd4d1e5a00d0c  icons/outline/chevron-right.svg
+mdw_ic_chevron_up.xml  a2d6b349f94977967957548a614afeb9e206e8b22fae41a99d9483ecfc2efd59  icons/outline/chevron-up.svg
+mdw_ic_x.xml  b71b2c0e17697c41893d00e222a6244a3d3cbb3cd2b40496ce7f58e21db44664  icons/outline/x.svg
+mdw_ic_ellipsis.xml  eac5a17d49b31133c6def86e9e2bc592aef4b15410fbaf516066b14cff4e6082  icons/outline/dots.svg
+mdw_ic_ellipsis_vertical.xml  3a6c124b9d4207b532eb6208201a6533813efba5d43377d633714243d59f07e0  icons/outline/dots-vertical.svg
+mdw_ic_sliders_vertical.xml  43529dd8531af91fd9bbd88cf8ac51239ebadc7d9d219a53cb3f0d3cfc6d792d  icons/outline/adjustments.svg
+mdw_ic_plus.xml  a5cea9aefd4dbc1eae981946f1ceba5c8bdd7a0be4dd62cec8837e7f963cf15f  icons/outline/plus.svg
+mdw_ic_download.xml  946da1719daac0cc5243ec8ac4de52ce3d7960b168dc2d17fe11f45e2eeb2de6  icons/outline/download.svg
+mdw_ic_file_music.xml  1c651e78da3fec3973e828b15f6a734c07396b02264637a70c16cec45ae8dab8  icons/outline/file-music.svg
+mdw_ic_piano.xml  9b338bfac2f17aca5d637178087bbaae4c52d84b15fbf1e39f5db4905122f643  icons/outline/piano.svg
+mdw_ic_circle.xml  53523e4eb345e61fa1d754aa7900c043764e9f966482deb7bae949f8f9112e28  icons/filled/circle.svg
+mdw_ic_play.xml  7d12f52199ddd2e8b9b2bcfe3847dac19721c89b4103c6780d8c71c16803047d  icons/filled/player-play.svg
+mdw_ic_pause.xml  c845acd0a7056888f24c17e6e87e4323728406dd3a2b28cf100bc7c2dd08e743  icons/filled/player-pause.svg
+mdw_ic_square.xml  3cc244d4911dc896fc268c359ed638d22586f7964fc6bb6a89c3bb26f2d18992  icons/filled/player-stop.svg
+mdw_ic_undo_edit.xml  6154557f0f9046b0b58e39cad6f6eed98fa7b04769e8068c9baf5618714c9e3f  icons/outline/arrow-back-up.svg
+mdw_ic_redo_edit.xml  27f4585fcbf87c601b7660e64e4eb586ab3afcb778dff3213ff5b84a010e8cea  icons/outline/arrow-forward-up.svg
+mdw_ic_check.xml  bd34e7bfe8372d66e8e20317b7292770502ab7b3972d6613307696f6a6c05d85  icons/outline/check.svg
+mdw_ic_pencil.xml  4e34b0d618a5f3d1fc90580a016627abdf71198891309a011187140c008aea2f  icons/outline/pencil.svg
+mdw_ic_trash.xml  acfac7efca0c1b3502c63c16f836e4fce669e8af995255b688e90dccaa489dc0  icons/outline/trash.svg
+mdw_ic_volume_2.xml  ac1d2d050ce52800be9923f4ad56f2ced80cabfa968ced3c7de702a554fece50  icons/outline/volume.svg
+mdw_ic_search.xml  c4951b0e905e9f01eceef1f1c52ae37732e5d02e92592c6b410e9bbb074a6ba5  icons/outline/search.svg
+mdw_ic_copy.xml  9df962ef807d1c11fbfa216f6bda7e7a39e0615bcecc3ef6175712582d8a7100  icons/outline/copy.svg
+mdw_ic_scissors.xml  d79b2ea1b81c7ace49c3e5520fe0fe2ab8fc73c5fea619f922b74749ebff4cff  icons/outline/scissors.svg
+mdw_ic_audio_lines.xml  54fc863577c50b741fc6dec691c0bf2d2bcb38334a7e356b3743237d723357a0  icons/outline/wave-square.svg
+mdw_ic_file_import.xml  c4bd8ecdbdd7081b8344155ca2a115240725e1475b15af87f968b55a035c7148  icons/outline/file-import.svg
+mdw_ic_zoom_in.xml  04757cde2058b73dd3cd241f180cff913f65b5b33631c1dc98843e4a7eaab218  icons/outline/zoom-in.svg
+mdw_ic_zoom_out.xml  5cc351a1e0df754454dd5290143477e0c00500c1b2fa42ccc3a105e6fed99eaa  icons/outline/zoom-out.svg
+mdw_ic_clipboard.xml  dc5149e5500365d9920d159929e47b1805e6b031c4bd51026d0096ef541eb2a7  icons/outline/clipboard.svg
+mdw_ic_metronome.xml  55c2fb549f2e92318dafbe6a845b7949750be29494240dd821652b076f6712d1  icons/outline/metronome.svg

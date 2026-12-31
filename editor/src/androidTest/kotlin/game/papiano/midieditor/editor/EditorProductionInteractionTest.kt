@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -3484,6 +3485,123 @@ class EditorProductionInteractionTest {
             throw t
         }
     }
+    @Test fun newProjectSecondClipLeftGripPadsFreeTimeWithoutMovingItsRightEdge() {
+        val seed=MidiEditor(MidiProject.blank("Untitled"))
+        val track=seed.project.tracks.first().id
+        seed.createDefaultClip(track,0)
+        val second=seed.createDefaultClip(track,3840)
+        val original=seed.project
+        enter(initialFixture=original)
+        val arrangement=desc("MIDI arrangement.")
+        val before=original.clipsForTrack(track).single{it.id==second}
+        val v=visible(arrangement)
+        val box=arrangement.fetchSemanticsNode().boundsInRoot
+        val y=desc("Track 1: Piano").fetchSemanticsNode().boundsInRoot.center.y-box.top
+        fun x(t:Long)=((t-v.left)/v.span*box.width).toFloat()
+        arrangement.performTouchInput{click(Offset(x(4500),y))}
+        awaitDesc("Edit")
+        // Start just outside the painted left edge, on its handle, as on a handset.
+        // The old source-range guard rejected every left extension of this empty clip.
+        arrangement.performTouchInput{
+            down(Offset(x(before.startTick)-2f*pxPerDp,y))
+            moveBy(Offset(x(2880)-x(3840),0f));up()
+        }
+        rule.waitUntil(10_000){changed.get().clipsForTrack(track).single{it.id==second}.startTick<before.startTick}
+        val after=changed.get().clipsForTrack(track).single{it.id==second}
+        assertTrue(after.startTick in 1920L until before.startTick)
+        assertEquals(before.copy(startTick=after.startTick),after)
+        assertEquals(original.tracks,changed.get().tracks)
+        assertArrayEquals(MidiCodec.write(original),MidiCodec.write(changed.get()))
+        desc("Undo").assertIsEnabled().performClick()
+        rule.waitUntil(10_000){changed.get().clipLayout==original.clipLayout}
+    }
+
+    @Test fun shortLandscapeLargeTextMenusReachLastRowAndDismissWithoutEditing() {
+        enter(duration=480L,height=mutableIntStateOf(220),fontScale=1.45f)
+        val original=changed.get()
+        val note=waitForInk().middle
+        roll.performTouchInput{click(note)}
+        awaitDesc("Copy")
+        fun openTools(){
+            desc("Editing tools").assertHasClickAction().performClick()
+            rule.onNodeWithText("Piano roll tools").assertIsDisplayed()
+        }
+        fun closed(){
+            rule.waitUntil(10_000){rule.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty()}
+            roll.assertIsDisplayed()
+            assertSame(original,changed.get())
+        }
+        openTools()
+        val last=dialogAction("View").performScrollTo().assertIsDisplayed().assertIsEnabled()
+        dialogEvidence("short-large-font-scroll-to-view")
+        last.performTouchInput{click(center)}
+        dialogAction("Seek to tick").performScrollTo().assertIsDisplayed()
+        desc("Close menu").assertIsDisplayed().performTouchInput{click(center)}
+        closed()
+        openTools()
+        // Platform Back must close the active Dialog, not close the underlying piano roll.
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        closed()
+    }
+
+    @Test fun emptyCellMenuAtFarRightKeepsActionInsideWorkspaceAndCreatesOnlyOnTap() {
+        val seed=MidiProject.blank("Right edge")
+        enter(initialFixture=seed,height=mutableIntStateOf(220),fontScale=1.45f)
+        val timeline=desc("MIDI arrangement.")
+        val rect=timeline.fetchSemanticsNode().boundsInRoot
+        val row=desc("Track 1: Piano").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        timeline.performTouchInput{click(Offset(width*.965f,row.center.y-rect.top))}
+        awaitDesc("+ New clip")
+        val action=desc("+ New clip").assertHasClickAction().assertIsDisplayed()
+        val a=action.fetchSemanticsNode().boundsInRoot
+        val stage=rule.onNodeWithTag("evidence-stage").fetchSemanticsNode().boundsInRoot
+        assertTrue("action outside safe workspace: $a / $stage",a.left>=stage.left&&a.right<=stage.right+1f&&a.top>=stage.top&&a.bottom<=stage.bottom+1f)
+        assertSame(seed,changed.get())
+        visualEvidence("short-large-font-context-right-edge")
+        action.performTouchInput{click(center)}
+        rule.waitUntil(10_000){changed.get().clipsForTrack(seed.tracks.first().id).size==1}
+        roll.assertDoesNotExist()
+        assertTrue(changed.get().notes().isEmpty())
+    }
+
+    @Test fun openingAClipShowsOtherTracksAtTheirProjectBeatsWithoutEditingThem() {
+        val e=MidiEditor(MidiProject.blank("References"))
+        val piano=e.project.tracks.first().id
+        e.createClip(piano,0,7680)
+        e.insertNote(piano,0,60,960,1440,90)
+        val sibling=e.addTrack("Same channel",0)
+        e.insertNote(sibling,0,58,1440,2160,95)
+        val other=e.addTrack("Different channel",1)
+        e.insertNote(other,1,56,2880,3600,95)
+        val original=e.project
+        val height=mutableIntStateOf(320)
+        enter(initialFixture=original,height=height)
+        openTimelineClip(1000)
+        fun viewAction(label:String){menuTool("View");dialogAction(label).performScrollTo().performClick()}
+        viewAction("Fit clip")
+        fun hasStripes():Pair<Boolean,Boolean>{
+            val view=roll.fetchSemanticsNode().config[EditorViewportKey]
+            val bmp=roll.captureToImage().toPixelMap()
+            fun at(tick:Long):Boolean{
+                val x=(view.gutter+(tick-view.offset-view.left)/view.span*(bmp.width-view.gutter)).toInt()
+                check(x in 0 until bmp.width)
+                return (view.ruler.toInt()+1 until bmp.height).any{y->bmp[x,y].toArgb()==0xff69747b.toInt()}
+            }
+            return at(1800) to at(3240)
+        }
+        rule.waitUntil(10_000){hasStripes()==(true to true)}
+        viewAction("Hide other tracks")
+        rule.waitUntil(10_000){hasStripes()==(false to false)}
+        viewAction("Show other tracks")
+        rule.waitUntil(10_000){hasStripes()==(true to true)}
+        // A viewport move and layout-height change must not change project beat alignment.
+        viewAction("Move timeline right")
+        viewAction("Move timeline left")
+        rule.runOnIdle{height.intValue=265}
+        rule.waitUntil(10_000){hasStripes()==(true to true)}
+        assertSame(original,changed.get())
+    }
+
     @Test fun arrangementAccessibleSelectionAndRollInspectorUseAudibleProjectTime(){
         val seed=MidiEditor(MidiProject.blank("Projected editing"))
         val id=seed.project.tracks.first().id;val clip=seed.createClip(id,0,1920)

@@ -47,13 +47,18 @@ object DawChrome {
     val Disabled=Color(0xFF747474)
     val Danger=Color(0xFFFFA4A9)
     val DangerPanel=Color(0xFF382024)
-    val PanelShape=RoundedCornerShape(16.dp)
-    val ActionShape=RoundedCornerShape(9.dp)
+    // A single matte popup edge; no lit rim, bevel or tonal elevation.
+    val PopupFill=Color(0xFF191B1D)
+    val PopupEdge=Color(0xFF474A4D)
+    val PopupPrimary=Color(0xFFFFFFFF)
+    val FieldOutline=Color(0xFF777C80)
+    val PanelShape=RoundedCornerShape(10.dp)
+    val ActionShape=RoundedCornerShape(6.dp)
     val ChipShape=RoundedCornerShape(50)
 }
 
-/** Actual Lucide SVG subset converted to local Android VectorDrawables.
- * Licensing and pinned upstream source hashes are bundled in assets/licenses/lucide. */
+/** Tabler 24px actions. Two high-contrast Lucide edge chevrons remain separate.
+ * Both upstream license notices and source hashes ship in assets/licenses. */
 enum class DawGlyph(internal val resource:Int){
     CHEVRON_LEFT(R.drawable.mdw_ic_chevron_left),
     CHEVRON_RIGHT(R.drawable.mdw_ic_chevron_right),
@@ -65,6 +70,11 @@ enum class DawGlyph(internal val resource:Int){
     PLUS(R.drawable.mdw_ic_plus),
     DOWNLOAD(R.drawable.mdw_ic_download),
     FILE_MUSIC(R.drawable.mdw_ic_file_music),
+    FILE_IMPORT(R.drawable.mdw_ic_file_import),
+    METRONOME(R.drawable.mdw_ic_metronome),
+    ZOOM_IN(R.drawable.mdw_ic_zoom_in),
+    ZOOM_OUT(R.drawable.mdw_ic_zoom_out),
+    CLIPBOARD(R.drawable.mdw_ic_clipboard),
     PIANO(R.drawable.mdw_ic_piano),
     RECORD(R.drawable.mdw_ic_circle),
     PLAY(R.drawable.mdw_ic_play),
@@ -93,6 +103,33 @@ internal fun DawEdgeChevron(expanded:Boolean,modifier:Modifier=Modifier){
         contentDescription=null,modifier=modifier)
 }
 
+/** One solid surface for app-owned overlays; never lift it using a cast shadow. */
+@Composable
+internal fun DawPopupSurface(modifier:Modifier,content:@Composable ()->Unit){
+    Surface(modifier=modifier,shape=DawChrome.PanelShape,color=DawChrome.PopupFill,
+        contentColor=DawChrome.Ink,tonalElevation=0.dp,shadowElevation=0.dp,
+        border=androidx.compose.foundation.BorderStroke(1.dp,DawChrome.PopupEdge),content=content)
+}
+
+/** A fixed optical column keeps labels aligned; the complete row is the button. */
+@Composable
+fun DawMenuRow(label:String,onClick:()->Unit,glyph:DawGlyph?=null,detail:String?=null,
+               enabled:Boolean=true,dangerous:Boolean=false,reserveIcon:Boolean=true){
+    val ink=when { !enabled->DawChrome.Disabled; dangerous->DawChrome.Danger; else->DawChrome.Ink }
+    Row(Modifier.fillMaxWidth().heightIn(min=48.dp).dawFocusOutline()
+        .clickable(enabled=enabled,role=Role.Button,onClick=onClick)
+        .padding(horizontal=16.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically,
+        horizontalArrangement=Arrangement.spacedBy(12.dp)){
+        if(reserveIcon||glyph!=null)Box(Modifier.size(20.dp),contentAlignment=Alignment.Center){
+            if(glyph!=null)DawIcon(glyph,Modifier.size(20.dp),ink)
+        }
+        Column(Modifier.weight(1f)){
+            Text(label,color=ink,fontSize=14.sp,fontWeight=FontWeight.Medium)
+            if(detail!=null)Text(detail,color=if(enabled)DawChrome.Muted else DawChrome.Disabled,fontSize=12.sp)
+        }
+    }
+}
+
 enum class DawActionKind { PRIMARY, QUIET, DANGER }
 
 /** The visual button and its real interaction bounds are the same; no duplicate icon semantics. */
@@ -101,9 +138,9 @@ fun DawAction(text:String,onClick:()->Unit,modifier:Modifier=Modifier,enabled:Bo
               kind:DawActionKind=DawActionKind.QUIET,description:String?=null,icon:DawGlyph?=null){
     val fill=when{
         !enabled->DawChrome.Field
-        kind==DawActionKind.PRIMARY->DawChrome.Ink
+        kind==DawActionKind.PRIMARY->DawChrome.PopupPrimary
         kind==DawActionKind.DANGER->DawChrome.DangerPanel
-        else->DawChrome.Selected
+        else->Color.Transparent
     }
     val ink=when{
         !enabled->DawChrome.Disabled
@@ -111,10 +148,9 @@ fun DawAction(text:String,onClick:()->Unit,modifier:Modifier=Modifier,enabled:Bo
         kind==DawActionKind.DANGER->DawChrome.Danger
         else->DawChrome.Ink
     }
-    val outline=if(enabled&&kind==DawActionKind.PRIMARY)fill else DawChrome.Border
-    val shape=if(kind==DawActionKind.PRIMARY)DawChrome.ChipShape else DawChrome.ActionShape
+    val shape=DawChrome.ActionShape
     Row(modifier.heightIn(min=48.dp).widthIn(min=48.dp)
-        .clip(shape).background(fill).border(1.dp,outline,shape)
+        .clip(shape).background(fill)
         .then(if(description!=null)Modifier.semantics{contentDescription=description}else Modifier)
         .dawFocusOutline().clickable(enabled=enabled,role=Role.Button,onClick=onClick)
         .padding(horizontal=12.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically,
@@ -140,7 +176,7 @@ fun DawTextField(value:String,onValueChange:(String)->Unit,label:String,modifier
             focusedTextColor=DawChrome.Ink,unfocusedTextColor=DawChrome.Ink,
             focusedContainerColor=DawChrome.Field,unfocusedContainerColor=DawChrome.Field,
             errorContainerColor=DawChrome.Field,
-            focusedBorderColor=DawChrome.Muted,unfocusedBorderColor=DawChrome.Border,
+            focusedBorderColor=DawChrome.Ink,unfocusedBorderColor=DawChrome.FieldOutline,
             focusedLabelColor=DawChrome.Ink,unfocusedLabelColor=DawChrome.Muted,
             errorLabelColor=DawChrome.Danger,errorBorderColor=DawChrome.Danger,
             cursorColor=DawChrome.Ink,errorCursorColor=DawChrome.Danger))
@@ -162,15 +198,12 @@ fun DawModal(title:String,onDismiss:()->Unit,confirm:String,enabled:Boolean=true
             // scrolls so both fields and commands remain reachable.
             val wholeScroll=height<(if(largeText)218.dp else 184.dp)+(if(stackFooter)52.dp else 0.dp)
             val outerScroll=rememberScrollState();val bodyScroll=rememberScrollState()
-            Surface(Modifier.fillMaxWidth().heightIn(max=height),shape=DawChrome.PanelShape,
-                color=DawChrome.Panel,contentColor=DawChrome.Ink,
-                border=androidx.compose.foundation.BorderStroke(1.dp,DawChrome.Line)){
+            DawPopupSurface(Modifier.fillMaxWidth().heightIn(max=height)){
                 Column(if(wholeScroll)Modifier.verticalScroll(outerScroll)else Modifier){
                     Text(title,Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=13.dp).semantics{heading()},
                         color=DawChrome.Ink,fontSize=18.sp,fontWeight=FontWeight.SemiBold)
-                    HorizontalDivider(color=DawChrome.Line)
                     Column(Modifier.fillMaxWidth().then(if(wholeScroll)Modifier else Modifier.weight(1f,fill=false).verticalScroll(bodyScroll))
-                        .padding(horizontal=16.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(8.dp),content=content)
+                        .padding(start=16.dp,end=16.dp,top=2.dp,bottom=12.dp),verticalArrangement=Arrangement.spacedBy(8.dp),content=content)
                     HorizontalDivider(color=DawChrome.Line)
                     val kind=if(dangerous)DawActionKind.DANGER else DawActionKind.PRIMARY
                     if(stackFooter){

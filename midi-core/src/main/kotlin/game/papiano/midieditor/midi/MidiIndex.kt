@@ -62,7 +62,11 @@ class MidiNoteIndex internal constructor(
      */
     fun query(trackId: Long?, startTick: Long, endTick: Long, lowKey: Int = 0, highKey: Int = 127): List<MidiNote> {
         checkRange(startTick, endTick, lowKey, highKey)
-        val lists = pitches(trackId, lowKey, highKey).mapNotNull { b ->
+        return exactBuckets(pitches(trackId, lowKey, highKey), startTick, endTick)
+    }
+
+    private fun exactBuckets(buckets: List<Bucket>, startTick: Long, endTick: Long): List<MidiNote> {
+        val lists = buckets.mapNotNull { b ->
             b.exact(startTick, endTick).takeIf { it.isNotEmpty() }
         }
         if (lists.size <= 1) return lists.firstOrNull().orEmpty()
@@ -86,9 +90,25 @@ class MidiNoteIndex internal constructor(
     fun preview(trackId: Long?, startTick: Long, endTick: Long, lowKey: Int = 0,
         highKey: Int = 127, maxItems: Int = 1024): List<MidiNote> {
         checkRange(startTick, endTick, lowKey, highKey)
+        return sampleBuckets(pitches(trackId, lowKey, highKey), startTick, endTick, maxItems)
+    }
+
+    /** Piano-roll reference layer only. Exclude the editable physical row *before* allocating
+     * the visible budget; a dense melody must never displace a sparse sibling on the same channel. */
+    fun previewOtherTracks(activeTrackId: Long, startTick: Long, endTick: Long,
+        lowKey: Int, highKey: Int, maxItems: Int): List<MidiNote> {
+        checkRange(startTick, endTick, lowKey, highKey)
+        val buckets = buildList {
+            for ((id, byPitch) in tracks) if (id != activeTrackId)
+                for (b in byPitch) if (b.key in lowKey..highKey) add(b)
+        }
+        return sampleBuckets(buckets, startTick, endTick, maxItems)
+    }
+
+    private fun sampleBuckets(buckets: List<Bucket>, startTick: Long, endTick: Long, maxItems: Int): List<MidiNote> {
         require(maxItems >= 0)
         if (maxItems == 0) return emptyList()
-        val nonempty = pitches(trackId, lowKey, highKey).mapNotNull { b ->
+        val nonempty = buckets.mapNotNull { b ->
             val count = b.countAtMost(startTick, endTick, maxItems)
             if (count == 0) null else b to count
         }
@@ -96,7 +116,7 @@ class MidiNoteIndex internal constructor(
         val total = nonempty.sumOf { it.second.toLong() }
         // If everything is visible within the render budget, don't hide any notes.
         if (total <= maxItems && nonempty.none { it.second == maxItems })
-            return query(trackId, startTick, endTick, lowKey, highKey)
+            return exactBuckets(nonempty.map { it.first }, startTick, endTick)
         val chosen = if (nonempty.size <= maxItems) nonempty else
             List(maxItems) { nonempty[(it.toLong() * nonempty.size / maxItems).toInt()] }
         val result = ArrayList<MidiNote>(minOf(maxItems, size))

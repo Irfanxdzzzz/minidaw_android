@@ -33,30 +33,32 @@ internal fun projectRecordedPedal(source:MidiProject, flat:MidiProject, layout:M
                 val k=At(ch,e.tick);val point=Point(t.id,e,index.getValue(t.id))
                 if((replace[k]?.order?:-1)<=point.order)replace[k]=point
             }
+            // A note clip can now include silent padding outside its raw source ownership.
+            // Pedal carry/release follow the actual take slice, not the padded rectangle.
+            fun start(c:MidiClip)=maxOf(c.sourceStart,c.sourceAt(c.startTick))
+            fun end(c:MidiClip)=minOf(c.sourceEnd,c.sourceAt(c.endTick))
+            fun continuous(left:MidiClip?,right:MidiClip?)=left!=null && right!=null &&
+                left.offset==right.offset && left.automationOrigin==right.automationOrigin &&
+                start(left)<end(left) && end(left)==start(right) && start(right)<end(right)
             for((i,c) in clips.withIndex()){
-                val a=maxOf(c.sourceStart,c.sourceAt(c.startTick))
-                val b=minOf(c.sourceEnd,c.sourceAt(c.endTick))
+                val a=start(c);val b=end(c)
                 if(a>=b)continue
                 val from=lower(a);val to=lower(b)
-                fun continuous(left:MidiClip?,right:MidiClip?)=left!=null && right!=null &&
-                    left.endTick==right.startTick && left.offset==right.offset &&
-                    left.sourceAt(left.endTick)==right.sourceAt(right.startTick) &&
-                    left.automationOrigin==right.automationOrigin
                 val before=pts.getOrNull(from-1)
                 if(!continuous(clips.getOrNull(i-1),c) && before!=null && before.tick>=c.automationOrigin &&
                     (from==pts.size || pts[from].tick!=a)){
                     val m=before.message as MidiMessage.Channel
                     if(m.data2>=64 && source.controlIndex.query(ch,121,before.tick,a-1).isEmpty())
-                        put(MidiEvent(c.startTick,fresh(),m))
+                        put(MidiEvent(c.timelineAt(a),fresh(),m))
                 }
                 for(j in from until to){val e=pts[j];put(e.copy(tick=c.timelineAt(e.tick)))}
                 // A performance's pedal-up may have the exact stop tick, just like note-off.
                 // Do not consume the right slice's first point when splitting on that tick.
                 val atEnd=pts.getOrNull(to)
                 if(atEnd!=null && atEnd.tick==b && b<c.sourceEnd && (atEnd.message as MidiMessage.Channel).data2<64){
-                    put(atEnd.copy(tick=c.endTick))
+                    put(atEnd.copy(tick=c.timelineAt(b)))
                 }
-                if(!continuous(c,clips.getOrNull(i+1)))ends.add(Edge(ch,c.endTick,t.id))
+                if(!continuous(c,clips.getOrNull(i+1)))ends.add(Edge(ch,c.timelineAt(b),t.id))
             }
         }
     }

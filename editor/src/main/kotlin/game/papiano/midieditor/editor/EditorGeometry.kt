@@ -228,6 +228,13 @@ internal fun RollViewport.projectStart(offset:Long):Long =
 internal fun RollViewport.projectEnd(offset:Long):Long =
     kotlin.math.ceil(left+span+offset).toLong().coerceAtLeast(projectStart(offset)+1L)
 
+internal data class PreviewWindow(val ticks:LongRange,val lowKey:Int,val highKey:Int)
+
+/** Project-time query for read-only notes. Don't spend the small ghost budget on
+ * offscreen time/pitch padding; every returned bucket must intersect the visible roll. */
+internal fun referenceWindow(view:RollViewport,activeOffset:Long):PreviewWindow =
+    PreviewWindow(view.projectStart(activeOffset)..view.projectEnd(activeOffset),view.lowKey,view.highKey)
+
 /** Both endpoints are SOURCE coordinates. v.endTick clamps empty negative-time
  * note queries to zero; using it for grid painting would traverse a moved clip's
  * entire offset on every frame. Work here depends on visible width only. */

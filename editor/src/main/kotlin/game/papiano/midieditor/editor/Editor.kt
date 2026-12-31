@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
@@ -58,6 +59,15 @@ import kotlin.math.roundToLong
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+// Optional reference rendering must never discard a successful edit or interrupt playback.
+private fun ReferenceRequest.prepareForDisplay(project:MidiProject):ReferenceFrame? = try {
+    prepare(project)
+} catch (e:RuntimeException) {
+    if(e is CancellationException)throw e
+    android.util.Log.w("MiniDawReferences","Reference layer unavailable for this revision",e)
+    null
+}
+
 private enum class EditorDialog { TRACK, NEW_TRACK, NEW_CHANNEL_TRACK, PROGRAM, VOLUME, PAN, TEMPO, NOTES, CC_LIST, SNAP, RENAME, PLAY_NOTE, RECORD_TARGET, RECORD_VELOCITY, TAKE_RECOVERY, MIDI_INPUT, SELECT_LIST, SEEK, PROJECT_MENU, TRACK_MENU, CHANNEL_MENU, TRACK_CHANNELS, TOOLS_MENU, VIEW_MENU, KEYBOARD_MENU, VELOCITY_MENU, LENGTH, CLIP_SPLIT, CLIP_RESIZE, CLIP_MOVE, PASTE_POSITION, REMOVE_TARGET, SUSTAIN_MENU, REMOVE_SUSTAIN }
 private data class RemoveTarget(val snapshot:MidiProject,val row:Long,val channel:Int?,val title:String,val affected:Int,val hasPedal:Boolean)
 private data class PastePlacement(val snapshot:MidiProject,val clip:MidiClipClipboard?,val notes:MidiClipboard?,
@@ -72,7 +82,7 @@ private val Chrome=Color(0xFF1C1E20)
 private val ChromeBorder=Color(0xFF333538)
 private enum class TransportIcon { UNDO, REDO, PLAY, PAUSE, STOP, RECORD, TOOLS, MORE, CLOSE }
 private data class EditorCommand(val action:()->Unit,val after:(Boolean)->Unit)
-private data class PreparedEdit(val project:MidiProject,val undo:Boolean,val redo:Boolean,val error:String?=null,val selection:Set<Long>?=null)
+private data class PreparedEdit(val project:MidiProject,val undo:Boolean,val redo:Boolean,val error:String?=null,val selection:Set<Long>?=null,val references:ReferenceFrame?=null)
 private sealed interface InputSource {
     data object TOUCH:InputSource
     data object ROLL:InputSource
@@ -210,7 +220,8 @@ fun EditorScreen(
     var pianoShare by remember{mutableFloatStateOf(.22f)}
     var veloShare by remember{mutableFloatStateOf(.27f)}
     var follow by remember{mutableStateOf(false)}
-    var ghost by remember{mutableStateOf(false)}
+    var ghost by rememberSaveable{mutableStateOf(true)}
+    var warmedReferences by remember { mutableStateOf<ReferenceFrame?>(null,referentialEqualityPolicy()) }
     var noteLengthDiv by remember{mutableIntStateOf(2)}
     var lastNoteDuration by remember{mutableLongStateOf((model.ppq/2L).coerceAtLeast(1L))}
     var defaultVelocity by remember{mutableIntStateOf(100)}
@@ -330,6 +341,9 @@ fun EditorScreen(
                 val command=commands.removeFirst()
                 val previousSelection=selection
                 val warmOwner=if(!songView&&!automationView)selectedClipId?.let{trackId to it} else null
+                val priorModel=model
+                val referenceRequest=if(ghost&&!songView&&!automationView)
+                    ReferenceRequest(trackId,selectedClipId,rollViewport.value,interaction.samples[1]?.budget?:160) else null
                 val result=withContext(Dispatchers.Default){
                     try{
                         command.action()
@@ -341,7 +355,10 @@ fun EditorScreen(
                         next.durationTicks;next.tempoEvents();next.timeSignatureEvents();next.bpmAt(0L)
                         val remaining=if(previousSelection.any{next.noteIndex.byId(it)==null})
                             previousSelection.filterTo(linkedSetOf()){next.noteIndex.byId(it)!=null} else previousSelection
-                        PreparedEdit(next,editor.canUndo,editor.canRedo,selection=remaining)
+                        // Publish new ghosts and new project together; never flash the previous
+                        // revision while a note edit, Undo or clip move is being committed.
+                        val frame=if(next!==priorModel)referenceRequest?.prepareForDisplay(next) else null
+                        PreparedEdit(next,editor.canUndo,editor.canRedo,selection=remaining,references=frame)
                     }catch(e:Exception){
                         if(e is CancellationException)throw e
                         PreparedEdit(editor.project,editor.canUndo,editor.canRedo,e.message?:"MIDI edit could not be completed")
@@ -349,6 +366,7 @@ fun EditorScreen(
                 }
                 if(result.error==null){
                     if(selection===previousSelection&&result.selection!=null)selection=result.selection
+                    if(result.project!==model)warmedReferences=result.references
                     publish(result.project,result.undo,result.redo);command.after(true)
                 }
                 else{message=result.error;command.after(false)}
@@ -1081,9 +1099,17 @@ fun EditorScreen(
         loaded.value
     }
     val rollIndex=if(!songView&&!automationView)activeClip()?.let{model.rollNoteIndex(track.id,it.id)}?:noteIndex else noteIndex
-    val otherTrackPlayback by produceState<MidiNoteIndex?>(null,modelPublication,ghost,songView,automationView){
-        if(ghost&&!songView&&!automationView){val snapshot=model;value=withContext(Dispatchers.Default){snapshot.playbackView().noteIndex}}else value=null
+    // Mute controls sound, not whether a part can serve as a visual reference.
+    val useReferences=ghost&&!songView&&!automationView
+    val warm=if(useReferences)warmedReferences?.takeIf{it.matches(model,track.id,selectedClipId)} else null
+    val openedReferences by produceState<ReferenceFrame?>(null,modelPublication,useReferences,track.id,selectedClipId,warm){
+        if(useReferences && warm==null){
+            val snapshot=model
+            val request=ReferenceRequest(track.id,selectedClipId,rollViewport.value,interaction.samples[1]?.budget?:160)
+            value=withContext(Dispatchers.Default){request.prepareForDisplay(snapshot)}
+        } else value=null
     }
+    val referenceFrame=if(useReferences)warm?:openedReferences?.takeIf{it.matches(model,track.id,selectedClipId)} else null
     BackHandler {if(pastePending!=null)cancelPaste() else if(contextTarget!=null)contextTarget=null else if(drawerExpanded)drawerExpanded=false else backWorkspace()}
     BoxWithConstraints(Modifier.fillMaxSize().background(SurfaceDark)) {
     val workspaceWidth=maxWidth
@@ -1227,7 +1253,7 @@ fun EditorScreen(
                             initialValue={source->snapshot.playbackView().controlIndex.valueAt(pedalChannel,64,pedalClip?.timelineAt(source)?:source)},displayOnly=mixedProjected)
                     }else{
                         PianoRollCanvas(
-                            modifier=Modifier.fillMaxSize(),index=rollIndex,trackId=track.id,ghost=ghost,otherTrackPlayback=otherTrackPlayback,selected=selection,color=color,
+                            modifier=Modifier.fillMaxSize(),index=rollIndex,trackId=track.id,ghost=useReferences,referenceFrame=referenceFrame,selected=selection,color=color,
                             viewport=rollViewport,ppq=model.ppq,duration=model.durationTicks,grid=grid,
                             timeBounds=clipBounds(),sourceOwner=activeClip()?.let{it.sourceStart..it.sourceEnd},
                             isOwnedCopy={ownedCopy(model,it)},
@@ -1898,6 +1924,10 @@ private fun TransportAction(icon:TransportIcon,description:String,active:Boolean
 }
 
 private fun menuGlyph(label:String):DawGlyph?=when{
+    label.startsWith("Paste")->DawGlyph.CLIPBOARD
+    label.startsWith("Metronome ")->DawGlyph.METRONOME
+    label=="Zoom in"->DawGlyph.ZOOM_IN
+    label=="Zoom out"->DawGlyph.ZOOM_OUT
     label.startsWith("Copy")->DawGlyph.COPY
     label.startsWith("Split")->DawGlyph.SCISSORS
     label.startsWith("Delete")||label.startsWith("Discard")->DawGlyph.TRASH
@@ -1915,9 +1945,7 @@ private fun menuGlyph(label:String):DawGlyph?=when{
 private fun ActionMenu(title:String,items:List<MenuAction>,onDismiss:()->Unit){
     Dialog(onDismissRequest=onDismiss,properties=DialogProperties(usePlatformDefaultWidth=false)){
         BoxWithConstraints(Modifier.widthIn(max=390.dp).fillMaxWidth(.94f).padding(vertical=8.dp)){
-            Surface(Modifier.fillMaxWidth().heightIn(max=maxHeight.coerceAtMost(540.dp)),
-                shape=DawChrome.PanelShape,color=DawChrome.Panel,contentColor=DawChrome.Ink,
-                border=androidx.compose.foundation.BorderStroke(1.dp,DawChrome.Line)){
+            DawPopupSurface(Modifier.fillMaxWidth().heightIn(max=maxHeight.coerceAtMost(540.dp))){
                 Column{
                     Row(Modifier.fillMaxWidth().padding(start=16.dp),verticalAlignment=Alignment.CenterVertically){
                         Text(title,Modifier.weight(1f).semantics{heading()},fontSize=17.sp,fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
@@ -1925,19 +1953,13 @@ private fun ActionMenu(title:String,items:List<MenuAction>,onDismiss:()->Unit){
                     }
                     HorizontalDivider(color=DawChrome.Line)
                     Column(Modifier.weight(1f,fill=false).verticalScroll(rememberScrollState())){
-                        items.forEach{item->
+                        val reserveIcons=items.any{menuGlyph(it.label)!=null}
+                        items.forEachIndexed{index,item->
                             val glyph=menuGlyph(item.label)
-                            val ink=if(!item.enabled)DawChrome.Disabled else if(glyph==DawGlyph.TRASH)DawChrome.Danger else DawChrome.Ink
-                            Row(Modifier.fillMaxWidth().heightIn(min=48.dp).dawFocusOutline().clickable(enabled=item.enabled,role=Role.Button,onClick=item.action)
-                                .padding(horizontal=16.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically,
-                                horizontalArrangement=Arrangement.spacedBy(10.dp)){
-                                if(glyph!=null)DawIcon(glyph,Modifier.size(19.dp),ink)
-                                Column(Modifier.weight(1f)){
-                                    Text(item.label,color=ink,fontSize=14.sp,fontWeight=FontWeight.Medium)
-                                    item.detail?.let{Text(it,color=DawChrome.Muted,fontSize=12.sp,maxLines=2,overflow=TextOverflow.Ellipsis)}
-                                }
-                            }
-                            HorizontalDivider(color=DawChrome.Line.copy(alpha=.7f),thickness=.5.dp)
+                            val destructive=glyph==DawGlyph.TRASH
+                            if(destructive&&index>0&&menuGlyph(items[index-1].label)!=DawGlyph.TRASH)
+                                HorizontalDivider(Modifier.padding(horizontal=16.dp),color=DawChrome.Line)
+                            DawMenuRow(item.label,item.action,glyph,item.detail,item.enabled,destructive,reserveIcons)
                         }
                     }
                 }
@@ -1970,7 +1992,7 @@ private fun ContextStrip(x:Float,y:Float,items:List<MenuAction>,arrangement:Bool
         val keepClear=if(arrangement)arrangementRowDp(maxHeight.value-safeTop,density.fontScale)else 6f
         val vertical=side?.second?:workspaceMenuTop(maxHeight.value,yDp,keepClear,safeTop,safeBottom)
         Row(Modifier.absoluteOffset(anchor.dp,vertical.dp).widthIn(max=width)
-            .clip(DawChrome.ActionShape).background(DawChrome.Panel).border(1.dp,DawChrome.Border,DawChrome.ActionShape)
+            .clip(DawChrome.ActionShape).background(DawChrome.PopupFill).border(1.dp,DawChrome.PopupEdge,DawChrome.ActionShape)
             .horizontalScroll(rememberScrollState()).padding(horizontal=3.dp),verticalAlignment=Alignment.CenterVertically){
             items.forEachIndexed{i,item->
                 Control(item.label,item.label,enabled=item.enabled,onClick=item.action)
