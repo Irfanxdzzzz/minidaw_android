@@ -2768,29 +2768,116 @@ class EditorProductionInteractionTest {
         visualEvidence("sibling-notes-private-from-adjacent-clip")
     }
 
+    // A newly-laid-out Compose ruler can be visible before Android delivers
+    // the final immersive landscape insets. The real pointer handler cancels
+    // when its measured geometry changes: never inject a stale-coordinate tap.
+    private data class CopyArrangementGeometry(
+        val bounds:androidx.compose.ui.geometry.Rect,
+        val row:androidx.compose.ui.geometry.Rect,
+        val viewport:EditorViewportEvidence,
+        val density:Float,
+        val leadingInset:Int,
+        val trailingInset:Int
+    )
+    private fun awaitCopyArrangementGeometry():CopyArrangementGeometry {
+        val args=InstrumentationRegistry.getArguments()
+        val ciProfile=args.getString("minidawEvidence")=="true" &&
+            android.os.Build.VERSION.SDK_INT==35 && android.os.Build.HARDWARE.contains("ranchu")
+        val type=androidx.core.view.WindowInsetsCompat.Type.displayCutout() or
+            androidx.core.view.WindowInsetsCompat.Type.systemGestures() or
+            androidx.core.view.WindowInsetsCompat.Type.mandatorySystemGestures() or
+            androidx.core.view.WindowInsetsCompat.Type.tappableElement()
+        var candidate:CopyArrangementGeometry?=null
+        var stableSamples=0
+        var lastObservation=""
+        try {
+            rule.waitUntil(10_000) {
+                val timeline=rule.onAllNodesWithContentDescription("MIDI arrangement.",substring=true)
+                    .fetchSemanticsNodes().singleOrNull()
+                val row=rule.onAllNodesWithContentDescription("Track 1: Piano").fetchSemanticsNodes().singleOrNull()
+                val stage=rule.onAllNodesWithTag("evidence-stage").fetchSemanticsNodes().singleOrNull()
+                val measured=if(timeline==null||row==null||stage==null)null else rule.runOnIdle {
+                    val activity=rule.activity
+                    val decor=activity.window.decorView
+                    val wi=androidx.core.view.ViewCompat.getRootWindowInsets(decor)
+                    val safe=wi?.getInsets(type)
+                    val bounds=timeline.boundsInWindow
+                    val trackBounds=row.boundsInWindow
+                    val base=stage.boundsInWindow
+                    val actualRail=bounds.left-base.left
+                    val density=pxPerDp
+                    val expectedRail=if(safe!=null && density>0f)
+                        arrangementRailDp(usableWorkspaceDp(base.width/density,safe.left/density,safe.right/density),1f)*density+safe.left else Float.NaN
+                    val landscape=activity.resources.configuration.orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE &&
+                        decor.width>decor.height
+                    // The initial run and both failed main attempts used the same
+                    // CI Pixel gesture-navigation fixture. Its real left system
+                    // gesture inset is nonzero once the native window is ready.
+                    // Do not impose that condition on a valid zero-inset device.
+                    val expectedInsets=if(android.os.Build.VERSION.SDK_INT>=30)
+                        activity.windowManager.currentWindowMetrics.windowInsets.getInsets(type) else null
+                    val insetsAgree=safe!=null && (expectedInsets==null ||
+                        (safe.left==expectedInsets.left&&safe.right==expectedInsets.right))
+                    val ready=decor.isAttachedToWindow&&decor.hasWindowFocus()&&landscape&&
+                        wi?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime())==false&&
+                        insetsAgree&&safe!=null&&(!ciProfile||safe.left>0)&&
+                        bounds.width>8&&bounds.height>8&&trackBounds.width>8&&trackBounds.height>8&&
+                        trackBounds.center.y in bounds.top..bounds.bottom&&
+                        kotlin.math.abs(actualRail-expectedRail)<=2f
+                    lastObservation="focus=${decor.hasWindowFocus()} landscape=$landscape rootInsets=$safe metricsInsets=$expectedInsets rail=$actualRail expected=$expectedRail bounds=$bounds row=$trackBounds ci=$ciProfile"
+                    if(ready&&safe!=null)CopyArrangementGeometry(bounds,trackBounds,timeline.config[EditorViewportKey],
+                        density,safe.left,safe.right)else null
+                }
+                stableSamples=if(measured!=null && measured==candidate)stableSamples+1 else if(measured!=null)1 else 0
+                candidate=measured
+                stableSamples>=2
+            }
+            android.util.Log.i("MiniDawClipTarget","Copy arrangement ready: $lastObservation")
+            return checkNotNull(candidate)
+        }catch(t:Throwable){
+            android.util.Log.e("MiniDawClipTarget","Copy arrangement not ready: $lastObservation",t)
+            throw t
+        }
+    }
+
     @Test fun arrangementCopyClipImmediatelyStagesOneIndependentDuplicate(){
         val seed=MidiEditor(MidiProject.blank("Arrangement direct copy"))
         val id=seed.project.tracks.first().id
         seed.createClip(id,0L,1920L);seed.insertNote(id,0,60,480,720,91)
         enter(initialFixture=seed.project)
         val original=changed.get();val timeline=desc("MIDI arrangement.")
-        val v=visible(timeline);val r=timeline.fetchSemanticsNode().boundsInRoot
-        val y=desc("Track 1: Piano").fetchSemanticsNode().boundsInRoot.center.y-r.top
-        fun tap(tick:Long)=timeline.performTouchInput{click(Offset(((tick-v.left)/v.span*r.width).toFloat(),y))}
-        tap(960L);awaitDesc("Copy clip")
-        desc("Copy clip").performScrollTo().performTouchInput{click(center)}
-        awaitDesc("Cancel paste")
-        assertEquals(original,changed.get())
-        timeline.performTouchInput{val x=((3840-v.left)/v.span*r.width).toFloat();down(Offset(x+28*pxPerDp,y));advanceEventTime(750);moveTo(Offset(x,y));up()}
-        rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
-        assertEquals(original,changed.get());desc("Confirm paste").performTouchInput{click(center)}
-        rule.waitUntil(10_000){changed.get().clipsForTrack(id).size==2}
-        assertEquals(listOf(0L to 1920L,3840L to 5760L),changed.get().clipsForTrack(id).sortedBy{it.startTick}.map{it.startTick to it.endTick})
-        val notes=MidiCodec.read(MidiCodec.write(changed.get())).notes().sortedBy{it.startTick}
-        assertEquals(listOf(480L,4320L),notes.map{it.startTick});assertTrue(notes.all{it.endTick-it.startTick==240L&&it.key==60&&it.velocity==91&&it.channel==0})
-        desc("Undo").assertIsEnabled().performClick()
-        rule.waitUntil(10_000){changed.get().clipsForTrack(id).size==1}
-        assertArrayEquals(MidiCodec.write(original),MidiCodec.write(changed.get()))
+        try {
+            val initial=awaitCopyArrangementGeometry()
+            timeline.performTouchInput{click(Offset(((960L-initial.viewport.left)/initial.viewport.span*width).toFloat(),
+                initial.row.center.y-initial.bounds.top))}
+            awaitDesc("Copy clip")
+            desc("Copy clip").performScrollTo().performTouchInput{click(center)}
+            awaitDesc("Cancel paste")
+            assertEquals(original,changed.get())
+            val placement=awaitCopyArrangementGeometry()
+            timeline.performTouchInput{val x=((3840-placement.viewport.left)/placement.viewport.span*width).toFloat()
+                val y=placement.row.center.y-placement.bounds.top
+                down(Offset(x+28*placement.density,y));advanceEventTime(750);moveTo(Offset(x,y));up()}
+            rule.waitUntil(10_000){rule.onAllNodes(hasContentDescription("Confirm paste") and isEnabled()).fetchSemanticsNodes().size==1}
+            assertEquals(original,changed.get());desc("Confirm paste").performTouchInput{click(center)}
+            rule.waitUntil(10_000){changed.get().clipsForTrack(id).size==2}
+            assertEquals(listOf(0L to 1920L,3840L to 5760L),changed.get().clipsForTrack(id).sortedBy{it.startTick}.map{it.startTick to it.endTick})
+            val notes=MidiCodec.read(MidiCodec.write(changed.get())).notes().sortedBy{it.startTick}
+            assertEquals(listOf(480L,4320L),notes.map{it.startTick});assertTrue(notes.all{it.endTick-it.startTick==240L&&it.key==60&&it.velocity==91&&it.channel==0})
+            desc("Undo").assertIsEnabled().performClick()
+            rule.waitUntil(10_000){changed.get().clipsForTrack(id).size==1}
+            assertArrayEquals(MidiCodec.write(original),MidiCodec.write(changed.get()))
+        }catch(t:Throwable){
+            runCatching{dialogEvidence("arrangement-copy-failure")}
+            runCatching{rule.onRoot().printToLog("MiniDawClipTarget")}
+            runCatching{
+                val windows=rule.runOnIdle{android.view.inspector.WindowInspector.getGlobalWindowViews().map{
+                    "${it.javaClass.simpleName} focus=${it.hasWindowFocus()} attached=${it.isAttachedToWindow} shown=${it.isShown} size=${it.width}x${it.height}"
+                }}
+                android.util.Log.e("MiniDawClipTarget","Copy failure windows=$windows",t)
+            }
+            throw t
+        }
     }
 
     @Test fun recordedNotesOnlyTakeLeavesImportedBackingPedalEditableAndOwnedByBacking(){

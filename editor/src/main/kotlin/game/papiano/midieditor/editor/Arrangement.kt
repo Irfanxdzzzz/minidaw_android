@@ -986,6 +986,7 @@ internal fun ArrangementScreen(
                                             select(emptySet())
                                             chooseClip(clip)
                                             context(anchor(id,marker,emptySet(),p).copy(clip=clip,pasteTick=tick))
+                                            if(traceTaps)android.util.Log.d("MiniDawClipTarget","context g=$generation track=$id tick=$tick clip=${clip?.id}")
                                         }
 
                                         var cancelled=false
@@ -995,7 +996,7 @@ internal fun ArrangementScreen(
                                                 if(event.changes.count{it.pressed}>1) {pinching=true;break}
                                                 val c=event.changes.firstOrNull{it.id==down.id}
                                                 if(c==null||c.isConsumed){
-                                                    if(traceTaps&&doubleCandidate)android.util.Log.d("MiniDawClipTarget","quick cancel g=$generation missing=${c==null} consumed=${c?.isConsumed} pressed=${c?.pressed} event=${event.type}")
+                                                    if(traceTaps)android.util.Log.d("MiniDawClipTarget","quick cancel g=$generation missing=${c==null} consumed=${c?.isConsumed} pressed=${c?.pressed} event=${event.type}")
                                                     cancelled=true;break
                                                 }
                                                 last=c
@@ -1004,10 +1005,10 @@ internal fun ArrangementScreen(
                                             }
                                             true
                                         }}catch(e:kotlinx.coroutines.CancellationException){
-                                            if(traceTaps&&doubleCandidate)android.util.Log.d("MiniDawClipTarget","quick coroutine cancelled g=$generation released=$released moved=$moved pinching=$pinching",e)
+                                            if(traceTaps)android.util.Log.d("MiniDawClipTarget","quick coroutine cancelled g=$generation released=$released moved=$moved pinching=$pinching",e)
                                             throw e
                                         }
-                                        if(traceTaps&&doubleCandidate)android.util.Log.d("MiniDawClipTarget","quick complete g=$generation ticket=${gestureSequence.current} cancelled=$cancelled released=$released moved=$moved pinching=$pinching timedOut=${quick==null} locked=$isLocked sameProjection=${input.projection===now.projection}")
+                                        if(traceTaps)android.util.Log.d("MiniDawClipTarget","quick complete g=$generation ticket=${gestureSequence.current} cancelled=$cancelled released=$released moved=$moved pinching=$pinching timedOut=${quick==null} locked=$isLocked sameProjection=${input.projection===now.projection}")
                                         if(cancelled)return@awaitEachGesture
                                         if(released && !moved) {
                                             if(chosenClip!=null && exactClip==null && lane?.inlinePedal==null){
